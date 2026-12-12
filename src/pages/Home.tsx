@@ -4,7 +4,6 @@ import type { PageProps } from "./types";
 import { formatDuration, formatRate, cleanNodeName, protocolChip } from "../lib/format";
 import { CountryFlag, Icon } from "../components/Icons";
 import { Nested, Toggle, useTicker } from "../components/ui";
-import { Mascot } from "../components/Mascot";
 
 export interface HomeProps extends PageProps {
   records: MinigameRecords;
@@ -19,7 +18,7 @@ function connectionLabel(connection: UiSnapshot["connection"], mode: AppSettings
   if (connection === "Disconnected") return "Отключено";
   if (connection === "Connecting") return "Подключение к узлу...";
   if (connection === "Connected") {
-    const label = mode === "VpnTun" ? "VPN (TUN)" : mode === "SystemProxy" ? "System proxy" : "Local";
+    const label = mode === "VpnTun" ? "TUN Mode" : mode === "SystemProxy" ? "System proxy" : "Local";
     return `Подключено (${label})`;
   }
   return connection.Error;
@@ -57,18 +56,19 @@ function useSmoothNumber(target: number, rate = 8.5): number {
 
 export function HomePage({
   snapshot,
+  meta,
   act,
   navigate,
   records,
-  onRecords,
+  onRecords: _onRecords,
   launcherOpen,
   onLauncherToggle,
   onOpenGame,
+  onOpenPulse,
   paused,
 }: HomeProps) {
-  const now = useTicker(1000);
+  const now = useTicker(1000, !paused && snapshot.connection === "Connected");
   const settings = snapshot.settings;
-  const showMascot = settings.show_mascot;
   const activeNode =
     snapshot.connected_server ??
     snapshot.nodes.find((n) => n.id === settings.selected_server_id) ??
@@ -104,15 +104,11 @@ export function HomePage({
   return (
     <div className="page">
       <div className="page-scroll pr-0.5">
-        {showMascot ? <div style={{ height: 64 }} /> : null}
         <div className="flex items-center justify-between gap-3">
-          <h1 className="page-title">
-            <span className="relative inline-block overflow-visible">
-              {showMascot ? <Mascot enabled paused={paused} /> : null}
-              <span className="rem-gradient">Rem</span>
-            </span>
-            ontyash Relay
-          </h1>
+          <div className="flex items-center gap-2.5 min-w-0">
+            <h1 className="page-title">ASTAT</h1>
+            <span className="chip font-mono shrink-0 rgb-focus">{meta.elementSymbol || "85 At"}</span>
+          </div>
           <button
             type="button"
             onClick={() => onLauncherToggle(!launcherOpen)}
@@ -134,7 +130,7 @@ export function HomePage({
         <div style={{ height: 12 }} />
 
         <div className="relative">
-          <div className="glass" style={{ borderRadius: 24, padding: 20 }}>
+          <div className="glass rgb-focus" style={{ borderRadius: 20, padding: 20 }}>
             <div className="flex flex-col md:flex-row gap-4">
               {/* left column */}
               <div className="flex-1 min-w-0" style={{ flexBasis: "54%" }}>
@@ -210,7 +206,7 @@ export function HomePage({
                   {isActive ? (
                     <button
                       type="button"
-                      className="btn btn-muted flex-1 h-[46px] relative overflow-hidden"
+                      className="btn btn-muted rgb-focus flex-1 h-[46px] relative overflow-hidden"
                       onClick={() => act("Disconnect")}
                     >
                       {snapshot.connection === "Connecting" ? <span className="shimmer absolute inset-0" /> : null}
@@ -219,15 +215,15 @@ export function HomePage({
                   ) : snapshot.nodes.length === 0 ? (
                     <button
                       type="button"
-                      className="btn btn-accent flex-1 h-[46px]"
+                      className="btn btn-accent rgb-focus flex-1 h-[46px]"
                       onClick={() => navigate("servers")}
                     >
-                      Добавить сервер
+                      Добавить узел
                     </button>
                   ) : (
                     <button
                       type="button"
-                      className="btn btn-accent flex-1 h-[46px]"
+                      className="btn btn-accent rgb-focus flex-1 h-[46px]"
                       onClick={() => act("ConnectSelected")}
                     >
                       Подключить
@@ -247,7 +243,7 @@ export function HomePage({
                 {!snapshot.is_admin ? (
                   <div className="flex items-center gap-2 mt-2.5">
                     <span className="text-[12px] flex-1 truncate warn-text">
-                      Для VPN (TUN) и Zapret нужны права UAC
+                      Для TUN Mode и Local DPI нужны права UAC
                     </span>
                     <button
                       type="button"
@@ -263,22 +259,22 @@ export function HomePage({
               {/* right column */}
               <div className="flex-1 min-w-0 flex flex-col gap-2.5" style={{ flexBasis: "46%" }}>
                 <SwitchTile
-                  title="Режим VPN (TUN)"
-                  subtitle="Перехват системного сетевого трафика"
+                  title="Режим TUN Mode"
+                  subtitle="Системный перехват сетевого трафика"
                   on={tunOn}
                   onToggle={() => act({ SetConnectionMode: tunOn ? "SystemProxy" : "VpnTun" })}
                   onGear={() => navigate("settings")}
                 />
                 <SwitchTile
-                  title="Умный обход (Без РФ)"
+                  title="Smart Routing (Bypass RU)"
                   subtitle="Прямой маршрут для банков и сервисов РФ"
                   on={smartOn}
                   onToggle={() => act({ SetRoutingMode: smartOn ? "Global" : "AllExceptRu" })}
                   onGear={() => navigate("settings")}
                 />
                 <SwitchTile
-                  title="Zapret 2.0.0"
-                  subtitle={`Стратегия: ${settings.selected_zapret_preset}`}
+                  title="Local DPI • Zapret 2.0"
+                  subtitle={`Стратегия: ${settings.selected_zapret_preset}${settings.telegram_dpi_enabled ? " • TG" : ""}`}
                   on={zapOn}
                   onToggle={() => act({ ToggleZapret: !zapOn })}
                   onGear={() => navigate("zapret")}
@@ -289,7 +285,22 @@ export function HomePage({
         </div>
 
         <div style={{ height: 20 }} />
-        <h2 className="page-title" style={{ fontSize: 17 }}>Телеметрия и инструменты</h2>
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="page-title" style={{ fontSize: 17 }}>Телеметрия и инструменты</h2>
+          {onOpenPulse ? (
+            <button
+              type="button"
+              className="btn btn-glass h-[30px] px-3 text-[11.5px] tabular-nums"
+              onClick={onOpenPulse}
+              title="Открыть диагностику канала ASTAT Pulse («До / После»)"
+            >
+              <Icon name="gauge" size={13} style={{ color: "var(--accent)" }} />
+              {snapshot.pulse.verdict
+                ? `ASTAT Pulse • ${snapshot.pulse.verdict.score.toFixed(1)}/10`
+                : "Диагностика Pulse"}
+            </button>
+          ) : null}
+        </div>
         <div style={{ height: 12 }} />
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -298,7 +309,7 @@ export function HomePage({
             title="Скорость канала"
             subtitle="Живой поток ядра"
           >
-            <div className="flex items-center gap-1.5 flex-wrap font-mono text-[13px]">
+            <div className="flex items-center gap-1.5 flex-wrap font-mono text-[13px] tabular-nums">
               <Icon name="arrow-down" size={13} style={{ color: "var(--accent)" }} />
               <span style={{ color: "var(--text-1)" }}>{formatRate(down)}</span>
               <span style={{ color: "var(--text-muted)" }}>•</span>
@@ -343,7 +354,7 @@ export function HomePage({
           <TelemetryCard icon="gauge" title="Задержка узла" subtitle="TCP отклик сервера">
             <div className="flex items-baseline gap-1">
               <span
-                className="font-mono text-[26px] leading-none"
+                className="font-mono text-[26px] leading-none tabular-nums"
                 style={{
                   color:
                     delay === null

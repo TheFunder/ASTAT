@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 export function GlassCard({
   children,
   className = "",
-  radius = 24,
+  radius = 20,
   onClick,
 }: {
   children: ReactNode;
@@ -169,40 +169,13 @@ export function Tooltip({
   );
 }
 
-export function useTicker(intervalMs = 1000): number {
+export function useTicker(intervalMs = 1000, enabled = true): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
+    if (!enabled) return;
+    setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
     return () => window.clearInterval(timer);
-  }, [intervalMs]);
+  }, [intervalMs, enabled]);
   return now;
-}
-
-export function useRenderActivity(): boolean {
-  const [active, setActive] = useState(() => !document.hidden);
-  useEffect(() => {
-    let cancelled = false;
-    let timer = 0;
-    const update = async () => {
-      const visible = !document.hidden && (await import("../lib/api")).windowIsVisible().catch(() => true);
-      const minimized = !document.hidden && (await import("../lib/api")).windowIsMinimized().catch(() => false);
-      if (!cancelled) setActive(Boolean(visible) && !minimized);
-    };
-    const onVisibility = () => {
-      void update();
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    void update();
-    timer = window.setInterval(() => void update(), 900);
-    return () => {
-      cancelled = true;
-      document.removeEventListener("visibilitychange", onVisibility);
-      window.clearInterval(timer);
-    };
-  }, []);
-  return active;
-}
-
-export function useNow(intervalMs = 1000): number {
-  return useTicker(intervalMs);
 }

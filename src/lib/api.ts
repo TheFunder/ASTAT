@@ -14,8 +14,9 @@ import type {
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 export const DEFAULT_META: AppMeta = {
-  displayName: "Remontyash Relay",
-  version: "2.1.0",
+  displayName: "ASTAT",
+  elementSymbol: "85 At",
+  version: "3.0.0",
   dataDir: "%APPDATA%\\RemontyashConnect",
   mixedProxyPort: 17890,
   clashApiAddr: "127.0.0.1:19090",
@@ -97,6 +98,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   seen_announcement_id: null,
   show_mascot: true,
   snow_enabled: true,
+  rgb_accent_enabled: true,
+  telegram_dpi_enabled: true,
+  last_seen_version: null,
 };
 
 let demoSnapshot: UiSnapshot = {
@@ -156,10 +160,18 @@ let demoSnapshot: UiSnapshot = {
   logs: [
     { timestamp: "14:02:11", source: "core", level: "Info", message: "Citrus core v1.0.0-beta.4 готов к запуску" },
     { timestamp: "14:02:12", source: "subs", level: "Info", message: "Подписки синхронизированы: 2 шт., 6 узлов" },
-    { timestamp: "14:02:13", source: "ui", level: "Info", message: "Интерфейс Remontyash Relay инициализирован" },
+    { timestamp: "14:02:13", source: "ui", level: "Info", message: "Интерфейс ASTAT (85 At) инициализирован" },
   ],
   update_state: "Idle",
   migration_notice: null,
+  pulse: {
+    stage: "Idle",
+    progress_pct: 0,
+    current_step: "",
+    baseline: null,
+    active: null,
+    verdict: null,
+  },
 };
 
 let demoTimer: ReturnType<typeof setInterval> | null = null;
@@ -355,6 +367,13 @@ function applyDemoAction(action: Action) {
     setDemoSetting("selected_zapret_preset", action.SelectZapretPreset);
   } else if ("MarkAnnouncementRead" in action) {
     setDemoSetting("seen_announcement_id", action.MarkAnnouncementRead);
+  } else if ("MarkVersionSeen" in action) {
+    setDemoSetting("last_seen_version", action.MarkVersionSeen);
+    setDemoSetting("seen_announcement_id", `v${action.MarkVersionSeen}`);
+  } else if ("SetRgbAccentEnabled" in action) {
+    setDemoSetting("rgb_accent_enabled", action.SetRgbAccentEnabled);
+  } else if ("SetTelegramDpiEnabled" in action) {
+    setDemoSetting("telegram_dpi_enabled", action.SetTelegramDpiEnabled);
   } else if ("AddSubscription" in action) {
     const sub = action.AddSubscription;
     if (sub.url.trim()) {

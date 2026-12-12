@@ -3,51 +3,71 @@ import { formatBytes } from "../lib/format";
 import { ProgressBar } from "./ui";
 
 export const ANNOUNCEMENT = {
-  id: "v2.1.0",
-  eyebrow: "ДОБРО ПОЖАЛОВАТЬ • V2.1.0",
-  title: "Remontyash Relay v2.1.0",
+  id: "v3.0.0",
+  eyebrow: "ЧТО НОВОГО • 85 At • V3.0.0",
+  title: "ASTAT 3.0.0",
   description:
-    "Новое поколение интерфейса: нативный Tauri v2, чистый изумрудный WebGL2-фон, выраженное морозное стекло и полный контроль над сетью.",
+    "Мажорное обновление интерфейса «Frosted Glass 3.0», локальный DPI-модуль для Telegram и встроенная диагностика канала ASTAT Pulse.",
   items: [
-    "Чистый emerald-cyan fBm WebGL2-фон без грязного шума, снег строго под полупрозрачными стёклами карточек и плавные 60+ FPS волны.",
-    "Маскот Рем из public/rem.png без обрезания сверху, переливающийся слог Rem и аккуратные правые тултипы сайдбара.",
-    "Полный набор экранов: серверы и подписки, Zapret 2.0.0, трафик процессов, логи, обновления в 1 клик и быстрый автозапуск Windows.",
-    "Секретная кнопка ✦ на главной открывает Block Blast, Змейку и калькулятор — с сохранением рекордов между запусками.",
+    "Дизайн-система Frosted Glass 3.0: матовый графит #11161D, сатинированное стекло с радиусом 20px, циановое свечение #22D3EE и настраиваемая 1px RGB-обводка фокусных элементов.",
+    "ASTAT Pulse («До / После»): автоматический замер прямого канала (эталон) и активного маршрута с оценкой до 10 баллов, проверкой сервисов РФ/Global и обезличенным отчётом.",
+    "Усиленный локальный режим Zapret 2.0: встроенные профили ipset-telegram и десинхронизация TCP 80/443/5222 (MTProto/медиа) + UDP-звонков прямо из коробки.",
+    "Полная совместимость обновлений: все ваши подписки, узлы, избранное и профиль в %APPDATA% полностью сохранены без повторной настройки.",
   ],
-  footer: "BUILD 2.1.0 • THEFUNDER",
+  footer: "ASTAT 85 At • RELEASE 3.0.0",
 };
 
-export function AnnouncementModal({ onClose }: { onClose: () => void }) {
+export function AnnouncementModal({
+  onClose,
+  onLaunchPulse,
+}: {
+  onClose: () => void;
+  onLaunchPulse?: () => void;
+}) {
   return (
-    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Анонс обновления">
-      <div className="modal-card w-[620px] max-w-full" style={{ padding: "30px 34px 26px" }}>
+    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Что нового в ASTAT 3.0">
+      <div className="modal-card w-[620px] max-w-full" style={{ padding: "28px 32px 24px" }}>
         <div className="text-[10.5px] font-mono uppercase tracking-[0.16em]" style={{ color: "var(--text-muted)" }}>
           {ANNOUNCEMENT.eyebrow}
         </div>
-        <h2 className="font-display font-bold text-[25px] leading-tight mt-2" style={{ color: "var(--text-1)" }}>
+        <h2 className="font-display font-bold text-[24px] leading-tight mt-2" style={{ color: "var(--text-1)" }}>
           {ANNOUNCEMENT.title}
         </h2>
-        <p className="text-[13.5px] leading-relaxed mt-2" style={{ color: "var(--text-2)" }}>
+        <p className="text-[13px] leading-relaxed mt-2" style={{ color: "var(--text-2)" }}>
           {ANNOUNCEMENT.description}
         </p>
-        <div className="flex flex-col gap-2 mt-5">
+        <div className="flex flex-col gap-2 mt-4">
           {ANNOUNCEMENT.items.map((item) => (
             <div
               key={item}
-              className="rounded-[14px] px-4 py-3 text-[12.5px] leading-relaxed"
+              className="rounded-[14px] px-4 py-2.5 text-[12.5px] leading-relaxed"
               style={{ background: "var(--item)", color: "var(--text-1)" }}
             >
               {item}
             </div>
           ))}
         </div>
-        <div className="flex items-center justify-between gap-4 mt-6">
+        <div className="flex items-center justify-between gap-3 mt-5">
           <div className="text-[10.5px] font-mono tracking-[0.08em]" style={{ color: "var(--text-footer)" }}>
             {ANNOUNCEMENT.footer}
           </div>
-          <button type="button" className="btn btn-muted w-[112px] h-[40px]" onClick={onClose}>
-            ОК
-          </button>
+          <div className="flex items-center gap-2">
+            {onLaunchPulse ? (
+              <button
+                type="button"
+                className="btn btn-glass h-[38px] px-4"
+                onClick={() => {
+                  onClose();
+                  onLaunchPulse();
+                }}
+              >
+                Открыть ASTAT Pulse
+              </button>
+            ) : null}
+            <button type="button" className="btn btn-accent rgb-focus w-[112px] h-[38px]" onClick={onClose}>
+              Готово
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -74,7 +94,7 @@ export function UpdateReadyModal({
           ОБНОВЛЕНИЕ ГОТОВО К УСТАНОВКЕ
         </div>
         <h2 className="font-display font-semibold text-[19px] mt-1" style={{ color: "var(--text-1)" }}>
-          Remontyash Relay {tag}
+          ASTAT {tag}
         </h2>
         <p className="text-[12.5px] mt-1" style={{ color: "var(--text-2)" }}>
           Текущая версия: v{version} → Новая: {tag}
@@ -111,7 +131,7 @@ export function UpdateInstallingModal({ state }: { state: Extract<UpdateState, {
           Запускаем установщик {state.Installing.tag}...
         </h2>
         <p className="text-[12.5px] mt-1" style={{ color: "var(--text-2)" }}>
-          VPN и системный прокси безопасно отключаются перед обновлением.
+          Туннель и системный прокси безопасно отключаются перед обновлением.
         </p>
         <ProgressBar value={0.72} />
       </div>

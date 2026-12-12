@@ -8,21 +8,27 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rc_core::controller::CoreHandle;
-use rc_core::{APP_DISPLAY_NAME, APP_VERSION, GITHUB_REPO, UiAction, UiSnapshot, paths};
+use rc_core::{
+    APP_DISPLAY_NAME, APP_ELEMENT_SYMBOL, APP_VERSION, GITHUB_REPO, UiAction, UiSnapshot, paths,
+};
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, Wry};
 
+const WEBVIEW_MEMORY_ARGS: &str = "--js-flags=\"--max-old-space-size=96\" --disk-cache-size=10485760 --media-cache-size=1048576 --renderer-process-limit=1 --disable-background-networking --disable-component-update --disable-sync --disable-default-apps --disable-extensions --disable-speech-api --disable-breakpad --disable-features=msEdgeOnRamp,msEdgeAccountConsistency,Translate,AutofillServerCommunication,OptimizationHints";
+
 struct AppState {
     core: Arc<CoreHandle>,
     quitting: Arc<AtomicBool>,
+    sleeping: Arc<AtomicBool>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AppMeta {
     display_name: String,
+    element_symbol: String,
     version: String,
     data_dir: String,
     mixed_proxy_port: u16,
@@ -70,6 +76,15 @@ fn get_snapshot(state: State<'_, AppState>) -> UiSnapshot {
 
 #[tauri::command]
 fn core_send_action(state: State<'_, AppState>, action: UiAction) -> Result<(), String> {
+    match &action {
+        UiAction::ImportTextOrUri(text) if text.len() > 8 * 1024 * 1024 => {
+            return Err("Превышен допустимый размер импортируемых данных (макс. 8 МБ)".to_string());
+        }
+        UiAction::AddSubscription { name, url } if url.len() > 8192 || name.len() > 512 => {
+            return Err("Некорректная длина параметров подписки".to_string());
+        }
+        _ => {}
+    }
     state.core.send(action);
     Ok(())
 }
@@ -78,6 +93,7 @@ fn core_send_action(state: State<'_, AppState>, action: UiAction) -> Result<(), 
 fn get_app_meta() -> AppMeta {
     AppMeta {
         display_name: APP_DISPLAY_NAME.to_string(),
+        element_symbol: APP_ELEMENT_SYMBOL.to_string(),
         version: APP_VERSION.to_string(),
         data_dir: paths::app_data_dir().to_string_lossy().to_string(),
         mixed_proxy_port: rc_core::MIXED_PROXY_PORT,
@@ -119,11 +135,97 @@ fn win_toggle_maximize(window: WebviewWindow) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-fn win_hide(window: WebviewWindow) -> Result<(), String> {
+#[cfg(target_os = "windows")]
+fn suspend_webview(window: &WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use webview2_com::TrySuspendCompletedHandler;
+    use windows_core::Interface;
+
+    let _ = window.with_webview(|wv| unsafe {
+        let controller = wv.controller();
+        if let Ok(core) = controller.CoreWebView2() {
+            if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                let handler = TrySuspendCompletedHandler::create(Box::new(|_res, _suspended| Ok(())));
+                let _ = core3.TrySuspend(&handler);
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn suspend_webview(_window: &WebviewWindow) {}
+
+#[cfg(target_os = "windows")]
+fn resume_webview(window: &WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use windows_core::Interface;
+
+    let _ = window.with_webview(|wv| unsafe {
+        let controller = wv.controller();
+        if let Ok(core) = controller.CoreWebView2() {
+            if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                let _ = core3.Resume();
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resume_webview(_window: &WebviewWindow) {}
+
+fn enter_tray_sleep(app: &AppHandle, window: &WebviewWindow) {
+    let sleeping_flag = if let Some(state) = app.try_state::<AppState>() {
+        state.sleeping.store(true, Ordering::SeqCst);
+        state.core.send(UiAction::SetUiSleeping(true));
+        Some(Arc::clone(&state.sleeping))
+    } else {
+        None
+    };
+
     let _ = window.emit("app://tray-sleep", true);
     let _ = window.minimize();
-    window.hide().map_err(|e| e.to_string())
+    let _ = window.hide();
+
+    let app_clone = app.clone();
+    std::thread::Builder::new()
+        .name("astat-tray-sleep".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(220));
+            if let Some(ref flag) = sleeping_flag {
+                if !flag.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
+            let app_ui = app_clone.clone();
+            let _ = app_clone.run_on_main_thread(move || {
+                if let Some(win) = app_ui.get_webview_window("main") {
+                    suspend_webview(&win);
+                }
+            });
+
+            std::thread::sleep(Duration::from_millis(280));
+            if let Some(ref flag) = sleeping_flag {
+                if !flag.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
+            rc_core::win_sys::trim_process_tree_memory();
+
+            std::thread::sleep(Duration::from_millis(2000));
+            if let Some(ref flag) = sleeping_flag {
+                if !flag.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
+            rc_core::win_sys::trim_process_tree_memory();
+        })
+        .ok();
+}
+
+#[tauri::command]
+fn win_hide(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    enter_tray_sleep(&app, &window);
+    Ok(())
 }
 
 #[tauri::command]
@@ -180,9 +282,9 @@ fn apply_window_effect(window: &WebviewWindow, dark: bool) {
     // Windows 11 Mica is the premium look; Windows 10 falls back to Acrylic.
     if apply_mica(window, Some(dark)).is_err() {
         let tint = if dark {
-            (10, 14, 20, 188)
+            (17, 22, 29, 200)
         } else {
-            (236, 243, 250, 148)
+            (230, 238, 245, 165)
         };
         let _ = apply_acrylic(window, Some(tint));
     }
@@ -196,11 +298,20 @@ fn apply_window_effect(window: &WebviewWindow, _dark: bool) {
 }
 
 fn show_main_window(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.sleeping.store(false, Ordering::SeqCst);
+        state.core.send(UiAction::SetUiSleeping(false));
+    }
     if let Some(window) = app.get_webview_window("main") {
+        resume_webview(&window);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
         let _ = window.emit("app://tray-sleep", false);
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        let snap = state.core.snapshot();
+        let _ = app.emit("core://snapshot", &snap);
     }
 }
 
@@ -225,6 +336,10 @@ fn graceful_quit(app: &AppHandle) {
 }
 
 fn main() {
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", WEBVIEW_MEMORY_ARGS);
+    }
+
     let _single = match rc_core::win_sys::acquire_single_instance() {
         Some(guard) => guard,
         None => return,
@@ -264,10 +379,12 @@ fn main() {
             };
 
             let quitting = Arc::new(AtomicBool::new(false));
+            let sleeping = Arc::new(AtomicBool::new(false));
             let toggle_item_slot: Arc<Mutex<Option<MenuItem<Wry>>>> = Arc::new(Mutex::new(None));
             app.manage(AppState {
                 core: Arc::clone(&core),
                 quitting: Arc::clone(&quitting),
+                sleeping: Arc::clone(&sleeping),
             });
 
             let handle = app.handle().clone();
@@ -289,9 +406,9 @@ fn main() {
                 app,
                 "toggle",
                 if initial_active {
-                    "Отключить VPN"
+                    "Отключить Relay"
                 } else {
-                    "Подключить VPN"
+                    "Подключить Relay"
                 },
                 true,
                 None::<&str>,
@@ -333,10 +450,11 @@ fn main() {
                     .build(app)?;
             }
 
-            // Snapshot bridge: coalesced `core://snapshot` events at 4 Hz.
+            // Snapshot bridge: coalesced `core://snapshot` events at 4 Hz (paused in tray).
             let emitter_app = handle.clone();
             let emitter_core = Arc::clone(&core);
             let emitter_quitting = Arc::clone(&quitting);
+            let emitter_sleeping = Arc::clone(&sleeping);
             let emitter_toggle = Arc::clone(&toggle_item_slot);
             std::thread::Builder::new()
                 .name("rc-tauri-snapshot".into())
@@ -347,7 +465,8 @@ fn main() {
                         if emitter_quitting.load(Ordering::SeqCst) {
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(250));
+                        let is_sleeping = emitter_sleeping.load(Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(if is_sleeping { 1000 } else { 250 }));
                         let snap = emitter_core.snapshot();
                         let active = matches!(
                             snap.connection,
@@ -357,11 +476,14 @@ fn main() {
                             last_active = Some(active);
                             if let Some(item) = emitter_toggle.lock().as_ref() {
                                 let _ = item.set_text(if active {
-                                    "Отключить VPN"
+                                    "Отключить Relay"
                                 } else {
-                                    "Подключить VPN"
+                                    "Подключить Relay"
                                 });
                             }
+                        }
+                        if is_sleeping {
+                            continue;
                         }
                         let json = match serde_json::to_string(&snap) {
                             Ok(json) => json,
@@ -378,9 +500,7 @@ fn main() {
             let start_minimized = snapshot.settings.start_minimized
                 || std::env::args().any(|a| a == "--autostart");
             if start_minimized {
-                let _ = window.emit("app://tray-sleep", true);
-                let _ = window.minimize();
-                let _ = window.hide();
+                enter_tray_sleep(&handle, &window);
             } else {
                 let _ = window.show();
                 let _ = window.set_focus();
@@ -397,14 +517,18 @@ fn main() {
                     .unwrap_or(false);
                 if !quitting {
                     api.prevent_close();
-                    let _ = window.emit("app://tray-sleep", true);
-                    let _ = window.minimize();
-                    let _ = window.hide();
+                    if let Some(ww) = app.get_webview_window("main") {
+                        enter_tray_sleep(app, &ww);
+                    } else {
+                        let _ = window.emit("app://tray-sleep", true);
+                        let _ = window.minimize();
+                        let _ = window.hide();
+                    }
                 }
             }
         })
         .run(tauri::generate_context!())
-        .expect("error while running Remontyash Relay");
+        .expect("error while running ASTAT");
 
     rc_core::win_sys::emergency_cleanup();
 }

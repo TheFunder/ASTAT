@@ -39,7 +39,7 @@ export function connectionLabel(
   if (connection === "Connected") {
     const label =
       settings.connection_mode === "VpnTun"
-        ? "VPN (TUN)"
+        ? "TUN Mode"
         : settings.connection_mode === "SystemProxy"
           ? "System proxy"
           : "Local";

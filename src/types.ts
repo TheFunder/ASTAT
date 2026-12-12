@@ -111,6 +111,69 @@ export interface AppSettings {
   seen_announcement_id: string | null;
   show_mascot: boolean;
   snow_enabled: boolean;
+  rgb_accent_enabled: boolean;
+  telegram_dpi_enabled: boolean;
+  last_seen_version: string | null;
+}
+
+export type PulseStage =
+  | "Idle"
+  | "RunningBaseline"
+  | "SwitchingToActive"
+  | "RunningActive"
+  | "Completed"
+  | { Error: string };
+
+export interface ServiceCheck {
+  id: string;
+  label: string;
+  category: string;
+  reachable: boolean;
+  latency_ms: number | null;
+  detail: string;
+}
+
+export interface PulseSample {
+  timestamp_epoch: number;
+  mode_label: string;
+  country_code: string | null;
+  isp: string | null;
+  is_ru: boolean;
+  ping_ms: number | null;
+  jitter_ms: number | null;
+  packet_loss_pct: number;
+  download_mbps: number | null;
+  upload_mbps: number | null;
+  services: ServiceCheck[];
+}
+
+export interface PulseActionHint {
+  id: string;
+  label: string;
+  action_kind: string;
+}
+
+export interface PulseVerdict {
+  score: number;
+  grade: string;
+  headline: string;
+  summary: string;
+  speed_delta_pct: number | null;
+  ping_delta_ms: number | null;
+  unlocked_services: string[];
+  ru_direct_ok: boolean;
+  findings: string[];
+  hints: PulseActionHint[];
+  anonymized_report: string;
+}
+
+export interface PulseState {
+  stage: PulseStage;
+  progress_pct: number;
+  current_step: string;
+  baseline: PulseSample | null;
+  active: PulseSample | null;
+  verdict: PulseVerdict | null;
 }
 
 export interface ZapretPreset {
@@ -173,6 +236,7 @@ export interface UiSnapshot {
   logs: LogEntry[];
   update_state: UpdateState;
   migration_notice: string | null;
+  pulse: PulseState;
 }
 
 export type Action =
@@ -210,10 +274,19 @@ export type Action =
   | { SetGameFilter: boolean }
   | { ToggleZapret: boolean }
   | { SelectZapretPreset: string }
-  | { MarkAnnouncementRead: string };
+  | { SetRgbAccentEnabled: boolean }
+  | { SetTelegramDpiEnabled: boolean }
+  | { MarkAnnouncementRead: string }
+  | { MarkVersionSeen: string }
+  | { RunPulseBaseline: { force_refresh: boolean } }
+  | "RunPulseActive"
+  | { RunPulseFull: { force_refresh: boolean } }
+  | "CancelPulse"
+  | "ResetPulse";
 
 export interface AppMeta {
   displayName: string;
+  elementSymbol: string;
   version: string;
   dataDir: string;
   mixedProxyPort: number;
@@ -248,7 +321,7 @@ export const BACKDROP_PRESETS: Array<{ id: BackdropPreset; label: string }> = [
 export const CONNECTION_MODES: Array<{ id: ConnectionMode; label: string }> = [
   { id: "Local", label: "Local" },
   { id: "SystemProxy", label: "System proxy" },
-  { id: "VpnTun", label: "VPN (TUN)" },
+  { id: "VpnTun", label: "TUN Mode" },
 ];
 
 export const ROUTING_MODES: Array<{ id: RoutingMode; label: string }> = [

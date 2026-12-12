@@ -121,8 +121,8 @@ function TrafficRow({ row, maxBytes }: { row: AppTrafficRow; maxBytes: number })
   );
 }
 
-export function TrafficPage({ snapshot, act, navigate }: PageProps) {
-  const now = useTicker(1000);
+export function TrafficPage({ snapshot, act, navigate, paused = false }: PageProps & { paused?: boolean }) {
+  const now = useTicker(1000, !paused && snapshot.connection === "Connected");
   const settings = snapshot.settings;
   const down = useSmoothNumber(snapshot.download_bps);
   const up = useSmoothNumber(snapshot.upload_bps);

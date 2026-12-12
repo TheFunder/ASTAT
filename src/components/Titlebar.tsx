@@ -34,16 +34,16 @@ export function Titlebar({
       if (alive) setMaximized(next);
     };
     void sync();
-    const timer = window.setInterval(() => void sync(), 1200);
     window.addEventListener("resize", sync);
+    window.addEventListener("focus", sync);
     return () => {
       alive = false;
-      window.clearInterval(timer);
       window.removeEventListener("resize", sync);
+      window.removeEventListener("focus", sync);
     };
   }, []);
 
-  const profile = subscriptions.find((s) => s.name.trim())?.name.trim() ?? "Профиль TheFunder";
+  const profile = subscriptions.find((s) => s.name.trim())?.name.trim() ?? "Профиль ASTAT";
   const display = Array.from(profile).slice(0, 18).join("");
 
   const beginDrag = (event: React.PointerEvent) => {
@@ -60,7 +60,7 @@ export function Titlebar({
         onClick={() => onNavigate("servers")}
         aria-label="Профиль и подписки"
       >
-        <span className="avatar">TF</span>
+        <span className="avatar">At</span>
         <span className="truncate text-[12.5px] font-semibold" style={{ color: "var(--text-1)" }}>
           {display}
         </span>

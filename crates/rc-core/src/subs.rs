@@ -1,6 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -39,6 +38,15 @@ pub fn load_or_migrate_config() -> (StoredConfig, Option<String>) {
                         touched = true;
                     }
                 }
+                if cfg.settings.last_seen_version.is_none() {
+                    cfg.settings.last_seen_version = Some(
+                        cfg.settings
+                            .seen_announcement_id
+                            .clone()
+                            .unwrap_or_else(|| "2.1.2".to_string()),
+                    );
+                    touched = true;
+                }
                 if touched {
                     let _ = save_config(&cfg);
                 }
@@ -47,9 +55,10 @@ pub fn load_or_migrate_config() -> (StoredConfig, Option<String>) {
         }
     }
 
-    let mut cfg = StoredConfig::default();
-    // Do not auto-import stale/fake servers from legacy RemontyashConnect installations.
-    cfg.migrated_legacy = true;
+    let cfg = StoredConfig {
+        migrated_legacy: true,
+        ..Default::default()
+    };
     let _ = save_config(&cfg);
     (cfg, None)
 }
@@ -62,111 +71,6 @@ pub fn save_config(cfg: &StoredConfig) -> Result<(), String> {
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("Ошибка сериализации конфигурации: {e}"))?;
     fs::write(&path, json).map_err(|e| format!("Не удалось сохранить config.json: {e}"))
-}
-
-#[allow(dead_code)]
-fn try_migrate_legacy(cfg: &mut StoredConfig) -> Option<String> {
-    if cfg.migrated_legacy || !cfg.nodes.is_empty() || !cfg.subscriptions.is_empty() {
-        return None;
-    }
-
-    let mut migrated_nodes = Vec::new();
-    let mut migrated_subs = Vec::new();
-    let mut seen_ids = BTreeSet::new();
-    let mut seen_sub_urls = BTreeSet::new();
-
-    for path in paths::legacy_migration_sources() {
-        if !path.is_file() {
-            continue;
-        }
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
-        extract_legacy_file(&path, &content, &mut migrated_nodes, &mut migrated_subs, &mut seen_ids, &mut seen_sub_urls);
-    }
-
-    cfg.migrated_legacy = true;
-    if migrated_nodes.is_empty() && migrated_subs.is_empty() {
-        return None;
-    }
-
-    if let Some(first) = migrated_nodes.first() {
-        cfg.settings.selected_server_id = Some(first.id.clone());
-    }
-    let n_cnt = migrated_nodes.len();
-    let s_cnt = migrated_subs.len();
-    cfg.nodes = migrated_nodes;
-    cfg.subscriptions = migrated_subs;
-    Some(format!(
-        "Мигрировано из предыдущего профиля: серверов — {n_cnt}, подписок — {s_cnt}"
-    ))
-}
-
-#[allow(dead_code)]
-fn extract_legacy_file(
-    _path: &Path,
-    content: &str,
-    nodes_out: &mut Vec<ServerNode>,
-    subs_out: &mut Vec<Subscription>,
-    seen_ids: &mut BTreeSet<String>,
-    seen_sub_urls: &mut BTreeSet<String>,
-) {
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(arr) = val.get("outbounds").and_then(Value::as_array) {
-            for ob in arr {
-                if let Some(node) = parse_singbox_outbound(ob, "Миграция") {
-                    if seen_ids.insert(node.id.clone()) {
-                        nodes_out.push(node);
-                    }
-                }
-            }
-        }
-        if let Some(arr) = val.as_array() {
-            for item in arr {
-                if let Some(url) = item.get("url").and_then(Value::as_str) {
-                    if (url.starts_with("http://") || url.starts_with("https://"))
-                        && seen_sub_urls.insert(url.to_string())
-                    {
-                        let name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or("Импортированная подписка")
-                            .to_string();
-                        subs_out.push(Subscription {
-                            id: stable_id("sub", url),
-                            name,
-                            url: url.to_string(),
-                            ..Default::default()
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    for line in trimmed.lines() {
-        let l = line.trim();
-        if l.starts_with("http://") || l.starts_with("https://") {
-            if seen_sub_urls.insert(l.to_string()) {
-                subs_out.push(Subscription {
-                    id: stable_id("sub", l),
-                    name: "Подписка (миграция)".to_string(),
-                    url: l.to_string(),
-                    ..Default::default()
-                });
-            }
-        } else if let Some(node) = parse_uri(l, "Миграция") {
-            if seen_ids.insert(node.id.clone()) {
-                nodes_out.push(node);
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -182,6 +86,9 @@ pub struct SubscriptionFetchResult {
     pub web_page_url: Option<String>,
 }
 
+/// Hard cap for a subscription payload (protects against memory exhaustion).
+const MAX_SUBSCRIPTION_BYTES: u64 = 8 * 1024 * 1024;
+
 async fn fetch_url_with_ua(
     client: &reqwest::Client,
     url: &str,
@@ -196,16 +103,29 @@ async fn fetch_url_with_ua(
             .header("x-device-os", "windows")
             .header("x-app-version", crate::APP_VERSION);
     }
-    let resp = req.send().await.map_err(|e| classify_http_error(&e))?;
+    let mut resp = req.send().await.map_err(|e| classify_http_error(&e))?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("Сервер подписки вернул код {}", status.as_u16()));
     }
+    if resp.content_length().is_some_and(|n| n > MAX_SUBSCRIPTION_BYTES) {
+        return Err("Ответ сервера подписки слишком большой".to_string());
+    }
     let headers = resp.headers().clone();
-    let text = resp
-        .text()
-        .await
-        .map_err(|_| "Не удалось прочитать ответ сервера подписки".to_string())?;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len() as u64 + chunk.len() as u64 > MAX_SUBSCRIPTION_BYTES {
+                    return Err("Ответ сервера подписки слишком большой".to_string());
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return Err("Не удалось прочитать ответ сервера подписки".to_string()),
+        }
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
     Ok((headers, text))
 }
 
@@ -264,6 +184,7 @@ fn build_fetch_result(
 pub async fn fetch_subscription_nodes(
     client: &reqwest::Client,
     sub: &Subscription,
+    user_agent: &str,
 ) -> Result<SubscriptionFetchResult, String> {
     let url = sub.url.trim();
     if url.is_empty() {
@@ -271,13 +192,17 @@ pub async fn fetch_subscription_nodes(
     }
 
     let body = if url.starts_with("http://") || url.starts_with("https://") {
-        let attempts = [
-            ("RemontyashRelay/2.0 (Citrus; mihomo)", true),
-            ("clash-verge/v2.2.3", false),
-            ("v2rayN/6.45", false),
-        ];
+        // The selected mask is always tried first. Generic fallbacks are only used by the Native
+        // preset; an explicit mask is never silently replaced by another identity.
+        let native = user_agent == crate::ua::UA_PRESETS[0].user_agent;
+        let mikan_hdrs = native || user_agent.to_ascii_lowercase().starts_with("kabosu/");
+        let mut attempts: Vec<(&str, bool)> = vec![(user_agent, mikan_hdrs)];
+        if native {
+            attempts.push(("clash-verge/v2.2.3", false));
+            attempts.push(("v2rayN/6.45", false));
+        }
         let mut last_err: Option<String> = None;
-        for (ua, mikan_hdrs) in attempts {
+        for (ua, mikan_hdrs) in attempts.iter().copied() {
             match fetch_url_with_ua(client, url, ua, mikan_hdrs).await {
                 Ok((headers, text)) => {
                     if let Some(res) = build_fetch_result(&headers, &text, &sub.name) {
@@ -360,17 +285,30 @@ fn decode_profile_title(raw: &str) -> Option<String> {
 
 fn classify_http_error(err: &reqwest::Error) -> String {
     if err.is_timeout() {
-        format!("Таймаут подключения к серверу подписки: {err}")
+        "Тайм-аут подключения к серверу подписки".to_string()
     } else if err.is_connect() {
-        format!("Не удалось установить соединение с сервером подписки: {err}")
+        "Не удалось установить соединение с сервером подписки (DNS/TCP/TLS)".to_string()
     } else {
-        format!("Ошибка загрузки подписки: {err}")
+        "Ошибка загрузки подписки с сервера".to_string()
     }
+}
+
+const MAX_PARSED_NODES: usize = 2000;
+const MAX_JSON_DEPTH: usize = 16;
+
+fn is_valid_server_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains('%')
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 /// Parses raw URI text, Base64 blobs, JSON arrays (`mikan-external-subs`),
 /// sing-box `outbounds`, or Clash/Citrus YAML proxy lists.
 pub fn parse_subscription_payload(payload: &str, group: &str) -> Vec<ServerNode> {
+    if payload.len() > MAX_SUBSCRIPTION_BYTES as usize {
+        return Vec::new();
+    }
     let mut trimmed = payload.trim().trim_start_matches('\u{feff}').trim().to_string();
     if trimmed.is_empty() {
         return Vec::new();
@@ -388,7 +326,7 @@ pub fn parse_subscription_payload(payload: &str, group: &str) -> Vec<ServerNode>
         }
         if let Some(decoded) = decode_b64_any(&trimmed).and_then(|b| String::from_utf8(b).ok()) {
             let dec_trim = decoded.trim_start_matches('\u{feff}').trim();
-            if dec_trim.is_empty() || dec_trim == trimmed {
+            if dec_trim.is_empty() || dec_trim == trimmed || dec_trim.len() > MAX_SUBSCRIPTION_BYTES as usize {
                 break;
             }
             trimmed = dec_trim.to_string();
@@ -401,7 +339,7 @@ pub fn parse_subscription_payload(payload: &str, group: &str) -> Vec<ServerNode>
     let mut seen = BTreeSet::new();
 
     if let Ok(val) = serde_json::from_str::<Value>(trimmed.trim()) {
-        extract_json_nodes(&val, group, &mut nodes, &mut seen);
+        extract_json_nodes(&val, group, &mut nodes, &mut seen, 0);
     }
 
     if nodes.is_empty() && trimmed.contains("proxies:") {
@@ -409,6 +347,9 @@ pub fn parse_subscription_payload(payload: &str, group: &str) -> Vec<ServerNode>
     }
 
     for line in trimmed.lines() {
+        if nodes.len() >= MAX_PARSED_NODES {
+            break;
+        }
         let clean = line.trim().trim_start_matches('-').trim();
         if clean.is_empty() || clean.starts_with('#') || clean.starts_with("//") {
             continue;
@@ -420,6 +361,7 @@ pub fn parse_subscription_payload(payload: &str, group: &str) -> Vec<ServerNode>
         }
     }
 
+    nodes.truncate(MAX_PARSED_NODES);
     nodes
 }
 
@@ -428,10 +370,17 @@ fn extract_json_nodes(
     group: &str,
     out: &mut Vec<ServerNode>,
     seen: &mut BTreeSet<String>,
+    depth: usize,
 ) {
+    if depth >= MAX_JSON_DEPTH || out.len() >= MAX_PARSED_NODES {
+        return;
+    }
     if let Some(arr) = val.as_array() {
         for item in arr {
-            extract_json_nodes(item, group, out, seen);
+            if out.len() >= MAX_PARSED_NODES {
+                break;
+            }
+            extract_json_nodes(item, group, out, seen, depth + 1);
         }
         return;
     }
@@ -464,11 +413,14 @@ fn extract_json_nodes(
         "data",
         "list",
     ] {
+        if out.len() >= MAX_PARSED_NODES {
+            break;
+        }
         if let Some(sub) = obj.get(key) {
-            extract_json_nodes(sub, group, out, seen);
+            extract_json_nodes(sub, group, out, seen, depth + 1);
         }
     }
-    if obj.get("type").is_some() && (obj.get("server").is_some() || obj.get("peers").is_some()) {
+    if out.len() < MAX_PARSED_NODES && obj.get("type").is_some() && (obj.get("server").is_some() || obj.get("peers").is_some()) {
         if let Some(node) = parse_singbox_outbound(val, group) {
             if seen.insert(node.id.clone()) {
                 out.push(node);
@@ -629,12 +581,16 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
         .or_else(|| first_peer.and_then(|p| p.get("server").and_then(Value::as_str)))?
         .trim()
         .to_string();
+    if !is_valid_server_host(&server) {
+        return None;
+    }
     let port = val
         .get("server_port")
         .or_else(|| val.get("port"))
         .or_else(|| first_peer.and_then(|p| p.get("port")))
         .and_then(Value::as_u64)
-        .and_then(|p| u16::try_from(p).ok())?;
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)?;
     let raw_name = val
         .get("tag")
         .or_else(|| val.get("name"))
@@ -801,7 +757,6 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 port,
                 mport: val
                     .get("ports")
-                    .or_else(|| val.get("server_ports").and_then(Value::as_array).and_then(|_| None))
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 credential: password,
@@ -1178,6 +1133,9 @@ fn parse_vless_uri(raw: &str, group: &str) -> Option<ServerNode> {
     let url = Url::parse(raw).ok()?;
     let server = url.host_str()?.trim_matches(['[', ']']).to_string();
     let port = url.port().unwrap_or(443);
+    if !is_valid_server_host(&server) || port == 0 {
+        return None;
+    }
     let uuid = url.username().trim().to_string();
     if uuid.is_empty() {
         return None;
@@ -1267,6 +1225,9 @@ fn parse_hy2_uri(raw: &str, group: &str) -> Option<ServerNode> {
     let url = Url::parse(&normalized).ok()?;
     let server = url.host_str()?.trim_matches(['[', ']']).to_string();
     let port = url.port().unwrap_or(443);
+    if !is_valid_server_host(&server) || port == 0 {
+        return None;
+    }
 
     let user = percent_decode_str(url.username());
     let credential = match url.password() {
@@ -1344,6 +1305,9 @@ fn parse_trojan_uri(raw: &str, group: &str) -> Option<ServerNode> {
     let url = Url::parse(raw).ok()?;
     let server = url.host_str()?.trim_matches(['[', ']']).to_string();
     let port = url.port().unwrap_or(443);
+    if !is_valid_server_host(&server) || port == 0 {
+        return None;
+    }
     let password = percent_decode_str(url.username());
     if password.is_empty() {
         return None;
@@ -1445,7 +1409,7 @@ fn parse_ss_uri(raw: &str, group: &str) -> Option<ServerNode> {
         (m.trim().to_string(), pw.to_string(), server, port)
     };
 
-    if method.is_empty() || server.is_empty() {
+    if method.is_empty() || !is_valid_server_host(&server) || port == 0 {
         return None;
     }
 
@@ -2068,7 +2032,7 @@ proxies:
         };
 
         let client = reqwest::Client::new();
-        let res = fetch_subscription_nodes(&client, &sub)
+        let res = fetch_subscription_nodes(&client, &sub, crate::ua::UA_PRESETS[0].user_agent)
             .await
             .expect("subscription fetch");
         server_task.await.unwrap();
@@ -2091,9 +2055,9 @@ proxies:
         let yaml = r#"
 mixed-port: 7890
 proxies:
-  - {"client-fingerprint":"firefox","flow":"xtls-rprx-vision","name":"🇷🇺 RU-Moscow Vis · az.net","network":"tcp","port":44378,"reality-opts":{"public-key":"DW0fuVKfhlPzFwAErRQIGGfAczUQanESAaphuV9BaHc","short-id":"b57264d09e31565a"},"server":"play.femboy.click","servername":"play.femboy.click","tls":true,"type":"vless","udp":true,"uuid":"5218521f-d512-45ce-9602-a61f0da5044f"}
-  - {"name":"🇷🇺 RU-Moscow Hy2 · az.net","password":"5218521f-d512-45ce-9602-a61f0da5044f","port":44378,"server":"play.femboy.click","sni":"play.femboy.click","type":"hysteria2","udp":true}
-  - {"name":"🇹🇭 TH-TH Hy2 · az.net","password":"5218521f-d512-45ce-9602-a61f0da5044f","port":61486,"server":"play.femboy.click","sni":"play.femboy.click","type":"hysteria2","udp":true}
+  - {"client-fingerprint":"firefox","flow":"xtls-rprx-vision","name":"🇷🇺 RU-Moscow Vis · az.net","network":"tcp","port":44378,"reality-opts":{"public-key":"DW0fuVKfhlPzFwAErRQIGGfAczUQanESAaphuV9BaHc","short-id":"b57264d09e31565a"},"server":"node.example.com","servername":"node.example.com","tls":true,"type":"vless","udp":true,"uuid":"00000000-0000-0000-0000-000000000000"}
+  - {"name":"🇷🇺 RU-Moscow Hy2 · az.net","password":"00000000-0000-0000-0000-000000000000","port":44378,"server":"node.example.com","sni":"node.example.com","type":"hysteria2","udp":true}
+  - {"name":"🇹🇭 TH-TH Hy2 · az.net","password":"00000000-0000-0000-0000-000000000000","port":61486,"server":"node.example.com","sni":"node.example.com","type":"hysteria2","udp":true}
 proxy-groups:
   - name: PROXY
 "#;
@@ -2152,5 +2116,25 @@ proxy-groups:
         assert_eq!(sb_nodes.len(), 1);
         assert_eq!(sb_nodes[0].protocol, Protocol::Vless);
         assert!(sb_nodes[0].raw_proxy_config.is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_ports_hosts_and_deep_json_safely() {
+        assert!(parse_uri("vless://11111111-2222-3333-4444-555555555555@example.com:0#BadPort", "G").is_none());
+        let nested = format!("{}1{}", "[".repeat(64), "]".repeat(64));
+        assert!(parse_subscription_payload(&nested, "Deep").is_empty());
+        assert!(parse_uri("vless://11111111-2222-3333-4444-555555555555@%20%20:443#BadHost", "G").is_none());
+    }
+
+    #[test]
+    fn fresh_config_has_no_last_seen_version_while_legacy_defaults_cleanly() {
+        let fresh = StoredConfig::default();
+        assert!(fresh.settings.last_seen_version.is_none());
+        let legacy_json = r#"{"schema_version":2,"settings":{"dark_mode":true,"backdrop_preset":"SpotifyWrapped","backdrop_intensity":85,"connection_mode":"SystemProxy","routing_mode":"AllExceptRu","selected_server_id":null,"zapret_enabled":false,"selected_zapret_preset":"general","auto_connect_on_start":false,"start_minimized":false,"game_filter":true,"seen_announcement_id":"v2.1.2"},"subscriptions":[],"nodes":[],"migrated_legacy":true}"#;
+        let parsed: StoredConfig = serde_json::from_str(legacy_json).expect("legacy config parse");
+        assert!(parsed.settings.last_seen_version.is_none());
+        assert_eq!(parsed.settings.seen_announcement_id.as_deref(), Some("v2.1.2"));
+        assert!(parsed.settings.rgb_accent_enabled);
+        assert!(parsed.settings.telegram_dpi_enabled);
     }
 }

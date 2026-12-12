@@ -11,6 +11,9 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config_builder::build_citrus_config;
+use crate::pulse::{
+    PulseProbeMode, PulseSample, PulseStage, PulseState, compute_pulse_verdict, run_pulse_sample,
+};
 use crate::runner::{LogBuffer, ProcessRunner, discover_zapret_presets, push_log};
 use crate::subs::{
     SubscriptionFetchResult, fetch_subscription_nodes, load_or_migrate_config, now_label,
@@ -148,6 +151,12 @@ enum InternalEvent {
         notes: String,
     },
     UpdateFailed(String),
+    PulseProgress {
+        pct: u8,
+        step: String,
+    },
+    PulseBaselineDone(Result<PulseSample, String>),
+    PulseActiveDone(Result<PulseSample, String>),
 }
 
 /// Effective subscription User-Agent: per-subscription override, else the global mask.
@@ -219,7 +228,7 @@ async fn run_backend_loop(
         &logs,
         "core",
         LogLevel::Info,
-        "Remontyash Relay запущен (Citrus + Zapret 2.0.0)",
+        "ASTAT (85 At) запущен (Citrus + Zapret 2.0.0)",
     );
 
     if let Some(note) = &snapshot.read().migration_notice {
@@ -243,11 +252,16 @@ async fn run_backend_loop(
 
     let mut ping_in_flight = false;
     let mut failover_in_flight = false;
+    let mut ui_sleeping = false;
     let mut consecutive_ping_failures: u32 = 0;
     let mut next_ping_at = tokio::time::Instant::now() + Duration::from_secs(12);
     let mut next_update_at = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut pulse_job: Option<tokio::task::JoinHandle<()>> = None;
+    let mut pulse_chain_active = false;
+    let mut pulse_resume_tun_node: Option<ServerNode> = None;
+    let mut pulse_wait_tun_reconnect: Option<tokio::time::Instant> = None;
 
-    // Auto-start Zapret or VPN if enabled in settings
+    // Auto-start Zapret or Relay if enabled in settings
     if cfg.settings.zapret_enabled {
         if !is_elevated() {
             cfg.settings.zapret_enabled = false;
@@ -259,7 +273,11 @@ async fn run_backend_loop(
                 "Автозапуск Zapret 2.0.0 пропущен: требуются права администратора (UAC)",
             );
         } else {
-            match runner.start_zapret(&cfg.settings.selected_zapret_preset, cfg.settings.game_filter) {
+            match runner.start_zapret(
+                &cfg.settings.selected_zapret_preset,
+                cfg.settings.game_filter,
+                cfg.settings.telegram_dpi_enabled,
+            ) {
                 Ok(()) => active_zapret = Some(cfg.settings.selected_zapret_preset.clone()),
                 Err(e) => {
                     cfg.settings.zapret_enabled = false;
@@ -339,6 +357,25 @@ async fn run_backend_loop(
                             let pname = active_proxy_map.get(&node.id).cloned();
                             spawn_active_ping(&http, &ev_tx, node, pname);
                         }
+                        if pulse_wait_tun_reconnect.take().is_some() && pulse_chain_active {
+                            pulse_chain_active = false;
+                            let mode_label = connected_server
+                                .as_ref()
+                                .map(|n| format!("TUN Mode ({})", n.name))
+                                .unwrap_or_else(|| "TUN Mode".to_string());
+                            {
+                                let mut s = snapshot.write();
+                                s.pulse.stage = PulseStage::RunningActive;
+                                s.pulse.progress_pct = 55;
+                                s.pulse.current_step = format!("Замер через {mode_label}...");
+                            }
+                            pulse_job = Some(spawn_pulse_probe(
+                                PulseProbeMode::SystemTunOrZapret,
+                                mode_label,
+                                false,
+                                &ev_tx,
+                            ));
+                        }
                         sync_snapshot(
                             &snapshot,
                             &cfg,
@@ -352,6 +389,19 @@ async fn run_backend_loop(
                         );
                         wake();
                         continue;
+                    }
+                }
+
+                if let Some(deadline) = pulse_wait_tun_reconnect {
+                    if now >= deadline {
+                        pulse_wait_tun_reconnect = None;
+                        pulse_chain_active = false;
+                        let mut s = snapshot.write();
+                        s.pulse.stage = PulseStage::Error(
+                            "Таймаут восстановления туннеля для контрольного замера".to_string(),
+                        );
+                        s.pulse.progress_pct = 0;
+                        s.pulse.current_step.clear();
                     }
                 }
 
@@ -370,7 +420,7 @@ async fn run_backend_loop(
                     cfg.settings.zapret_enabled = false;
                 }
 
-                let sample = if conn_state == ConnectionState::Connected {
+                let sample = if conn_state == ConnectionState::Connected && !ui_sleeping {
                     telemetry.poll(&http, CLASH_API_ADDR).await
                 } else {
                     None
@@ -721,6 +771,166 @@ async fn run_backend_loop(
                         push_log(&logs, "upd", LogLevel::Warn, msg.clone());
                         snapshot.write().update_state = UpdateState::Failed(msg);
                     }
+                    InternalEvent::PulseProgress { pct, step } => {
+                        let mut s = snapshot.write();
+                        if matches!(s.pulse.stage, PulseStage::RunningBaseline | PulseStage::RunningActive) {
+                            s.pulse.progress_pct = pct;
+                            s.pulse.current_step = step;
+                        }
+                    }
+                    InternalEvent::PulseBaselineDone(res) => {
+                        pulse_job = None;
+                        match res {
+                            Ok(sample) => {
+                                {
+                                    let mut s = snapshot.write();
+                                    s.pulse.baseline = Some(sample.clone());
+                                }
+                                push_log(
+                                    &logs,
+                                    "pulse",
+                                    LogLevel::Info,
+                                    format!(
+                                        "Pulse эталон: {} Mbps | {} ms | {}%",
+                                        sample.download_mbps.map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".into()),
+                                        sample.ping_ms.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
+                                        sample.packet_loss_pct
+                                    ),
+                                );
+
+                                // If TUN was temporarily paused for baseline, reconnect it first
+                                if let Some(node) = pulse_resume_tun_node.take() {
+                                    let reconnect_ok = start_connection(
+                                        &node,
+                                        &cfg,
+                                        &mut runner,
+                                        &mut telemetry,
+                                        &mut conn_state,
+                                        &mut connected_since,
+                                        &mut connected_server,
+                                        &mut active_proxy_map,
+                                        &logs,
+                                    )
+                                    .is_ok();
+                                    if reconnect_ok && pulse_chain_active {
+                                        pulse_wait_tun_reconnect =
+                                            Some(tokio::time::Instant::now() + Duration::from_secs(12));
+                                        let mut s = snapshot.write();
+                                        s.pulse.stage = PulseStage::SwitchingToActive;
+                                        s.pulse.progress_pct = 50;
+                                        s.pulse.current_step =
+                                            "Восстановление TUN Mode перед контрольным замером...".to_string();
+                                    } else {
+                                        pulse_chain_active = false;
+                                        let mut s = snapshot.write();
+                                        s.pulse.stage = PulseStage::Completed;
+                                        s.pulse.progress_pct = 100;
+                                        s.pulse.current_step = "Эталонный профиль готов".to_string();
+                                    }
+                                } else if pulse_chain_active {
+                                    if let Some((probe_mode, label)) =
+                                        resolve_active_probe_target(&cfg, &conn_state, &connected_server, active_zapret.is_some())
+                                    {
+                                        {
+                                            let mut s = snapshot.write();
+                                            s.pulse.stage = PulseStage::RunningActive;
+                                            s.pulse.progress_pct = 55;
+                                            s.pulse.current_step = format!("Замер через {label}...");
+                                        }
+                                        pulse_job = Some(spawn_pulse_probe(probe_mode, label, false, &ev_tx));
+                                    } else {
+                                        pulse_chain_active = false;
+                                        let verdict = compute_pulse_verdict(
+                                            Some(&sample),
+                                            &sample,
+                                            cfg.settings.routing_mode,
+                                            false,
+                                            cfg.settings.telegram_dpi_enabled,
+                                        );
+                                        let mut s = snapshot.write();
+                                        s.pulse.active = Some(sample);
+                                        s.pulse.verdict = Some(verdict);
+                                        s.pulse.stage = PulseStage::Completed;
+                                        s.pulse.progress_pct = 100;
+                                        s.pulse.current_step =
+                                            "Эталон измерен (подключите узел или Local DPI для сравнения «До / После»)".to_string();
+                                    }
+                                } else {
+                                    let mut s = snapshot.write();
+                                    if let Some(ref act_sample) = s.pulse.active.clone() {
+                                        s.pulse.verdict = Some(compute_pulse_verdict(
+                                            Some(&sample),
+                                            act_sample,
+                                            cfg.settings.routing_mode,
+                                            active_zapret.is_some() && conn_state != ConnectionState::Connected,
+                                            cfg.settings.telegram_dpi_enabled,
+                                        ));
+                                    }
+                                    s.pulse.stage = PulseStage::Completed;
+                                    s.pulse.progress_pct = 100;
+                                    s.pulse.current_step = "Эталонный профиль обновлён".to_string();
+                                }
+                            }
+                            Err(err) => {
+                                pulse_chain_active = false;
+                                if let Some(node) = pulse_resume_tun_node.take() {
+                                    let _ = start_connection(
+                                        &node,
+                                        &cfg,
+                                        &mut runner,
+                                        &mut telemetry,
+                                        &mut conn_state,
+                                        &mut connected_since,
+                                        &mut connected_server,
+                                        &mut active_proxy_map,
+                                        &logs,
+                                    );
+                                }
+                                let mut s = snapshot.write();
+                                s.pulse.stage = PulseStage::Error(err.clone());
+                                s.pulse.progress_pct = 0;
+                                s.pulse.current_step = err;
+                            }
+                        }
+                    }
+                    InternalEvent::PulseActiveDone(res) => {
+                        pulse_job = None;
+                        pulse_chain_active = false;
+                        match res {
+                            Ok(sample) => {
+                                let is_local_dpi =
+                                    active_zapret.is_some() && conn_state != ConnectionState::Connected;
+                                let mut s = snapshot.write();
+                                let verdict = compute_pulse_verdict(
+                                    s.pulse.baseline.as_ref(),
+                                    &sample,
+                                    cfg.settings.routing_mode,
+                                    is_local_dpi,
+                                    cfg.settings.telegram_dpi_enabled,
+                                );
+                                push_log(
+                                    &logs,
+                                    "pulse",
+                                    LogLevel::Info,
+                                    format!(
+                                        "ASTAT Pulse вердикт: {:.1}/10 ({})",
+                                        verdict.score, verdict.grade
+                                    ),
+                                );
+                                s.pulse.active = Some(sample);
+                                s.pulse.verdict = Some(verdict);
+                                s.pulse.stage = PulseStage::Completed;
+                                s.pulse.progress_pct = 100;
+                                s.pulse.current_step = "Диагностика завершена".to_string();
+                            }
+                            Err(err) => {
+                                let mut s = snapshot.write();
+                                s.pulse.stage = PulseStage::Error(err.clone());
+                                s.pulse.progress_pct = 0;
+                                s.pulse.current_step = err;
+                            }
+                        }
+                    }
                 }
                 sync_snapshot(
                     &snapshot,
@@ -869,6 +1079,210 @@ async fn run_backend_loop(
                     UiAction::MarkAnnouncementRead(id) => {
                         cfg.settings.seen_announcement_id = Some(id);
                         let _ = save_config(&cfg);
+                    }
+                    UiAction::MarkVersionSeen(ver) => {
+                        cfg.settings.last_seen_version = Some(ver.clone());
+                        cfg.settings.seen_announcement_id = Some(format!("v{ver}"));
+                        let _ = save_config(&cfg);
+                    }
+                    UiAction::SetRgbAccentEnabled(v) => {
+                        cfg.settings.rgb_accent_enabled = v;
+                        let _ = save_config(&cfg);
+                    }
+                    UiAction::SetTelegramDpiEnabled(v) => {
+                        cfg.settings.telegram_dpi_enabled = v;
+                        let _ = save_config(&cfg);
+                        if cfg.settings.zapret_enabled {
+                            match runner.start_zapret(
+                                &cfg.settings.selected_zapret_preset,
+                                cfg.settings.game_filter,
+                                v,
+                            ) {
+                                Ok(()) => {
+                                    active_zapret = Some(cfg.settings.selected_zapret_preset.clone());
+                                }
+                                Err(e) => push_log(&logs, "zapret", LogLevel::Error, e),
+                            }
+                        }
+                    }
+                    UiAction::RunPulseBaseline { force_refresh } => {
+                        if let Some(handle) = pulse_job.take() {
+                            handle.abort();
+                        }
+                        pulse_chain_active = false;
+                        pulse_wait_tun_reconnect = None;
+                        pulse_resume_tun_node = None;
+
+                        let cached_ok = !force_refresh
+                            && snapshot.read().pulse.baseline.as_ref().is_some_and(|b| {
+                                Local::now().timestamp() - b.timestamp_epoch < 1800
+                            });
+                        if cached_ok {
+                            let mut s = snapshot.write();
+                            s.pulse.stage = PulseStage::Completed;
+                            s.pulse.progress_pct = 100;
+                            s.pulse.current_step = "Использован свежий эталонный замер (< 30 мин)".to_string();
+                        } else {
+                            if cfg.settings.connection_mode == ConnectionMode::VpnTun
+                                && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting)
+                            {
+                                pulse_resume_tun_node = connected_server.clone();
+                                graceful_disable_tun(&http, CLASH_API_ADDR).await;
+                                stop_connection(
+                                    &mut runner,
+                                    &mut telemetry,
+                                    &mut conn_state,
+                                    &mut connected_since,
+                                    &mut connected_server,
+                                    &mut active_proxy_map,
+                                );
+                            }
+                            {
+                                let mut s = snapshot.write();
+                                s.pulse.stage = PulseStage::RunningBaseline;
+                                s.pulse.progress_pct = 8;
+                                s.pulse.current_step = "Эталонный замер прямого канала...".to_string();
+                            }
+                            pulse_job = Some(spawn_pulse_probe(
+                                PulseProbeMode::DirectBaseline,
+                                "Прямой канал".to_string(),
+                                true,
+                                &ev_tx,
+                            ));
+                        }
+                    }
+                    UiAction::RunPulseActive => {
+                        if let Some(handle) = pulse_job.take() {
+                            handle.abort();
+                        }
+                        pulse_chain_active = false;
+                        pulse_wait_tun_reconnect = None;
+                        if let Some((probe_mode, label)) =
+                            resolve_active_probe_target(&cfg, &conn_state, &connected_server, active_zapret.is_some())
+                        {
+                            {
+                                let mut s = snapshot.write();
+                                s.pulse.stage = PulseStage::RunningActive;
+                                s.pulse.progress_pct = 55;
+                                s.pulse.current_step = format!("Замер через {label}...");
+                            }
+                            pulse_job = Some(spawn_pulse_probe(probe_mode, label, false, &ev_tx));
+                        } else {
+                            let mut s = snapshot.write();
+                            s.pulse.stage = PulseStage::Error(
+                                "Подключите узел или включите Local DPI для контрольного замера".to_string(),
+                            );
+                            s.pulse.progress_pct = 0;
+                        }
+                    }
+                    UiAction::RunPulseFull { force_refresh } => {
+                        if let Some(handle) = pulse_job.take() {
+                            handle.abort();
+                        }
+                        pulse_wait_tun_reconnect = None;
+                        pulse_resume_tun_node = None;
+
+                        let cached_baseline = if !force_refresh {
+                            snapshot
+                                .read()
+                                .pulse
+                                .baseline
+                                .as_ref()
+                                .filter(|b| Local::now().timestamp() - b.timestamp_epoch < 1800)
+                                .cloned()
+                        } else {
+                            None
+                        };
+
+                        if cached_baseline.is_some() {
+                            if let Some((probe_mode, label)) =
+                                resolve_active_probe_target(&cfg, &conn_state, &connected_server, active_zapret.is_some())
+                            {
+                                pulse_chain_active = false;
+                                {
+                                    let mut s = snapshot.write();
+                                    s.pulse.stage = PulseStage::RunningActive;
+                                    s.pulse.progress_pct = 55;
+                                    s.pulse.current_step = format!("Эталон в кеше — замер через {label}...");
+                                }
+                                pulse_job = Some(spawn_pulse_probe(probe_mode, label, false, &ev_tx));
+                            } else {
+                                pulse_chain_active = true;
+                                {
+                                    let mut s = snapshot.write();
+                                    s.pulse.stage = PulseStage::RunningBaseline;
+                                    s.pulse.progress_pct = 8;
+                                    s.pulse.current_step = "Эталонный замер прямого канала...".to_string();
+                                }
+                                pulse_job = Some(spawn_pulse_probe(
+                                    PulseProbeMode::DirectBaseline,
+                                    "Прямой канал".to_string(),
+                                    true,
+                                    &ev_tx,
+                                ));
+                            }
+                        } else {
+                            pulse_chain_active = true;
+                            if cfg.settings.connection_mode == ConnectionMode::VpnTun
+                                && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting)
+                            {
+                                pulse_resume_tun_node = connected_server.clone();
+                                graceful_disable_tun(&http, CLASH_API_ADDR).await;
+                                stop_connection(
+                                    &mut runner,
+                                    &mut telemetry,
+                                    &mut conn_state,
+                                    &mut connected_since,
+                                    &mut connected_server,
+                                    &mut active_proxy_map,
+                                );
+                            }
+                            {
+                                let mut s = snapshot.write();
+                                s.pulse.stage = PulseStage::RunningBaseline;
+                                s.pulse.progress_pct = 8;
+                                s.pulse.current_step = "Шаг 1/2: замер прямого канала без туннеля...".to_string();
+                            }
+                            pulse_job = Some(spawn_pulse_probe(
+                                PulseProbeMode::DirectBaseline,
+                                "Прямой канал".to_string(),
+                                true,
+                                &ev_tx,
+                            ));
+                        }
+                    }
+                    UiAction::CancelPulse => {
+                        if let Some(handle) = pulse_job.take() {
+                            handle.abort();
+                        }
+                        pulse_chain_active = false;
+                        pulse_wait_tun_reconnect = None;
+                        if let Some(node) = pulse_resume_tun_node.take() {
+                            let _ = start_connection(
+                                &node,
+                                &cfg,
+                                &mut runner,
+                                &mut telemetry,
+                                &mut conn_state,
+                                &mut connected_since,
+                                &mut connected_server,
+                                &mut active_proxy_map,
+                                &logs,
+                            );
+                        }
+                        let mut s = snapshot.write();
+                        s.pulse.stage = PulseStage::Idle;
+                        s.pulse.progress_pct = 0;
+                        s.pulse.current_step.clear();
+                    }
+                    UiAction::ResetPulse => {
+                        if let Some(handle) = pulse_job.take() {
+                            handle.abort();
+                        }
+                        pulse_chain_active = false;
+                        pulse_wait_tun_reconnect = None;
+                        pulse_resume_tun_node = None;
+                        snapshot.write().pulse = PulseState::default();
                     }
                     UiAction::ImportTextOrUri(text) => {
                         let trimmed = text.trim();
@@ -1180,7 +1594,11 @@ async fn run_backend_loop(
                         cfg.settings.zapret_enabled = enable;
                         let _ = save_config(&cfg);
                         if enable {
-                            match runner.start_zapret(&cfg.settings.selected_zapret_preset, cfg.settings.game_filter) {
+                            match runner.start_zapret(
+                                &cfg.settings.selected_zapret_preset,
+                                cfg.settings.game_filter,
+                                cfg.settings.telegram_dpi_enabled,
+                            ) {
                                 Ok(()) => active_zapret = Some(cfg.settings.selected_zapret_preset.clone()),
                                 Err(e) => {
                                     cfg.settings.zapret_enabled = false;
@@ -1197,7 +1615,11 @@ async fn run_backend_loop(
                         cfg.settings.selected_zapret_preset = preset_id.clone();
                         let _ = save_config(&cfg);
                         if cfg.settings.zapret_enabled {
-                            match runner.start_zapret(&preset_id, cfg.settings.game_filter) {
+                            match runner.start_zapret(
+                                &preset_id,
+                                cfg.settings.game_filter,
+                                cfg.settings.telegram_dpi_enabled,
+                            ) {
                                 Ok(()) => active_zapret = Some(preset_id),
                                 Err(e) => push_log(&logs, "zapret", LogLevel::Error, e),
                             }
@@ -1280,6 +1702,25 @@ async fn run_backend_loop(
                             std::process::exit(0);
                         }
                     }
+                    UiAction::SetUiSleeping(sleep) => {
+                        ui_sleeping = sleep;
+                        if !sleep && conn_state == ConnectionState::Connected {
+                            let sample = telemetry.poll(&http, CLASH_API_ADDR).await;
+                            sync_snapshot(
+                                &snapshot,
+                                &cfg,
+                                &conn_state,
+                                connected_since,
+                                &connected_server,
+                                &mut runner,
+                                active_zapret.clone(),
+                                &logs,
+                                sample,
+                            );
+                            wake();
+                            continue;
+                        }
+                    }
                     UiAction::Shutdown => {
                         if cfg.settings.connection_mode == ConnectionMode::VpnTun
                             && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting)
@@ -1341,7 +1782,7 @@ fn start_connection(
     logs: &LogBuffer,
 ) -> Result<(), String> {
     if cfg.settings.connection_mode == ConnectionMode::VpnTun && !is_elevated() {
-        let msg = "Для режима VPN (TUN) требуются права администратора".to_string();
+        let msg = "Для режима TUN Mode требуются права администратора".to_string();
         *conn_state = ConnectionState::Error(msg.clone());
         push_log(logs, "sys", LogLevel::Error, &msg);
         return Err(msg);
@@ -1445,4 +1886,61 @@ fn sync_snapshot(
         s.session_up = sm.session_up;
         s.app_traffic = sm.app_traffic;
     }
+}
+
+fn resolve_active_probe_target(
+    cfg: &StoredConfig,
+    conn_state: &ConnectionState,
+    connected_server: &Option<ServerNode>,
+    zapret_active: bool,
+) -> Option<(PulseProbeMode, String)> {
+    if *conn_state == ConnectionState::Connected {
+        let node_name = connected_server
+            .as_ref()
+            .map(|n| crate::clean_node_display_name(&n.name, n.country_code.as_deref()))
+            .unwrap_or_else(|| "Relay".to_string());
+        match cfg.settings.connection_mode {
+            ConnectionMode::VpnTun => Some((PulseProbeMode::SystemTunOrZapret, format!("TUN Mode ({node_name})"))),
+            ConnectionMode::SystemProxy | ConnectionMode::Local => {
+                Some((PulseProbeMode::LocalProxy, format!("Proxy ({node_name})")))
+            }
+        }
+    } else if zapret_active {
+        Some((
+            PulseProbeMode::SystemTunOrZapret,
+            format!("Local DPI ({})", cfg.settings.selected_zapret_preset),
+        ))
+    } else {
+        None
+    }
+}
+
+fn spawn_pulse_probe(
+    mode: PulseProbeMode,
+    mode_label: String,
+    is_baseline: bool,
+    ev_tx: &UnboundedSender<InternalEvent>,
+) -> tokio::task::JoinHandle<()> {
+    let etx = ev_tx.clone();
+    tokio::spawn(async move {
+        let tx_prog = etx.clone();
+        let res = run_pulse_sample(mode, mode_label, move |raw_pct, step| {
+            let scaled = if is_baseline {
+                raw_pct / 2
+            } else {
+                50 + (raw_pct / 2)
+            };
+            let _ = tx_prog.send(InternalEvent::PulseProgress {
+                pct: scaled.min(98),
+                step: step.to_string(),
+            });
+        })
+        .await;
+        let ev = if is_baseline {
+            InternalEvent::PulseBaselineDone(res)
+        } else {
+            InternalEvent::PulseActiveDone(res)
+        };
+        let _ = etx.send(ev);
+    })
 }

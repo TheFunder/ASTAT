@@ -32,12 +32,12 @@ export function Sidebar({
 
   return (
     <aside className="sidebar glass">
-      <Tooltip tip="Remontyash Relay" placement="right">
+      <Tooltip tip="ASTAT • 85 At" placement="right">
         <button
           type="button"
           className="logo-tile"
           onClick={() => onNavigate("home")}
-          aria-label="Remontyash Relay"
+          aria-label="ASTAT"
         >
           <img src={logoUrl} alt="" draggable={false} />
         </button>
@@ -88,7 +88,7 @@ function NavTile({
     <Tooltip tip={label} placement="right">
       <button
         type="button"
-        className={`nav-tile ${active ? "active" : ""}`}
+        className={`nav-tile ${active ? "active rgb-focus" : ""}`}
         onClick={onClick}
         aria-label={label}
         aria-current={active ? "page" : undefined}

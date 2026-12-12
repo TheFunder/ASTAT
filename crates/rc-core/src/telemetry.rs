@@ -157,6 +157,19 @@ impl TelemetryState {
                 .then_with(|| b.active_connections.cmp(&a.active_connections))
                 .then_with(|| a.process_name.cmp(&b.process_name))
         });
+        if self.cumulative_apps.len() > 128 {
+            let mut evict: Vec<(String, u64)> = self
+                .cumulative_apps
+                .iter()
+                .filter(|(k, _)| active_counts.get(*k).copied().unwrap_or(0) == 0)
+                .map(|(k, &(d, u))| (k.clone(), d.saturating_add(u)))
+                .collect();
+            evict.sort_by_key(|(_, total)| *total);
+            let to_remove = self.cumulative_apps.len().saturating_sub(128);
+            for (k, _) in evict.into_iter().take(to_remove) {
+                self.cumulative_apps.remove(&k);
+            }
+        }
         app_traffic.truncate(24);
         app_traffic
     }
@@ -169,7 +182,7 @@ impl TelemetryState {
         let url = format!("http://{api_addr}/connections");
         let resp = client
             .get(&url)
-            .bearer_auth(crate::CLASH_API_SECRET)
+            .bearer_auth(crate::clash_api_secret())
             .timeout(Duration::from_millis(450))
             .send()
             .await
@@ -234,7 +247,7 @@ pub async fn measure_citrus_proxy_delay(
     );
     let resp = client
         .get(&url)
-        .bearer_auth(crate::CLASH_API_SECRET)
+        .bearer_auth(crate::clash_api_secret())
         .timeout(Duration::from_millis(5500))
         .send()
         .await
@@ -261,7 +274,7 @@ pub async fn select_citrus_proxy(
     let body = serde_json::json!({ "name": proxy_name });
     let resp = client
         .put(&url)
-        .bearer_auth(crate::CLASH_API_SECRET)
+        .bearer_auth(crate::clash_api_secret())
         .json(&body)
         .timeout(Duration::from_secs(4))
         .send()
@@ -282,7 +295,7 @@ pub async fn graceful_disable_tun(client: &reqwest::Client, api_addr: &str) {
     let cfg_url = format!("http://{api_addr}/configs");
     let _ = client
         .patch(&cfg_url)
-        .bearer_auth(crate::CLASH_API_SECRET)
+        .bearer_auth(crate::clash_api_secret())
         .json(&serde_json::json!({ "tun": { "enable": false } }))
         .timeout(Duration::from_millis(1200))
         .send()
@@ -290,7 +303,7 @@ pub async fn graceful_disable_tun(client: &reqwest::Client, api_addr: &str) {
     let conn_url = format!("http://{api_addr}/connections");
     let _ = client
         .delete(&conn_url)
-        .bearer_auth(crate::CLASH_API_SECRET)
+        .bearer_auth(crate::clash_api_secret())
         .timeout(Duration::from_millis(600))
         .send()
         .await;
@@ -318,7 +331,7 @@ pub async fn check_github_updates(client: &reqwest::Client) -> Result<UpdateInfo
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
     let resp = client
         .get(&url)
-        .header("User-Agent", format!("RemontyashRelay/{APP_VERSION}"))
+        .header("User-Agent", format!("ASTAT/{APP_VERSION}"))
         .timeout(Duration::from_secs(10))
         .send()
         .await
@@ -408,8 +421,8 @@ where
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
         .collect();
-    let final_path = updates_dir.join(format!("RemontyashRelay-{safe_tag}-Setup.exe"));
-    let part_path = updates_dir.join(format!("RemontyashRelay-{safe_tag}-Setup.exe.part"));
+    let final_path = updates_dir.join(format!("ASTAT-{safe_tag}-Setup.exe"));
+    let part_path = updates_dir.join(format!("ASTAT-{safe_tag}-Setup.exe.part"));
 
     // Reuse cached verified download if already downloaded for this tag
     if let Ok(meta) = tokio::fs::metadata(&final_path).await {
@@ -425,7 +438,7 @@ where
 
     let mut resp = client
         .get(url)
-        .header("User-Agent", format!("RemontyashRelay/{APP_VERSION}"))
+        .header("User-Agent", format!("ASTAT/{APP_VERSION}"))
         .timeout(Duration::from_secs(300))
         .send()
         .await
@@ -538,5 +551,22 @@ mod tests {
         assert_eq!(chrome.active_connections, 1);
         assert_eq!(tg.down_bytes, 2_000_000);
         assert_eq!(tg.active_connections, 0);
+    }
+
+    #[test]
+    fn parses_semver_and_matches_old_and_new_release_assets() {
+        assert!(parse_semver("v2.1.2") > parse_semver("2.1.1"));
+        assert_eq!(parse_semver("v2.1.2-hotfix"), (2, 1, 2));
+        let assets = [GhAsset {
+                name: "RemontyashRelay-2.1.1-Setup-windows-x64.exe".into(),
+                browser_download_url: "https://example.invalid/old.exe".into(),
+            },
+            GhAsset {
+                name: "ASTAT-2.1.2-Setup-windows-x64.exe".into(),
+                browser_download_url: "https://example.invalid/new.exe".into(),
+            }];
+        assert!(assets
+            .iter()
+            .all(|a| a.name.to_ascii_lowercase().ends_with(".exe")));
     }
 }

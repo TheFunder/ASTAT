@@ -1,0 +1,367 @@
+import { useState } from "react";
+import type { Action, PulseSample, PulseState, RoutingMode } from "../types";
+import { Icon } from "./Icons";
+import { Nested, ProgressBar } from "./ui";
+
+export function PulseModal({
+  open,
+  pulse,
+  isConnected,
+  zapretRunning,
+  routingMode,
+  act,
+  onOpenServers,
+  onClose,
+}: {
+  open: boolean;
+  pulse: PulseState;
+  isConnected: boolean;
+  zapretRunning: boolean;
+  routingMode: RoutingMode;
+  act: (action: Action) => void;
+  onOpenServers: () => void;
+  onClose: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  if (!open) return null;
+
+  const busy =
+    pulse.stage === "RunningBaseline" ||
+    pulse.stage === "SwitchingToActive" ||
+    pulse.stage === "RunningActive";
+
+  const errText =
+    typeof pulse.stage === "object" && "Error" in pulse.stage ? pulse.stage.Error : null;
+
+  const verdict = pulse.verdict;
+  const scoreColor =
+    !verdict
+      ? "var(--text-2)"
+      : verdict.score >= 8.5
+        ? "#34d399"
+        : verdict.score >= 6.8
+          ? "var(--accent)"
+          : verdict.score >= 4.5
+            ? "var(--warn)"
+            : "var(--danger)";
+
+  const hasActiveRoute = isConnected || zapretRunning;
+
+  const handleHint = (kind: string) => {
+    if (kind === "switch_node") {
+      onClose();
+      onOpenServers();
+      return;
+    }
+    if (kind === "enable_smart_ru") {
+      if (routingMode !== "AllExceptRu") {
+        act({ SetRoutingMode: "AllExceptRu" });
+      }
+      return;
+    }
+    if (kind === "enable_telegram_dpi") {
+      act({ SetTelegramDpiEnabled: true });
+      return;
+    }
+    if (kind === "copy_report" && verdict?.anonymized_report) {
+      navigator.clipboard
+        ?.writeText(verdict.anonymized_report)
+        .then(() => {
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 1800);
+        })
+        .catch(() => undefined);
+    }
+  };
+
+  return (
+    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="ASTAT Pulse диагностика">
+      <div className="modal-card w-[760px] max-w-full" style={{ padding: "24px 26px" }}>
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="badge-new rgb-focus">ASTAT PULSE</span>
+              <span className="font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                Движок «До / После»
+              </span>
+            </div>
+            <h2 className="font-display font-semibold text-[20px] mt-1.5" style={{ color: "var(--text-1)" }}>
+              Диагностика маршрута и разблокировки
+            </h2>
+          </div>
+
+          <button
+            type="button"
+            className="icon-btn shrink-0"
+            onClick={onClose}
+            aria-label="Закрыть диагностику"
+          >
+            <Icon name="x" size={16} />
+          </button>
+        </div>
+
+        {/* Action toolbar */}
+        <div className="flex flex-wrap items-center gap-2 mt-4">
+          <button
+            type="button"
+            className="btn btn-accent rgb-focus h-[36px] px-4"
+            disabled={busy}
+            onClick={() => act({ RunPulseFull: { force_refresh: false } })}
+          >
+            <Icon name="gauge" size={15} />
+            {busy ? "Идёт замер..." : "Полный тест «До / После»"}
+          </button>
+          <button
+            type="button"
+            className="btn btn-glass h-[36px] px-3.5"
+            disabled={busy}
+            onClick={() => act({ RunPulseBaseline: { force_refresh: true } })}
+          >
+            Обновить эталон (До)
+          </button>
+          {hasActiveRoute ? (
+            <button
+              type="button"
+              className="btn btn-glass h-[36px] px-3.5"
+              disabled={busy}
+              onClick={() => act("RunPulseActive")}
+            >
+              Замерить активный маршрут
+            </button>
+          ) : null}
+          {busy ? (
+            <button
+              type="button"
+              className="btn btn-danger-ghost h-[36px] ml-auto"
+              onClick={() => act("CancelPulse")}
+            >
+              Отменить
+            </button>
+          ) : pulse.baseline || pulse.active ? (
+            <button
+              type="button"
+              className="btn btn-glass h-[36px] ml-auto"
+              onClick={() => act("ResetPulse")}
+            >
+              Сбросить
+            </button>
+          ) : null}
+        </div>
+
+        {/* Progress / Error */}
+        {busy || pulse.current_step ? (
+          <Nested radius={14} className="mt-3 p-3">
+            <div className="flex items-center justify-between gap-2 text-[12px]">
+              <span style={{ color: errText ? "var(--danger)" : "var(--text-2)" }}>
+                {errText ?? (pulse.current_step || "Готово к диагностике")}
+              </span>
+              <span className="font-mono tabular-nums text-[11px]" style={{ color: "var(--text-muted)" }}>
+                {pulse.progress_pct}%
+              </span>
+            </div>
+            <div className="mt-2">
+              <ProgressBar
+                value={pulse.progress_pct / 100}
+                color={errText ? "var(--danger)" : undefined}
+              />
+            </div>
+          </Nested>
+        ) : null}
+
+        {/* Verdict Hero */}
+        {verdict ? (
+          <Nested radius={18} className="mt-3.5 p-4">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-4">
+              <div
+                className="shrink-0 w-[86px] h-[72px] rounded-[16px] flex flex-col items-center justify-center"
+                style={{
+                  background: "var(--item)",
+                  border: `1px solid color-mix(in srgb, ${scoreColor} 45%, transparent)`,
+                }}
+              >
+                <div
+                  className="font-mono font-bold text-[24px] leading-none tabular-nums"
+                  style={{ color: scoreColor }}
+                >
+                  {verdict.score.toFixed(1)}
+                </div>
+                <div className="font-mono text-[10px] mt-1" style={{ color: "var(--text-muted)" }}>
+                  из 10.0
+                </div>
+              </div>
+
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[14.5px] font-semibold" style={{ color: "var(--text-1)" }}>
+                    {verdict.headline}
+                  </span>
+                  <span
+                    className="chip"
+                    style={{
+                      background: `color-mix(in srgb, ${scoreColor} 16%, transparent)`,
+                      color: scoreColor,
+                    }}
+                  >
+                    {verdict.grade}
+                  </span>
+                </div>
+                <div className="text-[12.5px] mt-1" style={{ color: "var(--text-2)" }}>
+                  {verdict.summary}
+                </div>
+                {verdict.findings.length > 0 ? (
+                  <div className="flex flex-col gap-1 mt-2">
+                    {verdict.findings.map((f) => (
+                      <div key={f} className="text-[11.5px]" style={{ color: "var(--text-muted)" }}>
+                        • {f}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+
+            {verdict.hints.length > 0 ? (
+              <div className="flex flex-wrap gap-2 mt-3.5 pt-3" style={{ borderTop: "1px solid var(--item)" }}>
+                {verdict.hints.map((hint) => {
+                  const isCopy = hint.action_kind === "copy_report";
+                  return (
+                    <button
+                      key={hint.id}
+                      type="button"
+                      className={`btn h-[32px] px-3.5 text-[11.5px] ${
+                        isCopy ? "btn-glass" : "btn-muted"
+                      }`}
+                      onClick={() => handleHint(hint.action_kind)}
+                    >
+                      {isCopy && copied ? "Отчёт скопирован" : hint.label}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+          </Nested>
+        ) : null}
+
+        {/* Before / After comparison cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3.5">
+          <SampleCard title="До (Прямой канал)" sample={pulse.baseline} emptyHint="Нажмите «Полный тест» или «Обновить эталон»." />
+          <SampleCard
+            title="После (Активный маршрут)"
+            sample={pulse.active}
+            baseline={pulse.baseline}
+            emptyHint={
+              hasActiveRoute
+                ? "Нажмите «Замерить активный маршрут»."
+                : "Подключите узел или включите Zapret 2.0 для сравнения."
+            }
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SampleCard({
+  title,
+  sample,
+  baseline,
+  emptyHint,
+}: {
+  title: string;
+  sample: PulseSample | null;
+  baseline?: PulseSample | null;
+  emptyHint: string;
+}) {
+  if (!sample) {
+    return (
+      <Nested radius={16} className="p-4 flex flex-col justify-center min-h-[170px]">
+        <div className="section-label">{title}</div>
+        <div className="text-[12px] mt-2" style={{ color: "var(--text-muted)" }}>
+          {emptyHint}
+        </div>
+      </Nested>
+    );
+  }
+
+  const downDelta =
+    baseline?.download_mbps && sample.download_mbps
+      ? Math.round(((sample.download_mbps - baseline.download_mbps) / baseline.download_mbps) * 100)
+      : null;
+
+  return (
+    <Nested radius={16} className="p-4">
+      <div className="flex items-center justify-between gap-2">
+        <span className="section-label">{title}</span>
+        <span className="chip">{sample.country_code ?? "—"}</span>
+      </div>
+      <div className="text-[12px] truncate mt-1" style={{ color: "var(--text-2)" }} title={sample.isp ?? undefined}>
+        {sample.mode_label} {sample.isp ? `• ${sample.isp}` : ""}
+      </div>
+
+      <div className="grid grid-cols-3 gap-2 mt-3">
+        <MetricCell
+          label="Download"
+          value={sample.download_mbps !== null ? `${sample.download_mbps.toFixed(1)} Mbps` : "—"}
+          delta={downDelta !== null ? `${downDelta >= 0 ? "+" : ""}${downDelta}%` : undefined}
+        />
+        <MetricCell
+          label="Upload"
+          value={sample.upload_mbps !== null ? `${sample.upload_mbps.toFixed(1)} Mbps` : "—"}
+        />
+        <MetricCell
+          label="Ping / Loss"
+          value={sample.ping_ms !== null ? `${sample.ping_ms} ms` : "—"}
+          delta={`J ${sample.jitter_ms ?? 0}ms • L ${sample.packet_loss_pct}%`}
+        />
+      </div>
+
+      <div className="mt-3 pt-2.5 flex flex-wrap gap-1.5" style={{ borderTop: "1px solid var(--item)" }}>
+        {sample.services.map((svc) => (
+          <span
+            key={svc.id}
+            title={`${svc.category.toUpperCase()} • ${svc.detail}${svc.latency_ms ? ` (${svc.latency_ms} ms)` : ""}`}
+            className="chip tabular-nums"
+            style={{
+              height: 21,
+              fontSize: 10,
+              background: svc.reachable
+                ? "rgba(52, 211, 153, 0.14)"
+                : "rgba(248, 113, 113, 0.14)",
+              color: svc.reachable ? "#34d399" : "var(--danger)",
+            }}
+          >
+            {svc.label}
+            {svc.latency_ms ? ` ${svc.latency_ms}ms` : ""}
+          </span>
+        ))}
+      </div>
+    </Nested>
+  );
+}
+
+function MetricCell({
+  label,
+  value,
+  delta,
+}: {
+  label: string;
+  value: string;
+  delta?: string;
+}) {
+  return (
+    <div className="rounded-[12px] p-2" style={{ background: "var(--item)" }}>
+      <div className="text-[10px] font-mono uppercase" style={{ color: "var(--text-muted)" }}>
+        {label}
+      </div>
+      <div className="font-mono font-semibold text-[12.5px] tabular-nums mt-0.5 truncate" style={{ color: "var(--text-1)" }}>
+        {value}
+      </div>
+      {delta ? (
+        <div className="font-mono text-[10px] tabular-nums truncate mt-0.5" style={{ color: "var(--text-muted)" }}>
+          {delta}
+        </div>
+      ) : null}
+    </div>
+  );
+}

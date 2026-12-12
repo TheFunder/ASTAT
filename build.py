@@ -25,14 +25,14 @@ DIST_DIR = ROOT / "dist"
 STAGE_DIR = DIST_DIR / "stage"
 LICENSES_DIR = STAGE_DIR / "licenses"
 
-APP_VERSION = "2.1.0"
-APP_VERSION_NUMERIC = "2.1.0.0"
-INSTALLER_VERSION = "2.1.0"
-INSTALLER_NAME = f"RemontyashRelay-{INSTALLER_VERSION}-Setup-windows-x64"
-PORTABLE_NAME = f"RemontyashRelay-{INSTALLER_VERSION}-windows-x64"
+APP_VERSION = "3.0.0"
+APP_VERSION_NUMERIC = "3.0.0.0"
+INSTALLER_VERSION = "3.0.0"
+INSTALLER_NAME = f"ASTAT-{INSTALLER_VERSION}-Setup-windows-x64"
+PORTABLE_NAME = f"ASTAT-{INSTALLER_VERSION}-windows-x64"
 EXE_NAME = "RemontyashConnect.exe"
 
-GITHUB_API_HEADERS = {"User-Agent": "RemontyashRelay-Builder/2.1"}
+GITHUB_API_HEADERS = {"User-Agent": "ASTAT-Builder/3.0.0"}
 
 # Verified release fallbacks in case GitHub API rate limits anonymous requests.
 FALLBACK_CITRUS_URL = (
@@ -220,6 +220,18 @@ def fetch_zapret(zapret_dir: Path) -> None:
         "ipset-exclude-user.txt": "203.0.113.113/32\n",
         "list-general-user.txt": "domain.example.abc\n",
         "list-exclude-user.txt": "domain.example.abc\n",
+        "ipset-telegram.txt": (
+            "91.108.4.0/22\n"
+            "91.108.8.0/22\n"
+            "91.108.12.0/22\n"
+            "91.108.16.0/22\n"
+            "91.108.20.0/22\n"
+            "91.108.56.0/22\n"
+            "91.105.192.0/23\n"
+            "149.154.160.0/20\n"
+            "185.76.151.0/24\n"
+            "95.161.64.0/20\n"
+        ),
     }
     for fname, body in stubs.items():
         fpath = lists_dir / fname

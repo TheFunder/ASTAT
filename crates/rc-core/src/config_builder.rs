@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    CLASH_API_ADDR, CLASH_API_SECRET, ConnectionMode, MIXED_PROXY_PORT, Protocol, RoutingMode,
+    CLASH_API_ADDR, clash_api_secret, ConnectionMode, MIXED_PROXY_PORT, Protocol, RoutingMode,
     ServerNode,
 };
 
@@ -59,11 +59,12 @@ pub fn build_citrus_config(
 
     let tun_enable = mode == ConnectionMode::VpnTun;
 
-    let mut rules = vec![
+    let rules = &mut vec![
         Value::String("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".to_string()),
         Value::String("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".to_string()),
         Value::String("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve".to_string()),
         Value::String("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_string()),
+        Value::String("IP-CIDR6,::/0,REJECT,no-resolve".to_string()),
     ];
 
     match routing {
@@ -86,10 +87,10 @@ pub fn build_citrus_config(
         "mixed-port": MIXED_PROXY_PORT,
         "allow-lan": false,
         "mode": "rule",
-        "log-level": "info",
+        "log-level": if cfg!(debug_assertions) { "info" } else { "warning" },
         "ipv6": false,
         "external-controller": CLASH_API_ADDR,
-        "secret": CLASH_API_SECRET,
+        "secret": clash_api_secret(),
         "geodata-mode": true,
         "geo-auto-update": false,
         "find-process-mode": "always",
@@ -109,8 +110,9 @@ pub fn build_citrus_config(
         },
         "dns": {
             "enable": true,
-            "listen": ":1053",
+            "listen": "127.0.0.1:1053",
             "ipv6": false,
+            "respect-rules": true,
             "enhanced-mode": "fake-ip",
             "fake-ip-range": "198.18.0.1/16",
             "fake-ip-filter-mode": "blacklist",
@@ -144,13 +146,14 @@ pub fn build_citrus_config(
         },
         "tun": {
             "enable": tun_enable,
-            "device": "RemontyashRelay",
+            "device": "ASTAT",
             "stack": "gvisor",
             "auto-route": true,
             "auto-detect-interface": true,
-            "strict-route": false,
+            "strict-route": true,
             "dns-hijack": [
-                "any:53"
+                "any:53",
+                "tcp://any:53"
             ]
         },
         "proxies": proxies_json,
@@ -439,16 +442,20 @@ mod tests {
             "G",
         )
         .unwrap();
-        let (cfg, _) = build_citrus_config(&node, &[node.clone()], ConnectionMode::VpnTun, RoutingMode::AllExceptRu);
+        let (cfg, _) = build_citrus_config(&node, std::slice::from_ref(&node), ConnectionMode::VpnTun, RoutingMode::AllExceptRu);
         assert_eq!(cfg["tun"]["enable"], true);
+        assert_eq!(cfg["tun"]["device"], "ASTAT");
         assert_eq!(cfg["tun"]["stack"], "gvisor");
-        assert_eq!(cfg["tun"]["strict-route"], false);
-        assert_eq!(cfg["dns"]["listen"], ":1053");
+        assert_eq!(cfg["tun"]["strict-route"], true);
+        assert_eq!(cfg["tun"]["dns-hijack"], json!(["any:53", "tcp://any:53"]));
+        assert_eq!(cfg["dns"]["listen"], "127.0.0.1:1053");
+        assert_eq!(cfg["dns"]["respect-rules"], true);
         assert_eq!(cfg["sniffer"]["enable"], true);
         assert_eq!(cfg["proxies"][0]["type"], "hysteria2");
         assert_eq!(cfg["proxies"][0]["obfs"], "gecko");
         assert_eq!(cfg["proxies"][0]["obfs-password"], "gpass");
         let rules = cfg["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r == "IP-CIDR6,::/0,REJECT,no-resolve"));
         assert!(rules.iter().any(|r| r == "GEOSITE,category-ru,DIRECT"));
         assert!(rules.iter().any(|r| r == "GEOIP,RU,DIRECT"));
     }
@@ -460,7 +467,7 @@ mod tests {
             "G",
         )
         .unwrap();
-        let (cfg, _) = build_citrus_config(&node, &[node.clone()], ConnectionMode::SystemProxy, RoutingMode::OnlyRu);
+        let (cfg, _) = build_citrus_config(&node, std::slice::from_ref(&node), ConnectionMode::SystemProxy, RoutingMode::OnlyRu);
         assert_eq!(cfg["tun"]["enable"], false);
         assert_eq!(cfg["proxies"][0]["network"], "xhttp");
         assert_eq!(cfg["proxies"][0]["xhttp-opts"]["path"], "/api");
@@ -476,7 +483,7 @@ mod tests {
             "G",
         )
         .unwrap();
-        let (cfg, _) = build_citrus_config(&node, &[node.clone()], ConnectionMode::SystemProxy, RoutingMode::AllExceptRu);
+        let (cfg, _) = build_citrus_config(&node, std::slice::from_ref(&node), ConnectionMode::SystemProxy, RoutingMode::AllExceptRu);
         assert_eq!(cfg["proxies"][0]["type"], "ss");
         assert_eq!(cfg["proxies"][0]["cipher"], "aes-256-gcm");
         assert_eq!(cfg["proxies"][0]["password"], "secretpass");
@@ -500,7 +507,7 @@ mod tests {
             "obfs-min-packet-size": 120,
             "custom-mikan-opt": "preserved"
         }));
-        let (cfg, id_map) = build_citrus_config(&node, &[node.clone()], ConnectionMode::VpnTun, RoutingMode::AllExceptRu);
+        let (cfg, id_map) = build_citrus_config(&node, std::slice::from_ref(&node), ConnectionMode::VpnTun, RoutingMode::AllExceptRu);
         assert_eq!(cfg["proxies"][0]["custom-mikan-opt"], "preserved");
         assert_eq!(cfg["proxies"][0]["obfs-min-packet-size"], 120);
         assert_eq!(cfg["proxies"][0]["udp"], true);

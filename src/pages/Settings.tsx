@@ -31,7 +31,7 @@ const SECTIONS: Array<{ value: SettingsSection; label: string }> = [
   { value: "advanced", label: "Дополнительно" },
 ];
 
-export function SettingsPage({ snapshot, meta, act, navigate, onClearSnow }: PageProps) {
+export function SettingsPage({ snapshot, meta, act, navigate, onClearSnow, onOpenPulse }: PageProps) {
   const [section, setSection] = useState<SettingsSection>("general");
   const settings = snapshot.settings;
 
@@ -68,6 +68,7 @@ export function SettingsPage({ snapshot, meta, act, navigate, onClearSnow }: Pag
               isAdmin={snapshot.is_admin}
               act={act}
               onNavigate={navigate}
+              onOpenPulse={onOpenPulse}
             />
           ) : null}
         </div>
@@ -304,9 +305,10 @@ function GeneralSection({
       />
 
       <SwitchRow
-        title="Персонаж Рем в углу главного экрана"
-        checked={settings.show_mascot}
-        onChange={(next) => act({ SetShowMascot: next })}
+        title="Тонкая RGB-обводка (1px)"
+        subtitle="Циан-фиолетовый акцент на главной карточке, кнопке и активной вкладке"
+        checked={settings.rgb_accent_enabled}
+        onChange={(next) => act({ SetRgbAccentEnabled: next })}
       />
 
       <SwitchRow
@@ -471,9 +473,16 @@ function CoreSection({
       </FieldRow>
 
       <SwitchRow
-        title="Включить Zapret 2.0.0 (winws2.exe)"
+        title="Включить Local DPI — Zapret 2.0 (winws2.exe)"
         checked={settings.zapret_enabled}
         onChange={(next) => act({ ToggleZapret: next })}
+      />
+
+      <SwitchRow
+        title="Усиление Telegram (MTProto, медиа и звонки)"
+        subtitle="Подсети ipset-telegram + десинхронизация TCP 80/443/5222 и UDP 1024-65535"
+        checked={settings.telegram_dpi_enabled}
+        onChange={(next) => act({ SetTelegramDpiEnabled: next })}
       />
 
       <SwitchRow
@@ -515,14 +524,27 @@ function AdvancedSection({
   isAdmin,
   act,
   onNavigate,
+  onOpenPulse,
 }: {
   meta: PageProps["meta"];
   isAdmin: boolean;
   act: PageProps["act"];
   onNavigate: PageProps["navigate"];
+  onOpenPulse?: () => void;
 }) {
   return (
     <SettingsCard label="ДИАГНОСТИКА И ДАННЫЕ">
+      {onOpenPulse ? (
+        <FieldRow
+          title="Диагностика канала ASTAT Pulse («До / После»)"
+          subtitle="Замер эталона, сравнение скорости/пинга и проверка доступности сервисов"
+        >
+          <ActionButton icon="gauge" accent onClick={onOpenPulse}>
+            Открыть Pulse
+          </ActionButton>
+        </FieldRow>
+      ) : null}
+
       <DataDirRow dataDir={meta.dataDir} act={act} />
 
       <FieldRow title="Сбросить настройки системного прокси Windows">
@@ -558,7 +580,7 @@ function AdvancedSection({
       <Nested className="flex items-center gap-2.5 px-3.5 py-3">
         <Icon name="sparkles" size={15} style={{ color: "var(--accent)" }} />
         <span className="font-mono text-[11.5px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
-          Remontyash Relay v{meta.version} • TheFunder (MIT) • Ядро Citrus + Zapret 2.0.0
+          ASTAT ({meta.elementSymbol || "85 At"}) v{meta.version} • TheFunder (MIT) • Ядро Citrus + Zapret 2.0.0
         </span>
       </Nested>
     </SettingsCard>

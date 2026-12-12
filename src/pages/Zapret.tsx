@@ -6,16 +6,17 @@ export function ZapretPage({ snapshot, act }: PageProps) {
   const running = snapshot.zapret_running;
   const enabled = snapshot.settings.zapret_enabled;
   const gameFilter = snapshot.settings.game_filter;
+  const telegramDpi = snapshot.settings.telegram_dpi_enabled;
   const presets = snapshot.zapret_presets;
   const selectedId = snapshot.settings.selected_zapret_preset;
 
   return (
     <div className="page">
       <div className="page-scroll scroll-thin">
-        <h1 className="page-title">Zapret 2.0.0</h1>
+        <h1 className="page-title">Local DPI • Zapret 2.0</h1>
         <div style={{ height: 12 }} />
 
-        <GlassCard radius={24} className="relative overflow-hidden">
+        <GlassCard radius={20} className="relative overflow-hidden">
           <div
             aria-hidden="true"
             className="absolute inset-0 pointer-events-none"
@@ -51,7 +52,7 @@ export function ZapretPage({ snapshot, act }: PageProps) {
               </div>
 
               <div className="min-w-0">
-                <SectionLabel>FLOWSEAL ZAPRET 2.0.0 • WINWS2</SectionLabel>
+                <SectionLabel>LOCAL DPI ENGINE • ZAPRET 2.0 • WINWS2</SectionLabel>
                 <div className="flex items-center gap-2.5 mt-2 min-w-0">
                   <span
                     className={`dot ${running ? "dot-live" : ""}`}
@@ -64,23 +65,41 @@ export function ZapretPage({ snapshot, act }: PageProps) {
                     className="text-[15.5px] leading-snug font-semibold truncate"
                     style={{ color: running ? "var(--accent)" : "var(--text-2)" }}
                   >
-                    {running ? "Активен (winws2.exe + WinDivert64)" : "Остановлен"}
+                    {running
+                      ? `Активен (winws2.exe${telegramDpi ? " + Telegram" : ""})`
+                      : "Остановлен"}
                   </span>
                 </div>
               </div>
             </div>
 
-            <div className="flex flex-col gap-2 w-full md:w-[236px] shrink-0">
+            <div className="flex flex-col gap-2 w-full md:w-[258px] shrink-0">
               <div className="switch-tile" style={{ padding: "10px 12px" }}>
                 <div className="flex-1 min-w-0">
                   <div className="text-[13px] font-semibold" style={{ color: "var(--text-1)" }}>
-                    Zapret
+                    Zapret Local DPI
                   </div>
                 </div>
                 <Toggle
                   checked={enabled}
                   onChange={(next) => act({ ToggleZapret: next })}
-                  label="Zapret"
+                  label="Zapret Local DPI"
+                />
+              </div>
+
+              <div className="switch-tile" style={{ padding: "10px 12px" }}>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[13px] font-semibold" style={{ color: "var(--text-1)" }}>
+                    Telegram (MTProto + Звонки)
+                  </div>
+                  <div className="text-[10.5px] font-mono truncate" style={{ color: "var(--text-muted)" }}>
+                    ipset-telegram • TCP 5222 / UDP
+                  </div>
+                </div>
+                <Toggle
+                  checked={telegramDpi}
+                  onChange={(next) => act({ SetTelegramDpiEnabled: next })}
+                  label="Telegram DPI"
                 />
               </div>
 

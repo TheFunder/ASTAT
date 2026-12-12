@@ -19,8 +19,194 @@ const MAX_LOG_LINES: usize = 600;
 
 pub type LogBuffer = Arc<Mutex<VecDeque<LogEntry>>>;
 
+pub fn redact_sensitive(input: &str) -> String {
+    let mut out = mask_proxy_uris(input);
+    out = mask_uuids(&out);
+    out = mask_secret_kv(&out);
+    #[cfg(not(debug_assertions))]
+    {
+        out = mask_public_ipv4(&out);
+    }
+    out
+}
+
+fn mask_proxy_uris(input: &str) -> String {
+    const SCHEMES: &[&str] = &[
+        "vless://",
+        "hysteria2://",
+        "hy2://",
+        "trojan://",
+        "ss://",
+        "tuic://",
+        "wireguard://",
+        "wg://",
+        "anytls://",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next = SCHEMES
+            .iter()
+            .filter_map(|&scheme| lower.find(scheme).map(|idx| (idx, scheme)))
+            .min_by_key(|&(idx, _)| idx);
+        match next {
+            Some((idx, scheme)) => {
+                out.push_str(&rest[..idx]);
+                let orig_scheme = &rest[idx..idx + scheme.len()];
+                out.push_str(orig_scheme);
+                out.push_str("[REDACTED]");
+                let tail = &rest[idx + scheme.len()..];
+                let end = tail
+                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')'))
+                    .unwrap_or(tail.len());
+                rest = &tail[end..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn mask_uuids(input: &str) -> String {
+    let bytes = input.as_bytes();
+    if bytes.len() < 36 {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 36 <= bytes.len() && is_uuid_at(&bytes[i..i + 36]) {
+            out.push_str("[UUID]");
+            i += 36;
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn is_uuid_at(slice: &[u8]) -> bool {
+    if slice.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in slice.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn mask_secret_kv(input: &str) -> String {
+    const KEYS: &[&str] = &[
+        "obfs-password=",
+        "private-key=",
+        "private_key=",
+        "password=",
+        "secret=",
+        "token=",
+        "pbk=",
+        "authorization: bearer ",
+        "bearer ",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next = KEYS
+            .iter()
+            .filter_map(|&key| lower.find(key).map(|idx| (idx, key)))
+            .min_by_key(|&(idx, _)| idx);
+        match next {
+            Some((idx, key)) => {
+                let end_key = idx + key.len();
+                out.push_str(&rest[..end_key]);
+                out.push_str("[REDACTED]");
+                let tail = &rest[end_key..];
+                let end_val = tail
+                    .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | '"' | '\'' | '}'))
+                    .unwrap_or(tail.len());
+                rest = &tail[end_val..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(debug_assertions))]
+fn mask_public_ipv4(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            if let Some((octets, len)) = parse_ipv4_at(&bytes[i..]) {
+                let after_ok = i + len == bytes.len() || !bytes[i + len].is_ascii_alphanumeric();
+                if after_ok && !is_private_or_reserved_ipv4(octets) {
+                    out.push_str(&format!("{}.{}.*.*", octets[0], octets[1]));
+                    i += len;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(not(debug_assertions))]
+fn parse_ipv4_at(slice: &[u8]) -> Option<([u8; 4], usize)> {
+    let mut octets = [0u8; 4];
+    let mut idx = 0;
+    for (part, slot) in octets.iter_mut().enumerate() {
+        if part > 0 {
+            if slice.get(idx) != Some(&b'.') {
+                return None;
+            }
+            idx += 1;
+        }
+        let start = idx;
+        while idx < slice.len() && slice[idx].is_ascii_digit() && idx - start < 3 {
+            idx += 1;
+        }
+        if idx == start {
+            return None;
+        }
+        let s = std::str::from_utf8(&slice[start..idx]).ok()?;
+        *slot = s.parse::<u8>().ok()?;
+    }
+    Some((octets, idx))
+}
+
+#[cfg(not(debug_assertions))]
+fn is_private_or_reserved_ipv4(ip: [u8; 4]) -> bool {
+    ip[0] == 0
+        || ip[0] == 10
+        || ip[0] == 127
+        || (ip[0] == 172 && (16..=31).contains(&ip[1]))
+        || (ip[0] == 192 && ip[1] == 168)
+        || (ip[0] == 198 && (ip[1] == 18 || ip[1] == 19))
+        || (ip[0] == 169 && ip[1] == 254)
+}
+
 pub fn push_log(buf: &LogBuffer, source: &str, level: LogLevel, message: impl Into<String>) {
-    let msg = message.into();
+    let msg = redact_sensitive(&message.into());
     let mut guard = buf.lock();
     if let Some(last) = guard.back_mut() {
         if last.source == source && last.level == level {
@@ -143,6 +329,7 @@ impl ProcessRunner {
         if let Err(e) = self.job.assign(&child) {
             push_log(&self.logs, "sys", LogLevel::Warn, e);
         }
+        crate::win_sys::set_tracked_citrus_pid(child.id());
 
         if let Some(out) = child.stdout.take() {
             spawn_pipe_reader(out, "citrus", LogLevel::Info, Arc::clone(&self.logs));
@@ -165,11 +352,12 @@ impl ProcessRunner {
         if let Some(mut child) = self.citrus.take() {
             let _ = child.kill();
             let _ = child.wait();
+            crate::win_sys::set_tracked_citrus_pid(0);
             push_log(&self.logs, "citrus", LogLevel::Info, "Ядро остановлено");
         }
     }
 
-    pub fn start_zapret(&mut self, preset_id: &str, game_filter: bool) -> Result<(), String> {
+    pub fn start_zapret(&mut self, preset_id: &str, game_filter: bool, telegram_dpi: bool) -> Result<(), String> {
         self.stop_zapret();
         if !crate::win_sys::is_elevated() {
             return Err("Для запуска Zapret 2.0.0 требуются права администратора (UAC)".to_string());
@@ -189,7 +377,7 @@ impl ProcessRunner {
         let content = fs::read_to_string(&preset.file_path)
             .map_err(|e| format!("Ошибка чтения пресета {}: {e}", preset.name))?;
         ensure_zapret_user_lists(&zdir);
-        let args = parse_zapret_args(&content, &zdir, game_filter);
+        let args = parse_zapret_args_with_options(&content, &zdir, game_filter, telegram_dpi);
         if args.is_empty() {
             return Err(format!("В пресете {} не найдены параметры winws", preset.name));
         }
@@ -217,6 +405,7 @@ impl ProcessRunner {
         if let Err(e) = self.job.assign(&child) {
             push_log(&self.logs, "zapret", LogLevel::Warn, e);
         }
+        crate::win_sys::set_tracked_zapret_pid(child.id());
 
         if let Some(out) = child.stdout.take() {
             spawn_pipe_reader(out, "zapret", LogLevel::Info, Arc::clone(&self.logs));
@@ -229,7 +418,11 @@ impl ProcessRunner {
             &self.logs,
             "zapret",
             LogLevel::Info,
-            format!("Zapret запущен: {}", preset.name),
+            format!(
+                "Zapret запущен: {}{}",
+                preset.name,
+                if telegram_dpi { " (+Telegram DPI)" } else { "" }
+            ),
         );
         self.zapret = Some(child);
         Ok(())
@@ -239,8 +432,16 @@ impl ProcessRunner {
         if let Some(mut child) = self.zapret.take() {
             let _ = child.kill();
             let _ = child.wait();
+            crate::win_sys::set_tracked_zapret_pid(0);
             push_log(&self.logs, "zapret", LogLevel::Info, "Zapret остановлен");
         }
+    }
+}
+
+impl Drop for ProcessRunner {
+    fn drop(&mut self) {
+        self.stop_citrus();
+        self.stop_zapret();
     }
 }
 
@@ -338,6 +539,18 @@ pub fn discover_zapret_presets() -> Vec<ZapretPreset> {
     found
 }
 
+pub const TELEGRAM_IPSET_CONTENT: &str = "\
+91.108.4.0/22\n\
+91.108.8.0/22\n\
+91.108.12.0/22\n\
+91.108.16.0/22\n\
+91.108.20.0/22\n\
+91.108.56.0/22\n\
+91.105.192.0/23\n\
+149.154.160.0/20\n\
+185.76.151.0/24\n\
+95.161.64.0/20\n";
+
 fn ensure_zapret_user_lists(zdir: &Path) {
     let lists_dir = zdir.join("lists");
     let _ = fs::create_dir_all(&lists_dir);
@@ -345,10 +558,11 @@ fn ensure_zapret_user_lists(zdir: &Path) {
         ("ipset-exclude-user.txt", "203.0.113.113/32\n"),
         ("list-general-user.txt", "domain.example.abc\n"),
         ("list-exclude-user.txt", "domain.example.abc\n"),
+        ("ipset-telegram.txt", TELEGRAM_IPSET_CONTENT),
     ];
     for (file, body) in stubs {
         let p = lists_dir.join(file);
-        if !p.is_file() {
+        if !p.is_file() || (file == "ipset-telegram.txt" && fs::read_to_string(&p).map(|s| s.trim().is_empty()).unwrap_or(true)) {
             let _ = fs::write(p, body);
         }
     }
@@ -357,6 +571,16 @@ fn ensure_zapret_user_lists(zdir: &Path) {
 /// Parses either a Flowseal `.bat` file (finding `winws*.exe` invocation + `^` continuations)
 /// or an extracted multi-line CLI flag `.txt` preset into clean `winws` arguments.
 pub fn parse_zapret_args(content: &str, zdir: &Path, game_filter: bool) -> Vec<String> {
+    parse_zapret_args_with_options(content, zdir, game_filter, false)
+}
+
+/// Same as `parse_zapret_args`, optionally injecting Telegram MTProto/Media/Calls DPI profiles for `winws2.exe`.
+pub fn parse_zapret_args_with_options(
+    content: &str,
+    zdir: &Path,
+    game_filter: bool,
+    telegram_dpi: bool,
+) -> Vec<String> {
     let gf_all = if game_filter { "1024-65535" } else { "12" };
     let gf_tcp = if game_filter { "1024-65535" } else { "12" };
     let gf_udp = if game_filter { "1024-65535" } else { "12" };
@@ -376,8 +600,7 @@ pub fn parse_zapret_args(content: &str, zdir: &Path, game_filter: bool) -> Vec<S
             .replace("%YoutubeWSProfile%", "")
     };
 
-    // Case 1: BAT command script with `winws` invocation
-    if content.to_ascii_lowercase().contains("winws") {
+    let mut args = if content.to_ascii_lowercase().contains("winws") {
         let mut joined = Vec::new();
         let mut collecting = false;
         for raw in content.lines() {
@@ -404,21 +627,96 @@ pub fn parse_zapret_args(content: &str, zdir: &Path, game_filter: bool) -> Vec<S
         }
         if !joined.is_empty() {
             let combined = expand_vars(&joined.join(" "));
-            return split_shell_tokens(&combined);
+            split_shell_tokens(&combined)
+        } else {
+            Vec::new()
         }
-    }
+    } else {
+        let mut out = Vec::new();
+        for raw in content.lines() {
+            let t = raw.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let expanded = expand_vars(t);
+            out.extend(split_shell_tokens(&expanded));
+        }
+        out
+    };
 
-    // Case 2: line-by-line flag file
-    let mut args = Vec::new();
-    for raw in content.lines() {
-        let t = raw.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        let expanded = expand_vars(t);
-        args.extend(split_shell_tokens(&expanded));
+    if telegram_dpi && !args.is_empty() {
+        inject_telegram_dpi_profiles(&mut args, lists_dir);
     }
     args
+}
+
+fn ensure_wf_port_token(arg: &mut String, prefixes: &[&str], token: &str) {
+    let lower = arg.to_ascii_lowercase();
+    for p in prefixes {
+        if lower.starts_with(p) {
+            let value = &arg[p.len()..];
+            let has_token = value.split(',').any(|part| part.trim() == token);
+            if !has_token {
+                if !arg.ends_with('=') && !arg.ends_with(',') {
+                    arg.push(',');
+                }
+                arg.push_str(token);
+            }
+            return;
+        }
+    }
+}
+
+fn inject_telegram_dpi_profiles(args: &mut Vec<String>, lists_dir: &str) {
+    for arg in args.iter_mut() {
+        ensure_wf_port_token(arg, &["--wf-tcp-out=", "--wf-tcp="], "5222");
+        ensure_wf_port_token(arg, &["--wf-udp-out=", "--wf-udp="], "1024-65535");
+    }
+
+    let tg_ipset = format!("{lists_dir}ipset-telegram.txt");
+    let has_lua_desync = args.iter().any(|a| a.starts_with("--lua-desync="));
+
+    if has_lua_desync {
+        args.extend([
+            "--new".to_string(),
+            "--name=Telegram TLS/HTTP".to_string(),
+            "--filter-tcp=80,443,5222".to_string(),
+            format!("--ipset={tg_ipset}"),
+            "--import=i".to_string(),
+            "--out-range=-n4".to_string(),
+            "--payload=tls_client_hello,http_req".to_string(),
+            "--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_google".to_string(),
+            "--new".to_string(),
+            "--name=Telegram MTProto".to_string(),
+            "--filter-tcp=80,443,5222".to_string(),
+            format!("--ipset={tg_ipset}"),
+            "--import=i".to_string(),
+            "--out-range=-n4".to_string(),
+            "--payload=unknown".to_string(),
+            "--lua-desync=multisplit:pos=2:payload=unknown".to_string(),
+            "--new".to_string(),
+            "--name=Telegram Calls UDP".to_string(),
+            "--filter-udp=1024-65535".to_string(),
+            format!("--ipset={tg_ipset}"),
+            "--import=i".to_string(),
+            "--out-range=-n4".to_string(),
+            "--payload=all".to_string(),
+            "--lua-desync=fake:blob=stun:repeats=6:payload=all".to_string(),
+        ]);
+    } else {
+        args.extend([
+            "--new".to_string(),
+            "--filter-tcp=80,443,5222".to_string(),
+            format!("--ipset={tg_ipset}"),
+            "--dpi-desync=multisplit".to_string(),
+            "--dpi-desync-split-pos=1".to_string(),
+            "--new".to_string(),
+            "--filter-udp=1024-65535".to_string(),
+            format!("--ipset={tg_ipset}"),
+            "--dpi-desync=fake".to_string(),
+            "--dpi-desync-repeats=6".to_string(),
+        ]);
+    }
 }
 
 fn find_winws_token(line: &str) -> Option<usize> {
@@ -470,5 +768,39 @@ start "zapret: general" /min "%BIN%winws2.exe" --wf-tcp=80,443,%GameFilterTCP% ^
         assert!(args.iter().any(|a| a.contains("blobs.lua") && !a.contains('%')));
         assert!(args.iter().any(|a| a.contains("list-general.txt")));
         assert!(!args.iter().any(|a| a.contains('%')));
+    }
+
+    #[test]
+    fn injects_telegram_dpi_ports_and_winws2_profiles() {
+        let sample = r#"
+@echo off
+start "zapret: general" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% ^
+--lua-init=@"%LUA%blobs.lua" ^
+--wf-udp-out=443,%GameFilterUDP% ^
+--filter-tcp=443 --lua-desync=multisplit:pos=1 --new
+"#;
+        let off = parse_zapret_args_with_options(sample, Path::new("."), false, false);
+        assert!(!off.iter().any(|a| a.contains("ipset-telegram.txt")));
+        assert!(!off.iter().any(|a| a.contains("5222")));
+
+        let on = parse_zapret_args_with_options(sample, Path::new("."), false, true);
+        assert!(on.iter().any(|a| a == "--wf-tcp-out=80,443,12,5222"));
+        assert!(on.iter().any(|a| a == "--wf-udp-out=443,12,1024-65535"));
+        assert!(on.iter().any(|a| a.contains("ipset-telegram.txt")));
+        assert!(on.iter().any(|a| a == "--filter-tcp=80,443,5222"));
+        assert!(on.iter().any(|a| a == "--name=Telegram MTProto"));
+        assert!(on.iter().any(|a| a == "--name=Telegram Calls UDP"));
+    }
+
+    #[test]
+    fn redacts_uris_uuids_and_credentials_from_logs() {
+        let sample = "connect vless://11111111-2222-3333-4444-555555555555@example.com:443?pbk=secretkey#SE password=hunter2 Authorization: Bearer supersecret";
+        let redacted = redact_sensitive(sample);
+        assert!(!redacted.contains("11111111-2222-3333-4444-555555555555"));
+        assert!(!redacted.contains("secretkey"));
+        assert!(!redacted.contains("hunter2"));
+        assert!(!redacted.contains("supersecret"));
+        assert!(redacted.contains("vless://[REDACTED]"));
+        assert!(redacted.contains("password=[REDACTED]"));
     }
 }

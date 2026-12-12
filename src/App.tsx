@@ -19,6 +19,8 @@ import { Snow } from "./components/Snow";
 import { Sidebar } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
 import { MinigamesModal } from "./components/Minigames";
+import { OnboardingModal } from "./components/OnboardingModal";
+import { PulseModal } from "./components/PulseModal";
 import {
   ANNOUNCEMENT,
   AnnouncementModal,
@@ -57,6 +59,25 @@ const RESIZE_DIRECTIONS: Record<string, string> = {
 
 const PLAYABLE_GAMES = ["blast", "snake", "calc"] as const;
 
+function isVersionBefore(version: string, target: string): boolean {
+  const parse = (raw: string) =>
+    raw
+      .trim()
+      .replace(/^v/i, "")
+      .split("-")[0]
+      .split(".")
+      .map((s) => Number.parseInt(s, 10) || 0);
+  const a = parse(version);
+  const b = parse(target);
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const x = a[i] ?? 0;
+    const y = b[i] ?? 0;
+    if (x < y) return true;
+    if (x > y) return false;
+  }
+  return false;
+}
+
 function useRenderPause(): boolean {
   const [paused, setPaused] = useState(() => document.hidden);
   useEffect(() => {
@@ -91,7 +112,6 @@ function useRenderPause(): boolean {
 
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("focus", onVisibility);
-    const timer = window.setInterval(() => void update(), 1000);
     void update();
 
     if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
@@ -116,7 +136,6 @@ function useRenderPause(): boolean {
       alive = false;
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("focus", onVisibility);
-      window.clearInterval(timer);
       if (unlistenTray) unlistenTray();
     };
   }, []);
@@ -128,7 +147,9 @@ export default function App() {
   const [meta, setMeta] = useState<AppMeta>(DEFAULT_META);
   const [tab, setTab] = useState<Tab>("home");
   const [error, setError] = useState<string | null>(null);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [announcementOpen, setAnnouncementOpen] = useState(false);
+  const [pulseOpen, setPulseOpen] = useState(false);
   const [records, setRecords] = useState<MinigameRecords>({ block_blast_best: 0, snake_best: 0 });
   const [launcherOpen, setLauncherOpen] = useState(false);
   const [game, setGame] = useState<(typeof PLAYABLE_GAMES)[number] | null>(null);
@@ -138,7 +159,7 @@ export default function App() {
   const paused = useRenderPause();
   const recordsLoaded = useRef(false);
   const lastDark = useRef<boolean | null>(null);
-  const seenAnnouncement = useRef<string | null>(null);
+  const versionModalChecked = useRef(false);
 
   const act = useCallback((action: Action) => {
     void sendAction(action).catch((err) => {
@@ -156,8 +177,15 @@ export default function App() {
         if (!alive) return;
         setSnapshot(initial);
         setMeta(appMeta);
-        seenAnnouncement.current = initial.settings.seen_announcement_id;
-        setAnnouncementOpen(initial.settings.seen_announcement_id !== ANNOUNCEMENT.id);
+        if (!versionModalChecked.current) {
+          versionModalChecked.current = true;
+          const seenVer = initial.settings.last_seen_version;
+          if (seenVer === null) {
+            setOnboardingOpen(true);
+          } else if (isVersionBefore(seenVer, "3.0.0")) {
+            setAnnouncementOpen(true);
+          }
+        }
         const stop = await listenSnapshots((next) => {
           if (alive) setSnapshot(next);
         });
@@ -188,6 +216,7 @@ export default function App() {
     if (!snapshot) return;
     const dark = snapshot.settings.dark_mode;
     document.documentElement.dataset.theme = dark ? "dark" : "light";
+    document.documentElement.dataset.rgb = snapshot.settings.rgb_accent_enabled ? "on" : "off";
     document.documentElement.style.colorScheme = dark ? "dark" : "light";
     if (lastDark.current !== dark) {
       lastDark.current = dark;
@@ -197,10 +226,10 @@ export default function App() {
 
   useEffect(() => {
     if (!snapshot) return;
-    const seen = snapshot.settings.seen_announcement_id;
-    if (seen !== seenAnnouncement.current) {
-      seenAnnouncement.current = seen;
-      if (seen === ANNOUNCEMENT.id) setAnnouncementOpen(false);
+    const seen = snapshot.settings.last_seen_version;
+    if (seen && !isVersionBefore(seen, "3.0.0")) {
+      setOnboardingOpen(false);
+      setAnnouncementOpen(false);
     }
   }, [snapshot]);
 
@@ -233,7 +262,24 @@ export default function App() {
 
   const closeAnnouncement = useCallback(() => {
     setAnnouncementOpen(false);
-    act({ MarkAnnouncementRead: ANNOUNCEMENT.id });
+    act({ MarkVersionSeen: "3.0.0" });
+  }, [act]);
+
+  const closeOnboarding = useCallback(() => {
+    setOnboardingOpen(false);
+    act({ MarkVersionSeen: "3.0.0" });
+  }, [act]);
+
+  const startLocalModeFromOnboarding = useCallback(() => {
+    act({ SetTelegramDpiEnabled: true });
+    act({ ToggleZapret: true });
+  }, [act]);
+
+  const launchPulseFromOnboarding = useCallback(() => {
+    setOnboardingOpen(false);
+    act({ MarkVersionSeen: "3.0.0" });
+    setPulseOpen(true);
+    act({ RunPulseFull: { force_refresh: true } });
   }, [act]);
 
   const clearSnow = useCallback(() => {
@@ -241,7 +287,9 @@ export default function App() {
   }, []);
 
   const unreadAnnouncement = snapshot
-    ? snapshot.settings.seen_announcement_id !== ANNOUNCEMENT.id
+    ? snapshot.settings.last_seen_version === null ||
+      isVersionBefore(snapshot.settings.last_seen_version, "3.0.0") ||
+      snapshot.settings.seen_announcement_id !== ANNOUNCEMENT.id
     : false;
 
   const downloaded = useMemo(() => {
@@ -268,20 +316,22 @@ export default function App() {
   if (!snapshot) {
     return (
       <div className="app-root grid place-items-center">
-        <Backdrop
-          dark
-          preset="SpotifyWrapped"
-          intensity={85}
-          animated
-          connection="Disconnected"
-          paused={paused}
-        />
+        {!paused ? (
+          <Backdrop
+            dark
+            preset="SpotifyWrapped"
+            intensity={85}
+            animated
+            connection="Disconnected"
+            paused={paused}
+          />
+        ) : null}
         <div className="relative z-20 flex flex-col items-center gap-3">
           <div className="w-12 h-12 rounded-[14px] grid place-items-center" style={{ background: "var(--logo-tile)" }}>
-            <span className="font-display text-[18px]">R</span>
+            <span className="font-display text-[17px]">At</span>
           </div>
           <div className="font-mono text-[11.5px]" style={{ color: "var(--text-muted)" }}>
-            Запуск ядра Remontyash Relay…
+            Запуск ядра ASTAT…
           </div>
         </div>
       </div>
@@ -304,6 +354,7 @@ export default function App() {
             launcherOpen={launcherOpen}
             onLauncherToggle={setLauncherOpen}
             onOpenGame={(g) => setGame(g)}
+            onOpenPulse={() => setPulseOpen(true)}
             paused={paused}
           />
         );
@@ -312,7 +363,7 @@ export default function App() {
       case "zapret":
         return <ZapretPage snapshot={snapshot} meta={meta} act={act} navigate={navigate} />;
       case "traffic":
-        return <TrafficPage snapshot={snapshot} meta={meta} act={act} navigate={navigate} />;
+        return <TrafficPage snapshot={snapshot} meta={meta} act={act} navigate={navigate} paused={paused} />;
       case "logs":
         return <LogsPage snapshot={snapshot} meta={meta} act={act} navigate={navigate} />;
       case "updates":
@@ -325,6 +376,7 @@ export default function App() {
             act={act}
             navigate={navigate}
             onClearSnow={clearSnow}
+            onOpenPulse={() => setPulseOpen(true)}
           />
         );
       default:
@@ -334,20 +386,24 @@ export default function App() {
 
   return (
     <div className="app-root">
-      <Backdrop
-        dark={settings.dark_mode}
-        preset={settings.backdrop_preset}
-        intensity={settings.backdrop_intensity}
-        animated={settings.backdrop_animated}
-        connection={snapshot.connection}
-        paused={paused}
-      />
-      <Snow
-        enabled={settings.snow_enabled}
-        dark={settings.dark_mode}
-        paused={paused}
-        resetToken={snowReset}
-      />
+      {!paused ? (
+        <Backdrop
+          dark={settings.dark_mode}
+          preset={settings.backdrop_preset}
+          intensity={settings.backdrop_intensity}
+          animated={settings.backdrop_animated}
+          connection={snapshot.connection}
+          paused={paused}
+        />
+      ) : null}
+      {!paused && settings.snow_enabled ? (
+        <Snow
+          enabled={settings.snow_enabled}
+          dark={settings.dark_mode}
+          paused={paused}
+          resetToken={snowReset}
+        />
+      ) : null}
 
       <div className="shell">
         <Sidebar tab={tab} onNavigate={navigate} updateState={snapshot.update_state} />
@@ -385,7 +441,34 @@ export default function App() {
         onRecords={updateRecords}
       />
 
-      {announcementOpen ? <AnnouncementModal onClose={closeAnnouncement} /> : null}
+      {onboardingOpen ? (
+        <OnboardingModal
+          settings={settings}
+          isAdmin={snapshot.is_admin}
+          act={act}
+          onStartLocalMode={startLocalModeFromOnboarding}
+          onFinish={closeOnboarding}
+          onLaunchPulse={launchPulseFromOnboarding}
+        />
+      ) : null}
+
+      {!onboardingOpen && announcementOpen ? (
+        <AnnouncementModal
+          onClose={closeAnnouncement}
+          onLaunchPulse={() => setPulseOpen(true)}
+        />
+      ) : null}
+
+      <PulseModal
+        open={pulseOpen}
+        pulse={snapshot.pulse}
+        isConnected={snapshot.connection === "Connected"}
+        zapretRunning={snapshot.zapret_running}
+        routingMode={settings.routing_mode}
+        act={act}
+        onOpenServers={() => navigate("servers")}
+        onClose={() => setPulseOpen(false)}
+      />
 
       {downloaded && dismissedUpdate !== downloaded.Downloaded.tag ? (
         <UpdateReadyModal

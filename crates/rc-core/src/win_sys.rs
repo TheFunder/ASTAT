@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{APP_DISPLAY_NAME, CLASH_API_ADDR, CLASH_API_SECRET, MIXED_PROXY_PORT};
+use crate::{APP_DISPLAY_NAME, CLASH_API_ADDR, clash_api_secret, MIXED_PROXY_PORT};
 
 static PROXY_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -14,9 +14,10 @@ fn emergency_sync_disable_tun() {
     let Ok(addr) = CLASH_API_ADDR.parse::<SocketAddr>() else {
         return;
     };
+    let secret = clash_api_secret();
     let patch_body = "{\"tun\":{\"enable\":false}}";
     let req1 = format!(
-        "PATCH /configs HTTP/1.1\r\nHost: {CLASH_API_ADDR}\r\nAuthorization: Bearer {CLASH_API_SECRET}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{patch_body}",
+        "PATCH /configs HTTP/1.1\r\nHost: {CLASH_API_ADDR}\r\nAuthorization: Bearer {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{patch_body}",
         patch_body.len()
     );
     if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(180)) {
@@ -25,7 +26,7 @@ fn emergency_sync_disable_tun() {
         let _ = s.flush();
     }
     let req2 = format!(
-        "DELETE /connections HTTP/1.1\r\nHost: {CLASH_API_ADDR}\r\nAuthorization: Bearer {CLASH_API_SECRET}\r\nConnection: close\r\n\r\n"
+        "DELETE /connections HTTP/1.1\r\nHost: {CLASH_API_ADDR}\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n\r\n"
     );
     if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) {
         let _ = s.set_write_timeout(Some(Duration::from_millis(150)));
@@ -34,13 +35,53 @@ fn emergency_sync_disable_tun() {
     }
 }
 
-/// Panic-safe, signal-safe & exit-safe rollback for Windows System Proxy settings and active Citrus TUN routes.
+fn terminate_pid_if_alive(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        imp::terminate_pid(pid);
+    }
+}
+
+/// Panic-safe, signal-safe & exit-safe rollback for Windows System Proxy settings,
+/// active Citrus TUN routes, and child processes (`citrus.exe`, `winws2.exe`).
 pub fn emergency_cleanup() {
     emergency_sync_disable_tun();
     if PROXY_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = disable_system_proxy();
     } else {
         cleanup_stale_proxy_on_startup();
+    }
+    let citrus_pid = CITRUS_PID.swap(0, Ordering::SeqCst);
+    let zapret_pid = ZAPRET_PID.swap(0, Ordering::SeqCst);
+    if citrus_pid != 0 || zapret_pid != 0 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        terminate_pid_if_alive(citrus_pid);
+        terminate_pid_if_alive(zapret_pid);
+    }
+}
+
+static CITRUS_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ZAPRET_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_tracked_citrus_pid(pid: u32) {
+    CITRUS_PID.store(pid, Ordering::SeqCst);
+}
+
+pub fn set_tracked_zapret_pid(pid: u32) {
+    ZAPRET_PID.store(pid, Ordering::SeqCst);
+}
+
+/// Trims working sets of the current process and all child WebView2 processes to minimize RAM in tray.
+pub fn trim_process_tree_memory() {
+    #[cfg(windows)]
+    {
+        imp::trim_process_tree_memory(
+            CITRUS_PID.load(Ordering::SeqCst),
+            ZAPRET_PID.load(Ordering::SeqCst),
+        );
     }
 }
 
@@ -64,7 +105,7 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
-/// Enables or disables zero-delay Windows logon autostart (`RemontyashRelayAutostart` Task Scheduler task).
+/// Enables or disables zero-delay Windows logon autostart (`ASTATAutostart` Task Scheduler task).
 pub fn set_autostart(enable: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -79,14 +120,22 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
 
 /// Launches the downloaded Inno Setup update installer in silent upgrade + auto-restart mode.
 pub fn launch_update_installer(installer_path: &str) -> Result<(), String> {
-    let p = std::path::Path::new(installer_path);
-    if !p.is_file() {
-        return Err("Файл установщика обновления не найден".to_string());
+    let updates_dir = crate::paths::runtime_dir().join("updates");
+    let canon_dir = std::fs::canonicalize(&updates_dir)
+        .map_err(|_| "Папка обновлений недоступна".to_string())?;
+    let canon_file = std::fs::canonicalize(installer_path)
+        .map_err(|_| "Файл установщика обновления не найден".to_string())?;
+    let is_exe = canon_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if !canon_file.is_file() || !is_exe || !canon_file.starts_with(&canon_dir) {
+        return Err("Некорректный путь к установщику обновления".to_string());
     }
     #[cfg(windows)]
     {
         use std::process::Command;
-        Command::new(p)
+        Command::new(&canon_file)
             .args([
                 "/SP-",
                 "/SILENT",
@@ -99,7 +148,6 @@ pub fn launch_update_installer(installer_path: &str) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = p;
         Err("Доступно только в Windows".to_string())
     }
 }
@@ -288,15 +336,24 @@ mod imp {
     };
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
+    use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
         RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
-    use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::{
+        CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        SetProcessWorkingSetSize, TerminateProcess,
+    };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
@@ -486,7 +543,7 @@ mod imp {
         let exe = std::env::current_exe().map_err(|e| format!("Путь exe не найден: {e}"))?;
         let verb = wide("runas");
         let file = wide(&exe.to_string_lossy());
-        let rc = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOW as i32) };
+        let rc = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOW) };
         if (rc as isize) <= 32 {
             return Err("Перезапуск от имени администратора отклонён".to_string());
         }
@@ -530,7 +587,7 @@ mod imp {
                 file.as_ptr(),
                 null(),
                 null(),
-                SW_SHOW as i32,
+                SW_SHOW,
             );
         }
     }
@@ -584,8 +641,73 @@ mod imp {
         }
     }
 
-    const AUTOSTART_TASK_NAME: &str = "RemontyashRelayAutostart";
+    const AUTOSTART_TASK_NAME: &str = "ASTATAutostart";
+    const LEGACY_AUTOSTART_TASK_NAME: &str = "RemontyashRelayAutostart";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    pub fn terminate_pid(pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !h.is_null() {
+                let _ = TerminateProcess(h, 1);
+                CloseHandle(h);
+            }
+        }
+    }
+
+    pub fn trim_process_tree_memory(citrus_pid: u32, zapret_pid: u32) {
+        unsafe {
+            let self_pid = GetCurrentProcessId();
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            let mut edges: Vec<(u32, u32)> = Vec::new();
+            if snap != INVALID_HANDLE_VALUE && !snap.is_null() {
+                let mut pe: PROCESSENTRY32W = zeroed();
+                pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+                if Process32FirstW(snap, &mut pe) != 0 {
+                    loop {
+                        edges.push((pe.th32ParentProcessID, pe.th32ProcessID));
+                        if Process32NextW(snap, &mut pe) == 0 {
+                            break;
+                        }
+                    }
+                }
+                CloseHandle(snap);
+            }
+
+            let mut tree_pids = vec![self_pid];
+            let mut cursor = 0;
+            while cursor < tree_pids.len() {
+                let parent = tree_pids[cursor];
+                cursor += 1;
+                for &(p, child) in &edges {
+                    if p == parent
+                        && child != 0
+                        && child != citrus_pid
+                        && child != zapret_pid
+                        && !tree_pids.contains(&child)
+                    {
+                        tree_pids.push(child);
+                    }
+                }
+            }
+
+            let cur = GetCurrentProcess();
+            let _ = EmptyWorkingSet(cur);
+            let _ = SetProcessWorkingSetSize(cur, usize::MAX, usize::MAX);
+
+            for pid in tree_pids.into_iter().skip(1) {
+                let h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, 0, pid);
+                if !h.is_null() {
+                    let _ = EmptyWorkingSet(h);
+                    let _ = SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
+                    CloseHandle(h);
+                }
+            }
+        }
+    }
 
     unsafe extern "system" fn console_ctrl_cb(_ctrl_type: u32) -> i32 {
         super::emergency_cleanup();
@@ -600,11 +722,15 @@ mod imp {
 
     pub fn is_autostart_enabled() -> bool {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("schtasks")
-            .args(["/Query", "/TN", AUTOSTART_TASK_NAME])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .is_ok_and(|o| o.status.success())
+        [AUTOSTART_TASK_NAME, LEGACY_AUTOSTART_TASK_NAME]
+            .into_iter()
+            .any(|tn| {
+                std::process::Command::new("schtasks")
+                    .args(["/Query", "/TN", tn])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            })
     }
 
     fn xml_escape(s: &str) -> String {
@@ -616,6 +742,12 @@ mod imp {
 
     pub fn set_autostart(enable: bool) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
+
+        // Clean up legacy task name in either mode to avoid duplicates on seamless upgrade.
+        let _ = std::process::Command::new("schtasks")
+            .args(["/Delete", "/TN", LEGACY_AUTOSTART_TASK_NAME, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
 
         if !enable {
             let out = std::process::Command::new("schtasks")

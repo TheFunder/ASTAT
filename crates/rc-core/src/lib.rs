@@ -4,20 +4,38 @@
 pub mod config_builder;
 pub mod controller;
 pub mod paths;
+pub mod pulse;
 pub mod runner;
 pub mod subs;
 pub mod telemetry;
+pub mod ua;
 pub mod win_sys;
 
 use serde::{Deserialize, Serialize};
 
-pub const APP_DISPLAY_NAME: &str = "Remontyash Relay";
+pub const APP_DISPLAY_NAME: &str = "ASTAT";
+pub const APP_ELEMENT_SYMBOL: &str = "85 At";
 pub const APP_PACKAGE_NAME: &str = "RemontyashConnect";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_REPO: &str = "TheFunder/Remontyash-Relay";
 pub const MIXED_PROXY_PORT: u16 = 17890;
 pub const CLASH_API_ADDR: &str = "127.0.0.1:19090";
-pub const CLASH_API_SECRET: &str = "rc-local-api-v2";
+/// Per-process random secret for the local Clash/Citrus controller API (never a constant).
+pub fn clash_api_secret() -> &'static str {
+    static SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SECRET.get_or_init(|| {
+        let mut buf = [0u8; 24];
+        if getrandom::fill(&mut buf).is_err() {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let pid = std::process::id() as u128;
+            buf[..16].copy_from_slice(&(t ^ (pid << 64)).to_le_bytes());
+        }
+        buf.iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ConnectionMode {
@@ -38,7 +56,7 @@ impl ConnectionMode {
         match self {
             ConnectionMode::Local => "Local",
             ConnectionMode::SystemProxy => "System proxy",
-            ConnectionMode::VpnTun => "VPN (TUN)",
+            ConnectionMode::VpnTun => "TUN Mode",
         }
     }
 }
@@ -234,6 +252,11 @@ pub struct Subscription {
     pub expire_ts: Option<i64>,
     #[serde(default)]
     pub web_page_url: Option<String>,
+    /// Per-subscription User-Agent mask (`None` = follow global setting).
+    #[serde(default)]
+    pub ua_preset: Option<String>,
+    #[serde(default)]
+    pub ua_custom: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +284,21 @@ pub struct AppSettings {
     pub show_mascot: bool,
     #[serde(default = "default_true")]
     pub snow_enabled: bool,
+    #[serde(default = "default_true")]
+    pub rgb_accent_enabled: bool,
+    #[serde(default = "default_true")]
+    pub telegram_dpi_enabled: bool,
+    #[serde(default)]
+    pub last_seen_version: Option<String>,
+    /// Global subscription User-Agent mask preset id (`native`, `flclash`, `happ`, `koala`, `kabosu`, `mihomo`, `custom`).
+    #[serde(default = "default_ua_preset")]
+    pub ua_preset: String,
+    #[serde(default)]
+    pub ua_custom: String,
+}
+
+fn default_ua_preset() -> String {
+    ua::UA_NATIVE_ID.to_string()
 }
 
 fn default_true() -> bool {
@@ -287,6 +325,11 @@ impl Default for AppSettings {
             seen_announcement_id: None,
             show_mascot: true,
             snow_enabled: true,
+            rgb_accent_enabled: true,
+            telegram_dpi_enabled: true,
+            last_seen_version: None,
+            ua_preset: default_ua_preset(),
+            ua_custom: String::new(),
         }
     }
 }
@@ -400,6 +443,8 @@ pub struct UiSnapshot {
     pub logs: Vec<LogEntry>,
     pub update_state: UpdateState,
     pub migration_notice: Option<String>,
+    #[serde(default)]
+    pub pulse: pulse::PulseState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,19 +470,30 @@ pub enum UiAction {
     SetBackdropAnimated(bool),
     SetShowMascot(bool),
     SetSnowEnabled(bool),
+    SetUaMask { preset: String, custom: String },
+    SetSubscriptionUa { id: String, preset: Option<String>, custom: String },
     SetAutoConnect(bool),
     SetStartMinimized(bool),
     SetAutoStart(bool),
     SetGameFilter(bool),
     ToggleZapret(bool),
     SelectZapretPreset(String),
+    SetRgbAccentEnabled(bool),
+    SetTelegramDpiEnabled(bool),
     MarkAnnouncementRead(String),
+    MarkVersionSeen(String),
+    RunPulseBaseline { force_refresh: bool },
+    RunPulseActive,
+    RunPulseFull { force_refresh: bool },
+    CancelPulse,
+    ResetPulse,
     ClearLogs,
     ResetSystemProxy,
     OpenDataDir,
     CheckUpdates,
     InstallDownloadedUpdate,
     RelaunchElevated,
+    SetUiSleeping(bool),
     Shutdown,
 }
 

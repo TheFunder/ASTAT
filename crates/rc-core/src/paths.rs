@@ -91,23 +91,6 @@ pub fn citrus_runtime_config() -> PathBuf {
     runtime_dir().join("citrus.json")
 }
 
-/// Plaintext JSON/text locations checked once if `%APPDATA%\RemontyashConnect\config.json` does not yet exist.
-pub fn legacy_migration_sources() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Some(local_app) = dirs::data_local_dir().or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from)) {
-        out.push(local_app.join("Remontyash Relay").join("data").join("runtime").join("singbox_config.json"));
-        out.push(local_app.join("RemontyashConnect").join("data").join("runtime").join("singbox_config.json"));
-        out.push(local_app.join("Remontyash Relay").join("data").join("configs").join("subscriptions.json"));
-        out.push(local_app.join("RemontyashConnect").join("data").join("configs").join("subscriptions.json"));
-    }
-    if let Some(roaming) = dirs::config_dir().or_else(|| std::env::var_os("APPDATA").map(PathBuf::from)) {
-        out.push(roaming.join("Remontyash Relay").join("config.json"));
-        out.push(roaming.join("Remontyash Relay").join("subscriptions.txt"));
-        out.push(roaming.join("RemontyashConnect").join("subscriptions.txt"));
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
