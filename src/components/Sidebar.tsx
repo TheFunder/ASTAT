@@ -31,7 +31,7 @@ export function Sidebar({
 
   return (
     <aside className="sidebar glass">
-      <Tooltip tip="ASTAT • 85 At" placement="right">
+      <Tooltip tip="ASTAT" placement="right">
         <button
           type="button"
           className="logo-tile"

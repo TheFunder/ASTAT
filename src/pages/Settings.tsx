@@ -75,7 +75,7 @@ export function SettingsPage({ snapshot, meta, act, navigate, onOpenPulse }: Pag
 
 function SettingsCard({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <GlassCard radius={12}>
+    <GlassCard radius={14}>
       <SectionLabel>{label}</SectionLabel>
       <div className="mt-2.5 flex flex-col gap-2">{children}</div>
     </GlassCard>
@@ -493,7 +493,7 @@ function AdvancedSection({
       <Nested className="flex items-center gap-2.5 px-3 py-2.5">
         <Icon name="sparkles" size={14} style={{ color: "var(--accent)" }} />
         <span className="font-mono text-[11.5px] leading-relaxed tabular-nums" style={{ color: "var(--text-muted)" }}>
-          ASTAT ({meta.elementSymbol || "85 At"}) v{meta.version} · TheFunder (MIT) · Citrus + Zapret 2.0.0
+          ASTAT v{meta.version} · TheFunder (MIT) · Citrus + Zapret 2.0.0
         </span>
       </Nested>
     </SettingsCard>

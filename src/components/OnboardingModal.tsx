@@ -52,12 +52,12 @@ export function OnboardingModal({
   };
 
   return (
-    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Добро пожаловать в ASTAT 3.1">
+    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Добро пожаловать в ASTAT 3.2">
       <div className="modal-card w-[580px] max-w-full">
         <div className="modal-body" style={{ padding: "22px 24px 20px" }}>
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <span className="badge-new">ASTAT · 85 At</span>
+            <span className="badge-new">ASTAT</span>
             <span className="text-[11px] font-mono uppercase tracking-[0.14em]" style={{ color: "var(--text-muted)" }}>
               Шаг {step} из 3
             </span>
@@ -79,10 +79,10 @@ export function OnboardingModal({
         {step === 1 ? (
           <div className="mt-4">
             <h2 className="font-display font-bold text-[22px] leading-tight" style={{ color: "var(--text-1)" }}>
-              Добро пожаловать в ASTAT 3.1
+              Добро пожаловать в ASTAT 3.2
             </h2>
             <p className="text-[13px] leading-relaxed mt-2" style={{ color: "var(--text-2)" }}>
-              Инженерный интерфейс с минимальной нагрузкой на GPU, ядро Citrus, локальный режим Zapret 2.0
+              Оптический обсидиановый интерфейс с рельефными стеклянными гранями, ядро Citrus, локальный режим Zapret 2.0
               и встроенная диагностика канала ASTAT Pulse. Выберите тему оформления:
             </p>
 

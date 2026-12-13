@@ -1,19 +1,33 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Action, AppSettings, AppTrafficRow, ServerNode, UiSnapshot } from "../types";
 import type { PageProps } from "./types";
-import { formatDuration, formatRate, cleanNodeName, protocolChip } from "../lib/format";
+import {
+  formatBytes,
+  formatDuration,
+  formatRate,
+  cleanNodeName,
+  protocolChip,
+} from "../lib/format";
 import { CountryFlag, Icon } from "../components/Icons";
 import { Toggle, useTicker } from "../components/ui";
+import type { RippleOrigin } from "../components/ObsidianBackdrop";
 
 export interface HomeProps extends PageProps {
   paused: boolean;
+  onPowerOriginChange?: (origin: RippleOrigin) => void;
 }
 
-function connectionLabel(connection: UiSnapshot["connection"], mode: AppSettings["connection_mode"]): string {
+const SPARKLINE_LEN = 36;
+
+function connectionLabel(
+  connection: UiSnapshot["connection"],
+  mode: AppSettings["connection_mode"],
+): string {
   if (connection === "Disconnected") return "Отключено";
   if (connection === "Connecting") return "Подключение...";
   if (connection === "Connected") {
-    const label = mode === "VpnTun" ? "TUN Mode" : mode === "SystemProxy" ? "System proxy" : "Local";
+    const label =
+      mode === "VpnTun" ? "TUN Mode" : mode === "SystemProxy" ? "System proxy" : "Local";
     return `Подключено · ${label}`;
   }
   return connection.Error;
@@ -59,11 +73,11 @@ function useSmoothNumber(target: number, rate = 8.5, paused = false): number {
 
 export function HomePage({
   snapshot,
-  meta,
   act,
   navigate,
   onOpenPulse,
   paused,
+  onPowerOriginChange,
 }: HomeProps) {
   const now = useTicker(1000, !paused && snapshot.connection === "Connected");
   const settings = snapshot.settings;
@@ -75,13 +89,56 @@ export function HomePage({
 
   const [rippleKey, setRippleKey] = useState(0);
   const prevConnRef = useRef(snapshot.connection);
+  const powerWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const [rateHistory, setRateHistory] = useState<Array<{ d: number; u: number }>>(() =>
+    Array.from({ length: SPARKLINE_LEN }, () => ({ d: 0, u: 0 })),
+  );
+
+  const measurePowerOrigin = useCallback(() => {
+    const el = powerWrapRef.current;
+    if (!el || !onPowerOriginChange) return;
+    const rect = el.getBoundingClientRect();
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+    onPowerOriginChange({
+      x: (rect.left + rect.width / 2) / vw,
+      y: (rect.top + rect.height / 2) / vh,
+    });
+  }, [onPowerOriginChange]);
+
+  useEffect(() => {
+    measurePowerOrigin();
+    window.addEventListener("resize", measurePowerOrigin);
+    const observer =
+      typeof ResizeObserver !== "undefined" && powerWrapRef.current
+        ? new ResizeObserver(measurePowerOrigin)
+        : null;
+    if (observer && powerWrapRef.current) {
+      observer.observe(powerWrapRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", measurePowerOrigin);
+      observer?.disconnect();
+    };
+  }, [measurePowerOrigin]);
 
   useEffect(() => {
     if (snapshot.connection === "Connected" && prevConnRef.current !== "Connected") {
+      measurePowerOrigin();
       setRippleKey((k) => k + 1);
     }
     prevConnRef.current = snapshot.connection;
-  }, [snapshot.connection]);
+  }, [snapshot.connection, measurePowerOrigin]);
+
+  useEffect(() => {
+    if (paused) return;
+    setRateHistory((prev) => {
+      const next = prev.slice(-(SPARKLINE_LEN - 1));
+      next.push({ d: snapshot.download_bps, u: snapshot.upload_bps });
+      return next;
+    });
+  }, [snapshot.download_bps, snapshot.upload_bps, paused]);
 
   const elapsed =
     snapshot.connection === "Connected" && snapshot.connected_since
@@ -121,7 +178,34 @@ export function HomePage({
           ? "var(--warn)"
           : "var(--danger)";
 
+  const pingQualityLabel =
+    delay === null
+      ? "Нет замера"
+      : delay < 85
+        ? "Отличный канал"
+        : delay < 150
+          ? "Стабильный отклик"
+          : delay < 260
+            ? "Повышенная задержка"
+            : "Высокий пинг";
+
+  const quickNodes = useMemo(() => {
+    const others = snapshot.nodes.filter((n) => n.id !== selected?.id);
+    const favSet = new Set(settings.favorite_server_ids);
+    return [...others]
+      .sort((a, b) => {
+        const fa = favSet.has(a.id) ? 0 : 1;
+        const fb = favSet.has(b.id) ? 0 : 1;
+        if (fa !== fb) return fa - fb;
+        const da = a.delay_ms ?? 99_999;
+        const db = b.delay_ms ?? 99_999;
+        return da - db;
+      })
+      .slice(0, 2);
+  }, [snapshot.nodes, selected?.id, settings.favorite_server_ids]);
+
   const handlePrimaryPower = () => {
+    measurePowerOrigin();
     if (isActive) {
       act("Disconnect");
     } else if (snapshot.nodes.length === 0) {
@@ -131,14 +215,18 @@ export function HomePage({
     }
   };
 
+  const sessionTotal = snapshot.session_down + snapshot.session_up;
+
   return (
     <div className="page">
-      <div className="page-scroll pr-0.5 flex flex-col gap-3">
-        {/* Compact Header */}
+      <div className="page-scroll flex flex-col gap-3">
+        {/* Clean Header */}
         <div className="flex items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <h1 className="page-title">ASTAT</h1>
-            <span className="chip font-mono shrink-0">{meta.elementSymbol || "85 At"}</span>
+          <div className="flex items-center gap-2.5 min-w-0">
+            <h1 className="page-title tracking-tight">ASTAT</h1>
+            <span className="section-label hidden sm:inline" style={{ opacity: 0.72 }}>
+              RELAY ENGINE
+            </span>
           </div>
           {!snapshot.is_admin ? (
             <button
@@ -151,16 +239,24 @@ export function HomePage({
               <Icon name="shield" size={12} />
               UAC Admin
             </button>
-          ) : null}
+          ) : (
+            <span className="chip tabular-nums" style={{ color: "var(--text-2)" }}>
+              Узлов: {snapshot.nodes.length}
+            </span>
+          )}
         </div>
 
-        {/* Top Bento Row: Connection Card + Compact Switches Card */}
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 shrink-0">
-          {/* Left Hero Connection Panel */}
+        {/* Top Row: Hero Obsidian Connection Card + Modes Panel */}
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 flex-[1.08] min-h-[248px]">
+          {/* Left Hero Connection Panel (Ref 2 fluted glass + Ref 3 specular bottom light) */}
           <div
-            className="glass md:col-span-7 relative overflow-hidden flex flex-col justify-between"
-            style={{ borderRadius: 12, padding: 16, minHeight: 192 }}
+            className={`glass hero-obsidian md:col-span-7 relative overflow-hidden flex flex-col justify-between ${
+              isConnected ? "connected" : ""
+            }`}
+            style={{ borderRadius: 14, padding: 18 }}
           >
+            <div className={`fluted-chamber ${isConnected ? "connected" : ""}`} aria-hidden="true" />
+
             {/* Status + Timer */}
             <div className="flex items-center gap-2 relative z-10">
               <span
@@ -173,23 +269,28 @@ export function HomePage({
               >
                 {connectionLabel(snapshot.connection, settings.connection_mode)}
               </span>
-              <span className="font-mono text-[12px] tabular-nums" style={{ color: "var(--text-muted)" }}>
+              <span
+                className="font-mono text-[12px] tabular-nums"
+                style={{ color: isConnected ? "var(--text-1)" : "var(--text-muted)" }}
+              >
                 {formatDuration(elapsed)}
               </span>
             </div>
 
-            {/* Node Identity + Power Button with Concentric Ripple */}
-            <div className="flex items-center gap-4 my-3.5 relative z-10">
+            {/* Node Identity + Power Orb inside Fluted Optical Field */}
+            <div className="flex items-center gap-4 my-3 relative z-10">
               <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <CountryFlag code={selected?.country_code} size={30} />
+                <div className="flex items-center gap-3 min-w-0">
+                  <CountryFlag code={selected?.country_code} size={34} />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <span
-                        className="truncate font-semibold text-[18px] leading-tight min-w-0"
+                        className="truncate font-semibold text-[19px] leading-tight min-w-0"
                         style={{ color: "var(--text-1)" }}
                       >
-                        {selected ? cleanNodeName(selected.name, selected.country_code) : "Сервер не выбран"}
+                        {selected
+                          ? cleanNodeName(selected.name, selected.country_code)
+                          : "Сервер не выбран"}
                       </span>
                       {selected ? (
                         <button
@@ -204,14 +305,18 @@ export function HomePage({
                           }}
                         >
                           <Icon
-                            name={settings.favorite_server_ids.includes(selected.id) ? "star-filled" : "star"}
+                            name={
+                              settings.favorite_server_ids.includes(selected.id)
+                                ? "star-filled"
+                                : "star"
+                            }
                             size={14}
                           />
                         </button>
                       ) : null}
                     </div>
                     {selected ? (
-                      <div className="flex items-center gap-2 mt-1 min-w-0">
+                      <div className="flex items-center gap-2 mt-1.5 min-w-0">
                         <span className="chip shrink-0">{protocolChip(selected)}</span>
                         <span
                           className="font-mono text-[11px] tabular-nums truncate"
@@ -220,14 +325,18 @@ export function HomePage({
                           {selected.server}:{selected.port}
                         </span>
                       </div>
-                    ) : null}
+                    ) : (
+                      <div className="text-[12px] mt-1" style={{ color: "var(--text-muted)" }}>
+                        Импортируйте подписку или URI для старта
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
 
-              {/* Power Control + Concentric Ripple Rings */}
-              <div className="flex items-center gap-2 shrink-0">
-                <div className="power-wrap">
+              {/* Power Orb + Concentric Rings + Restart Core */}
+              <div className="flex items-center gap-2.5 shrink-0">
+                <div ref={powerWrapRef} className="power-wrap">
                   {!paused && rippleKey > 0 ? (
                     <>
                       <span key={`r1-${rippleKey}`} className="ripple-ring" style={{ animationDelay: "0ms" }} />
@@ -263,7 +372,10 @@ export function HomePage({
                           : "Подключить"
                     }
                   >
-                    <Icon name={snapshot.nodes.length === 0 && !isActive ? "plus" : "power"} size={22} />
+                    <Icon
+                      name={snapshot.nodes.length === 0 && !isActive ? "plus" : "power"}
+                      size={24}
+                    />
                   </button>
                 </div>
 
@@ -279,97 +391,143 @@ export function HomePage({
               </div>
             </div>
 
-            {/* Server Selector Strip */}
-            <button
-              type="button"
-              className="relative z-10 flex items-center gap-2 w-full h-[34px] px-3 text-left rounded-[8px] transition-colors row-hover"
-              style={{
-                background: "var(--card-2)",
-                border: "1px solid var(--glass-border)",
-                color: "var(--text-2)",
-              }}
-              onClick={() => navigate("servers")}
-            >
-              <Icon name="search" size={14} className="shrink-0" />
-              <span className="text-[12.5px] flex-1 truncate">
-                {snapshot.nodes.length > 0
-                  ? `Выбрать узел (${snapshot.nodes.length})...`
-                  : "Добавить подписку или узел..."}
-              </span>
-              <Icon name="chevron-right" size={14} className="shrink-0" />
-            </button>
+            {/* Bottom Selector + Session Strip */}
+            <div className="flex items-center gap-2 relative z-10">
+              <button
+                type="button"
+                className="flex items-center gap-2 flex-1 min-w-0 h-[36px] px-3 text-left rounded-[10px] transition-colors row-hover"
+                style={{
+                  background: "var(--card-2)",
+                  border: "1px solid var(--glass-border)",
+                  color: "var(--text-2)",
+                }}
+                onClick={() => navigate("servers")}
+              >
+                <Icon name="search" size={14} className="shrink-0" />
+                <span className="text-[12.5px] flex-1 truncate">
+                  {snapshot.nodes.length > 0
+                    ? `Выбрать узел (${snapshot.nodes.length})...`
+                    : "Добавить подписку или узел..."}
+                </span>
+                <Icon name="chevron-right" size={14} className="shrink-0" />
+              </button>
+
+              {sessionTotal > 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-glass h-[36px] px-3 font-mono text-[11px] tabular-nums shrink-0"
+                  onClick={() => navigate("traffic")}
+                  title="Трафик за текущую сессию"
+                >
+                  {formatBytes(sessionTotal)}
+                </button>
+              ) : null}
+            </div>
           </div>
 
-          {/* Right Switches Panel with 1px Dividers */}
+          {/* Right Mode Switches Panel */}
           <div
             className="glass md:col-span-5 flex flex-col justify-between overflow-hidden"
-            style={{ borderRadius: 12 }}
+            style={{ borderRadius: 14 }}
           >
-            <CompactSwitchRow
-              label="TUN Mode"
-              tag={tunOn ? "Wintun" : "Proxy"}
-              on={tunOn}
-              onToggle={() => act({ SetConnectionMode: tunOn ? "SystemProxy" : "VpnTun" })}
-              onGear={() => navigate("settings")}
-            />
-            <div className="divider" />
-            <CompactSwitchRow
-              label="Smart Routing"
-              tag={smartOn ? "Без РФ" : settings.routing_mode === "OnlyRu" ? "Только РФ" : "Global"}
-              on={smartOn}
-              onToggle={() => act({ SetRoutingMode: smartOn ? "Global" : "AllExceptRu" })}
-              onGear={() => navigate("settings")}
-            />
-            <div className="divider" />
-            <CompactSwitchRow
-              label="Zapret DPI"
-              tag={`${settings.selected_zapret_preset}${settings.telegram_dpi_enabled ? " +TG" : ""}`}
-              on={zapOn}
-              onToggle={() => act({ ToggleZapret: !zapOn })}
-              onGear={() => navigate("zapret")}
-            />
+            <div className="px-4 pt-3.5 pb-1 flex items-center justify-between shrink-0">
+              <span className="section-label">РЕЖИМЫ МАРШРУТА</span>
+              <span className="font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                Citrus + DPI
+              </span>
+            </div>
+
+            <div className="flex-1 flex flex-col justify-evenly">
+              <CompactSwitchRow
+                label="TUN Mode"
+                subtitle="Системный перехват трафика"
+                tag={tunOn ? "Wintun" : "Proxy"}
+                on={tunOn}
+                onToggle={() => act({ SetConnectionMode: tunOn ? "SystemProxy" : "VpnTun" })}
+                onGear={() => navigate("settings")}
+              />
+              <div className="divider mx-4" />
+              <CompactSwitchRow
+                label="Smart Routing"
+                subtitle="Прямой доступ к РФ сервисам"
+                tag={smartOn ? "Без РФ" : settings.routing_mode === "OnlyRu" ? "Только РФ" : "Global"}
+                on={smartOn}
+                onToggle={() => act({ SetRoutingMode: smartOn ? "Global" : "AllExceptRu" })}
+                onGear={() => navigate("settings")}
+              />
+              <div className="divider mx-4" />
+              <CompactSwitchRow
+                label="Zapret DPI"
+                subtitle="Десинхронизация без прокси"
+                tag={`${settings.selected_zapret_preset}${settings.telegram_dpi_enabled ? " +TG" : ""}`}
+                on={zapOn}
+                onToggle={() => act({ ToggleZapret: !zapOn })}
+                onGear={() => navigate("zapret")}
+              />
+            </div>
           </div>
         </div>
 
-        {/* Dense Telemetry & Tools Bento Strip */}
-        <div
-          className="glass grid grid-cols-1 sm:grid-cols-12 overflow-hidden shrink-0"
-          style={{ borderRadius: 12 }}
-        >
-          {/* Speed */}
+        {/* Bottom Balanced Bento Row (Fills viewport height cleanly with no dead space) */}
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 flex-1 min-h-[214px]">
+          {/* Speed & Live Sparkline */}
           <div
-            className="sm:col-span-5 flex items-center justify-between gap-3 px-4 py-3.5 sm:border-r"
-            style={{ borderColor: "var(--glass-border)" }}
-          >
-            <div className="min-w-0">
-              <div className="section-label">СКОРОСТЬ КАНАЛА</div>
-              <div className="flex items-center gap-3 mt-1.5 font-mono text-[13px] tabular-nums">
-                <span className="inline-flex items-center gap-1" style={{ color: "var(--text-1)" }}>
-                  <Icon name="arrow-down" size={13} style={{ color: "var(--accent)" }} />
-                  {formatRate(down)}
-                </span>
-                <span className="inline-flex items-center gap-1" style={{ color: "var(--text-2)" }}>
-                  <Icon name="arrow-up" size={13} style={{ color: "var(--text-2)" }} />
-                  {formatRate(up)}
-                </span>
-              </div>
-            </div>
-            <button
-              type="button"
-              className="btn btn-glass h-[30px] px-2.5 text-[11.5px] tabular-nums shrink-0"
-              onClick={() => navigate("traffic")}
-            >
-              Трафик ({snapshot.app_traffic.length})
-            </button>
-          </div>
-
-          {/* Ping */}
-          <div
-            className="sm:col-span-4 flex flex-col justify-center px-4 py-3.5 border-t sm:border-t-0 sm:border-r"
-            style={{ borderColor: "var(--glass-border)" }}
+            className="glass md:col-span-5 flex flex-col justify-between overflow-hidden"
+            style={{ borderRadius: 14, padding: 16 }}
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="section-label">ЗАДЕРЖКА</span>
+              <span className="section-label">СКОРОСТЬ КАНАЛА</span>
+              <button
+                type="button"
+                className="btn btn-glass h-[26px] px-2.5 text-[11px] tabular-nums"
+                onClick={() => navigate("traffic")}
+              >
+                Трафик ({snapshot.app_traffic.length})
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 my-2">
+              <div className="min-w-0">
+                <div className="text-[10.5px] font-mono uppercase" style={{ color: "var(--text-muted)" }}>
+                  Входящий
+                </div>
+                <div
+                  className="flex items-center gap-1.5 mt-0.5 font-mono text-[17px] font-bold tabular-nums truncate"
+                  style={{ color: "var(--text-1)" }}
+                >
+                  <Icon name="arrow-down" size={14} style={{ color: "var(--accent)" }} />
+                  {formatRate(down)}
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="text-[10.5px] font-mono uppercase" style={{ color: "var(--text-muted)" }}>
+                  Исходящий
+                </div>
+                <div
+                  className="flex items-center gap-1.5 mt-0.5 font-mono text-[17px] font-bold tabular-nums truncate"
+                  style={{ color: "var(--text-2)" }}
+                >
+                  <Icon name="arrow-up" size={14} style={{ color: "var(--text-2)" }} />
+                  {formatRate(up)}
+                </div>
+              </div>
+            </div>
+
+            <ThroughputSparkline samples={rateHistory} />
+
+            <div className="flex items-center justify-between text-[11px] font-mono tabular-nums pt-1" style={{ color: "var(--text-muted)" }}>
+              <span>Сессия: ↓ {formatBytes(snapshot.session_down)}</span>
+              <span>↑ {formatBytes(snapshot.session_up)}</span>
+            </div>
+          </div>
+
+          {/* Node Latency & Quick Switch */}
+          <div
+            className="glass md:col-span-4 flex flex-col justify-between overflow-hidden"
+            style={{ borderRadius: 14, padding: 16 }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="section-label">ЗАДЕРЖКА УЗЛА</span>
               <button
                 type="button"
                 className="font-mono text-[11px] hover:underline disabled:opacity-50"
@@ -380,52 +538,142 @@ export function HomePage({
                 {snapshot.testing_delays ? "Замер..." : "Замер"}
               </button>
             </div>
-            <div className="flex items-center gap-3 mt-1.5">
-              <div className="flex items-baseline gap-1 shrink-0">
-                <span
-                  className="font-mono font-bold text-[18px] leading-none tabular-nums"
-                  style={{ color: pingColor }}
-                >
-                  {delay === null ? "—" : Math.round(ping)}
-                </span>
-                <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
-                  ms
+
+            <div className="my-2">
+              <div className="flex items-baseline justify-between gap-2">
+                <div className="flex items-baseline gap-1.5">
+                  <span
+                    className="font-mono font-bold text-[26px] leading-none tabular-nums"
+                    style={{ color: pingColor }}
+                  >
+                    {delay === null ? "—" : Math.round(ping)}
+                  </span>
+                  <span className="font-mono text-[12px]" style={{ color: "var(--text-muted)" }}>
+                    ms
+                  </span>
+                </div>
+                <span className="text-[11.5px] font-medium truncate" style={{ color: "var(--text-2)" }}>
+                  {pingQualityLabel}
                 </span>
               </div>
-              <div className="flex-1 min-w-0" onClick={() => act("TestAllDelays")}>
+
+              <div className="mt-3" onClick={() => act("TestAllDelays")}>
                 <DelayScale delay={delay} />
               </div>
             </div>
+
+            <div className="pt-2 border-t" style={{ borderColor: "var(--glass-border)" }}>
+              {quickNodes.length > 0 ? (
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-[10.5px] font-mono shrink-0" style={{ color: "var(--text-muted)" }}>
+                    Быстро:
+                  </span>
+                  {quickNodes.map((n) => (
+                    <button
+                      key={n.id}
+                      type="button"
+                      className="btn btn-glass h-[26px] px-2 text-[11px] flex-1 min-w-0 justify-between"
+                      onClick={() => act({ SelectServer: n.id })}
+                      title={n.name}
+                    >
+                      <span className="truncate">{cleanNodeName(n.name, n.country_code)}</span>
+                      {n.delay_ms !== null ? (
+                        <span className="font-mono text-[10px] shrink-0" style={{ color: "var(--ping-ok)" }}>
+                          {n.delay_ms}
+                        </span>
+                      ) : null}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-[11px] font-mono truncate" style={{ color: "var(--text-muted)" }}>
+                  Нажмите на шкалу для замера пинга узлов
+                </div>
+              )}
+            </div>
           </div>
 
-          {/* Diagnostic & DPI Tools */}
+          {/* Diagnostics & DPI Tools */}
           <div
-            className="sm:col-span-3 flex items-center justify-between gap-2 px-4 py-3.5 border-t sm:border-t-0"
-            style={{ borderColor: "var(--glass-border)" }}
+            className="glass md:col-span-3 relative overflow-hidden flex flex-col justify-between"
+            style={{ borderRadius: 14, padding: 16 }}
           >
-            {onOpenPulse ? (
+            <div className="flex items-center justify-between gap-2">
+              <span className="section-label">ИНСТРУМЕНТЫ</span>
+              <span
+                className={`dot ${snapshot.zapret_running ? "dot-live" : ""}`}
+                style={{ background: snapshot.zapret_running ? "var(--ping-ok)" : "var(--text-muted)" }}
+                title={snapshot.zapret_running ? "Zapret 2.0 активен" : "Zapret 2.0 остановлен"}
+              />
+            </div>
+
+            <div className="flex flex-col gap-2 my-1.5">
+              {onOpenPulse ? (
+                <button
+                  type="button"
+                  className="field-row w-full text-left row-hover"
+                  style={{ minHeight: 54, padding: "8px 11px", borderRadius: 10 }}
+                  onClick={onOpenPulse}
+                  title="Открыть диагностику канала ASTAT Pulse («До / После»)"
+                >
+                  <span
+                    className="telemetry-icon shrink-0"
+                    style={{ width: 30, height: 30, flexBasis: 30, color: "var(--accent)", background: "var(--accent-soft)" }}
+                  >
+                    <Icon name="gauge" size={14} />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[12.5px] font-semibold truncate" style={{ color: "var(--text-1)" }}>
+                      ASTAT Pulse
+                    </div>
+                    <div className="font-mono text-[10.5px] truncate tabular-nums" style={{ color: "var(--text-muted)" }}>
+                      {snapshot.pulse.verdict
+                        ? `Оценка ${snapshot.pulse.verdict.score.toFixed(1)}/10`
+                        : "Тест До / После"}
+                    </div>
+                  </div>
+                </button>
+              ) : null}
+
               <button
                 type="button"
-                className="btn btn-glass flex-1 h-[34px] px-2.5 text-[11.5px] tabular-nums"
-                onClick={onOpenPulse}
-                title="Открыть диагностику канала ASTAT Pulse («До / После»)"
+                className="field-row w-full text-left row-hover"
+                style={{ minHeight: 54, padding: "8px 11px", borderRadius: 10 }}
+                onClick={() => navigate("zapret")}
+                title="Стратегии Zapret 2.0"
               >
-                <Icon name="gauge" size={13} style={{ color: "var(--accent)" }} />
-                <span className="truncate">
-                  {snapshot.pulse.verdict
-                    ? `Pulse ${snapshot.pulse.verdict.score.toFixed(1)}`
-                    : "ASTAT Pulse"}
+                <span
+                  className="telemetry-icon shrink-0"
+                  style={{
+                    width: 30,
+                    height: 30,
+                    flexBasis: 30,
+                    color: snapshot.zapret_running ? "var(--ping-ok)" : "var(--text-2)",
+                  }}
+                >
+                  <Icon name="sliders" size={14} />
                 </span>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[12.5px] font-semibold truncate" style={{ color: "var(--text-1)" }}>
+                    Zapret DPI
+                  </div>
+                  <div className="font-mono text-[10.5px] truncate" style={{ color: "var(--text-muted)" }}>
+                    {snapshot.zapret_running
+                      ? `Активен · ${settings.selected_zapret_preset}`
+                      : `Готов · ${snapshot.zapret_presets.length} пресетов`}
+                  </div>
+                </div>
               </button>
-            ) : null}
+            </div>
+
             <button
               type="button"
-              className="btn btn-glass h-[34px] px-2.5 text-[11.5px] shrink-0"
-              onClick={() => navigate("zapret")}
-              title="Стратегии Zapret 2.0"
+              className="flex items-center justify-between text-[11px] font-mono hover:underline pt-1"
+              style={{ color: "var(--text-muted)" }}
+              onClick={() => navigate("logs")}
             >
-              <Icon name="sliders" size={13} style={{ color: snapshot.zapret_running ? "var(--ping-ok)" : "var(--text-2)" }} />
-              DPI
+              <span>Логи ядра</span>
+              <span className="tabular-nums">{snapshot.logs.length} →</span>
             </button>
           </div>
         </div>
@@ -434,28 +682,78 @@ export function HomePage({
   );
 }
 
+function ThroughputSparkline({ samples }: { samples: Array<{ d: number; u: number }> }) {
+  const maxVal = Math.max(
+    64 * 1024,
+    ...samples.map((s) => Math.max(s.d, s.u)),
+  );
+  const w = 240;
+  const h = 44;
+  const stepX = w / Math.max(1, samples.length - 1);
+
+  const buildPath = (pick: (s: { d: number; u: number }) => number) =>
+    samples
+      .map((s, idx) => {
+        const x = (idx * stepX).toFixed(1);
+        const norm = Math.sqrt(Math.max(0, pick(s)) / maxVal);
+        const y = (h - 3 - norm * (h - 8)).toFixed(1);
+        return `${idx === 0 ? "M" : "L"}${x},${y}`;
+      })
+      .join(" ");
+
+  const downLine = buildPath((s) => s.d);
+  const upLine = buildPath((s) => s.u);
+  const areaPath = `${downLine} L${w},${h} L0,${h} Z`;
+
+  return (
+    <div
+      className="w-full h-[50px] rounded-[8px] px-1.5 py-1 flex items-center"
+      style={{ background: "var(--input)", border: "1px solid var(--glass-border)" }}
+    >
+      <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-full overflow-visible" preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="astat-dl-fill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.28" />
+            <stop offset="100%" stopColor="#2563eb" stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
+        <path d={areaPath} fill="url(#astat-dl-fill)" />
+        <path d={upLine} fill="none" stroke="rgba(146, 164, 191, 0.45)" strokeWidth="1.2" strokeLinecap="round" />
+        <path d={downLine} fill="none" stroke="var(--accent)" strokeWidth="1.7" strokeLinecap="round" />
+      </svg>
+    </div>
+  );
+}
+
 function CompactSwitchRow({
   label,
+  subtitle,
   tag,
   on,
   onToggle,
   onGear,
 }: {
   label: string;
+  subtitle: string;
   tag: string;
   on: boolean;
   onToggle: () => void;
   onGear: () => void;
 }) {
   return (
-    <div className="switch-row-compact flex-1">
-      <div className="flex-1 min-w-0 flex items-center gap-2">
-        <span className="text-[13px] font-semibold truncate" style={{ color: "var(--text-1)" }}>
-          {label}
-        </span>
-        <span className="chip shrink-0 truncate max-w-[110px]" title={tag}>
-          {tag}
-        </span>
+    <div className="switch-row-compact px-4 py-2.5">
+      <div className="flex-1 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-[13.5px] font-semibold truncate" style={{ color: "var(--text-1)" }}>
+            {label}
+          </span>
+          <span className="chip shrink-0 truncate max-w-[104px]" title={tag}>
+            {tag}
+          </span>
+        </div>
+        <div className="text-[11px] truncate mt-0.5" style={{ color: "var(--text-muted)" }}>
+          {subtitle}
+        </div>
       </div>
       <Toggle checked={on} onChange={onToggle} label={label} />
       <button type="button" className="gear-btn shrink-0" onClick={onGear} aria-label={`Настроить ${label}`}>
@@ -466,8 +764,9 @@ function CompactSwitchRow({
 }
 
 function DelayScale({ delay }: { delay: number | null }) {
-  const segments = 14;
-  const active = delay === null ? 0 : Math.max(1, Math.min(segments, Math.round(segments - delay / 26)));
+  const segments = 16;
+  const active =
+    delay === null ? 0 : Math.max(1, Math.min(segments, Math.round(segments - delay / 22)));
   const fillColor =
     delay === null
       ? "var(--item)"
@@ -483,6 +782,7 @@ function DelayScale({ delay }: { delay: number | null }) {
           key={i}
           className="segment"
           style={{
+            height: 16,
             background: i < active ? fillColor : "var(--item)",
             opacity: i < active ? 0.55 + (0.45 * (i + 1)) / segments : 1,
           }}

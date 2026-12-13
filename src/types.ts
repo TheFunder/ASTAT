@@ -284,7 +284,6 @@ export type Action =
 
 export interface AppMeta {
   displayName: string;
-  elementSymbol: string;
   version: string;
   dataDir: string;
   mixedProxyPort: number;

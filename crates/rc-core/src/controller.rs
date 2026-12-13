@@ -228,7 +228,7 @@ async fn run_backend_loop(
         &logs,
         "core",
         LogLevel::Info,
-        "ASTAT (85 At) запущен (Citrus + Zapret 2.0.0)",
+        "ASTAT запущен (Citrus + Zapret 2.0.0)",
     );
 
     if let Some(note) = &snapshot.read().migration_notice {

@@ -1,20 +1,19 @@
-# ASTAT `3.0.0` • Element 85 `[At]`
+# ASTAT `3.2.0`
 
 <p align="center">
-  <strong>Сатинированный Frosted Glass клиент для децентрализованной маршрутизации (Citrus Core) и локального обхода DPI (Zapret 2.0) для Windows</strong>
+  <strong>Оптический обсидиановый клиент для децентрализованной маршрутизации (Citrus Core) и локального обхода DPI (Zapret 2.0) для Windows</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-3.0.0-22D3EE?style=flat-square" alt="Version 3.0.0" />
-  <img src="https://img.shields.io/badge/Element-85%20At-A78BFA?style=flat-square" alt="85 At" />
+  <img src="https://img.shields.io/badge/Version-3.2.0-38BDF8?style=flat-square" alt="Version 3.2.0" />
   <img src="https://img.shields.io/badge/Rust-Tauri%20v2-34D399?style=flat-square" alt="Rust + Tauri v2" />
-  <img src="https://img.shields.io/badge/Core-Citrus%20%2B%20Zapret%202.0-0EA5E9?style=flat-square" alt="Citrus + Zapret 2.0" />
+  <img src="https://img.shields.io/badge/Core-Citrus%20%2B%20Zapret%202.0-2563EB?style=flat-square" alt="Citrus + Zapret 2.0" />
   <img src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" alt="MIT License" />
 </p>
 
 ---
 
-**ASTAT (`85 At`)** — высокопроизводительный десктопный Relay- и Local DPI-клиент для Windows x64 на базе **Rust + Tauri v2 + React**, объединяющий сетевое ядро **Citrus (`getmikan/Citrus`)** и движок десинхронизации **Flowseal Zapret 2.0 (`winws2.exe`)**.
+**ASTAT** — высокопроизводительный десктопный Relay- и Local DPI-клиент для Windows x64 на базе **Rust + Tauri v2 + React**, объединяющий сетевое ядро **Citrus (`getmikan/Citrus`)** и движок десинхронизации **Flowseal Zapret 2.0 (`winws2.exe`)**.
 
 > [!IMPORTANT]
 > Релиз `3.0.0` полностью совместим по данным и профилям с предыдущими версиями (`%APPDATA%\RemontyashConnect`, Inno `AppId`, канал релизов GitHub) — обновление устанавливается поверх без потери подписок, узлов и избранного.

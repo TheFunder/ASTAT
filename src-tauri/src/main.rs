@@ -7,9 +7,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rc_core::controller::CoreHandle;
-use rc_core::{
-    APP_DISPLAY_NAME, APP_ELEMENT_SYMBOL, APP_VERSION, GITHUB_REPO, UiAction, UiSnapshot, paths,
-};
+use rc_core::{APP_DISPLAY_NAME, APP_VERSION, GITHUB_REPO, UiAction, UiSnapshot, paths};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder};
@@ -28,7 +26,6 @@ struct AppState {
 #[serde(rename_all = "camelCase")]
 struct AppMeta {
     display_name: String,
-    element_symbol: String,
     version: String,
     data_dir: String,
     mixed_proxy_port: u16,
@@ -60,7 +57,6 @@ fn core_send_action(state: State<'_, AppState>, action: UiAction) -> Result<(), 
 fn get_app_meta() -> AppMeta {
     AppMeta {
         display_name: APP_DISPLAY_NAME.to_string(),
-        element_symbol: APP_ELEMENT_SYMBOL.to_string(),
         version: APP_VERSION.to_string(),
         data_dir: paths::app_data_dir().to_string_lossy().to_string(),
         mixed_proxy_port: rc_core::MIXED_PROXY_PORT,

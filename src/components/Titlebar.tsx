@@ -62,7 +62,14 @@ export function Titlebar({
         onClick={() => onNavigate("servers")}
         aria-label="Профиль и подписки"
       >
-        <span className="avatar">At</span>
+        <span className="avatar">
+          <img
+            src="/astat-logo.png"
+            alt=""
+            className="w-3.5 h-3.5 object-contain select-none"
+            draggable={false}
+          />
+        </span>
         <span className="truncate text-[12.5px] font-semibold" style={{ color: "var(--text-1)" }}>
           {display}
         </span>

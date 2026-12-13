@@ -14,8 +14,7 @@ export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in
 
 export const DEFAULT_META: AppMeta = {
   displayName: "ASTAT",
-  elementSymbol: "85 At",
-  version: "3.1.0",
+  version: "3.2.0",
   dataDir: "%APPDATA%\\RemontyashConnect",
   mixedProxyPort: 17890,
   clashApiAddr: "127.0.0.1:19090",
@@ -159,7 +158,7 @@ let demoSnapshot: UiSnapshot = {
   logs: [
     { timestamp: "14:02:11", source: "core", level: "Info", message: "Citrus core v1.0.0-beta.4 готов к запуску" },
     { timestamp: "14:02:12", source: "subs", level: "Info", message: "Подписки синхронизированы: 2 шт., 6 узлов" },
-    { timestamp: "14:02:13", source: "ui", level: "Info", message: "Интерфейс ASTAT (85 At) инициализирован" },
+    { timestamp: "14:02:13", source: "ui", level: "Info", message: "Интерфейс ASTAT инициализирован" },
   ],
   update_state: "Idle",
   migration_notice: null,
@@ -310,7 +309,7 @@ function applyDemoAction(action: Action) {
       case "CheckUpdates":
         demoSnapshot = { ...demoSnapshot, update_state: "Checking" };
         window.setTimeout(() => {
-          demoSnapshot = { ...demoSnapshot, update_state: { UpToDate: { version: "2.1.0" } } };
+          demoSnapshot = { ...demoSnapshot, update_state: { UpToDate: { version: "3.2.0" } } };
         }, 900);
         break;
       default:

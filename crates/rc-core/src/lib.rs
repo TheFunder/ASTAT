@@ -14,7 +14,6 @@ pub mod win_sys;
 use serde::{Deserialize, Serialize};
 
 pub const APP_DISPLAY_NAME: &str = "ASTAT";
-pub const APP_ELEMENT_SYMBOL: &str = "85 At";
 pub const APP_PACKAGE_NAME: &str = "RemontyashConnect";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_REPO: &str = "TheFunder/Remontyash-Relay";

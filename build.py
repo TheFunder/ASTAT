@@ -25,14 +25,14 @@ DIST_DIR = ROOT / "dist"
 STAGE_DIR = DIST_DIR / "stage"
 LICENSES_DIR = STAGE_DIR / "licenses"
 
-APP_VERSION = "3.1.0"
-APP_VERSION_NUMERIC = "3.1.0.0"
-INSTALLER_VERSION = "3.1.0"
+APP_VERSION = "3.2.0"
+APP_VERSION_NUMERIC = "3.2.0.0"
+INSTALLER_VERSION = "3.2.0"
 INSTALLER_NAME = f"ASTAT-{INSTALLER_VERSION}-Setup-windows-x64"
 PORTABLE_NAME = f"ASTAT-{INSTALLER_VERSION}-windows-x64"
 EXE_NAME = "RemontyashConnect.exe"
 
-GITHUB_API_HEADERS = {"User-Agent": "ASTAT-Builder/3.1.0"}
+GITHUB_API_HEADERS = {"User-Agent": "ASTAT-Builder/3.2.0"}
 
 # Verified release fallbacks in case GitHub API rate limits anonymous requests.
 FALLBACK_CITRUS_URL = (

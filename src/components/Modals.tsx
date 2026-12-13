@@ -3,18 +3,18 @@ import { formatBytes } from "../lib/format";
 import { ProgressBar } from "./ui";
 
 export const ANNOUNCEMENT = {
-  id: "v3.1.0",
-  eyebrow: "ИНЖЕНЕРНЫЙ РЕДИЗАЙН • 85 At • V3.1.0",
-  title: "ASTAT 3.1.0",
+  id: "v3.2.0",
+  eyebrow: "OPTICAL OBSIDIAN • V3.2.0",
+  title: "ASTAT 3.2.0",
   description:
-    "Строгий матовый инженерный интерфейс без лишнего визуального шума, концентрическая ripple-анимация при подключении и зачистка legacy-кода.",
+    "Редизайн в эстетике оптического обсидиана: изометрическая стеклянная матрица с фасками, вертикальное рифлёное стекло, острая световая кромка карточек и волна подключения через весь экран.",
   items: [
-    "Инженерная геометрия (12px / 8px) и палитра #0B0E14 / #11161F / #161C27 с микро-сеткой и 5% радиальным циановым акцентом.",
-    "Концентрический ripple (3 кольца 1.5px за 1.4с) из кнопки подключения и спокойное дыхание при активном туннеле.",
-    "Плотный Bento-дашборд на главной: переключатели TUN Mode, Smart Routing и Zapret DPI с 1px разделителями и табличные цифры (tabular-nums).",
-    "Зачистка мёртвого кода, исправление детекта кириллических стран и Таиланда (TH), фильтрация плейсхолдеров 127.0.0.1:1.",
+    "WebGL2-фон: изометрическая матрица обсидиановых стеклянных плиток, вертикальное преломляющее стекло и кобальтово-циановый направленный свет с полной выгрузкой GPU в трее.",
+    "Физическая световая волна (ripple) от кнопки подключения: расходится по всему фону сквозь полупрозрачные карточки и подсвечивает фаски плиток и рёбра стекла.",
+    "Сбалансированная архитектура главного экрана без пустого пространства: график скорости в реальном времени, расширенная задержка и инструменты без лишнего визуального шума.",
+    "Чистый брендинг ASTAT без устаревших подзаголовков.",
   ],
-  footer: "ASTAT 85 At · RELEASE 3.1.0",
+  footer: "ASTAT · RELEASE 3.2.0",
 };
 
 export function AnnouncementModal({
@@ -25,7 +25,7 @@ export function AnnouncementModal({
   onLaunchPulse?: () => void;
 }) {
   return (
-    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Что нового в ASTAT 3.1.0">
+    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Что нового в ASTAT 3.2.0">
       <div className="modal-card w-[600px] max-w-full">
         <div className="modal-body" style={{ padding: "22px 24px 20px" }}>
           <div className="text-[10.5px] font-mono uppercase tracking-[0.16em]" style={{ color: "var(--text-muted)" }}>

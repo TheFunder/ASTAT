@@ -15,6 +15,7 @@ import { Sidebar } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { PulseModal } from "./components/PulseModal";
+import { ObsidianBackdrop, type RippleOrigin } from "./components/ObsidianBackdrop";
 import {
   ANNOUNCEMENT,
   AnnouncementModal,
@@ -151,8 +152,11 @@ export default function App() {
   const [pulseOpen, setPulseOpen] = useState(false);
   const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
   const [tabKey, setTabKey] = useState(0);
+  const [rippleOrigin, setRippleOrigin] = useState<RippleOrigin>({ x: 0.48, y: 0.29 });
+  const [rippleSeq, setRippleSeq] = useState(0);
   const paused = useRenderPause();
   const versionModalChecked = useRef(false);
+  const prevConnectionRef = useRef<UiSnapshot["connection"] | null>(null);
 
   const act = useCallback((action: Action) => {
     void sendAction(action).catch((err) => {
@@ -175,7 +179,7 @@ export default function App() {
           const seenVer = initial.settings.last_seen_version;
           if (seenVer === null) {
             setOnboardingOpen(true);
-          } else if (isVersionBefore(seenVer, "3.1.0")) {
+          } else if (isVersionBefore(seenVer, "3.2.0")) {
             setAnnouncementOpen(true);
           }
         }
@@ -207,11 +211,23 @@ export default function App() {
   useEffect(() => {
     if (!snapshot) return;
     const seen = snapshot.settings.last_seen_version;
-    if (seen && !isVersionBefore(seen, "3.1.0")) {
+    if (seen && !isVersionBefore(seen, "3.2.0")) {
       setOnboardingOpen(false);
       setAnnouncementOpen(false);
     }
   }, [snapshot]);
+
+  useEffect(() => {
+    const conn = snapshot?.connection ?? null;
+    if (
+      conn === "Connected" &&
+      prevConnectionRef.current !== null &&
+      prevConnectionRef.current !== "Connected"
+    ) {
+      setRippleSeq((s) => s + 1);
+    }
+    prevConnectionRef.current = conn;
+  }, [snapshot?.connection]);
 
   const navigate = useCallback((next: Tab) => {
     setTab((prev) => {
@@ -222,12 +238,12 @@ export default function App() {
 
   const closeAnnouncement = useCallback(() => {
     setAnnouncementOpen(false);
-    act({ MarkVersionSeen: "3.1.0" });
+    act({ MarkVersionSeen: "3.2.0" });
   }, [act]);
 
   const closeOnboarding = useCallback(() => {
     setOnboardingOpen(false);
-    act({ MarkVersionSeen: "3.1.0" });
+    act({ MarkVersionSeen: "3.2.0" });
   }, [act]);
 
   const startLocalModeFromOnboarding = useCallback(() => {
@@ -237,13 +253,13 @@ export default function App() {
 
   const launchPulseFromOnboarding = useCallback(() => {
     setOnboardingOpen(false);
-    act({ MarkVersionSeen: "3.1.0" });
+    act({ MarkVersionSeen: "3.2.0" });
     setPulseOpen(true);
   }, [act]);
 
   const unreadAnnouncement = snapshot
     ? snapshot.settings.last_seen_version === null ||
-      isVersionBefore(snapshot.settings.last_seen_version, "3.1.0") ||
+      isVersionBefore(snapshot.settings.last_seen_version, "3.2.0") ||
       snapshot.settings.seen_announcement_id !== ANNOUNCEMENT.id
     : false;
 
@@ -271,10 +287,10 @@ export default function App() {
   if (!snapshot) {
     return (
       <div className="app-root grid place-items-center">
-        <div className="arch-backdrop" aria-hidden="true" />
+        <div className="obsidian-fallback" aria-hidden="true" />
         <div className="relative z-20 flex flex-col items-center gap-3">
-          <div className="w-11 h-11 rounded-[10px] grid place-items-center glass">
-            <span className="font-display text-[15px]" style={{ color: "var(--accent)" }}>At</span>
+          <div className="w-12 h-12 rounded-[14px] grid place-items-center glass">
+            <img src="/astat-logo.png" alt="ASTAT" className="w-6 h-6 object-contain select-none" draggable={false} />
           </div>
           <div className="font-mono text-[11.5px]" style={{ color: "var(--text-muted)" }}>
             Запуск ядра ASTAT…
@@ -297,6 +313,7 @@ export default function App() {
             navigate={navigate}
             onOpenPulse={() => setPulseOpen(true)}
             paused={paused}
+            onPowerOriginChange={setRippleOrigin}
           />
         );
       case "servers":
@@ -326,10 +343,16 @@ export default function App() {
 
   return (
     <div className="app-root">
-      <div
-        className={`arch-backdrop ${snapshot.connection === "Connected" ? "connected" : ""}`}
-        aria-hidden="true"
-      />
+      {!paused ? (
+        <ObsidianBackdrop
+          dark={settings.dark_mode}
+          connected={snapshot.connection === "Connected"}
+          rippleOrigin={rippleOrigin}
+          rippleSeq={rippleSeq}
+        />
+      ) : (
+        <div className="obsidian-sleep-bg" aria-hidden="true" />
+      )}
 
       <div className="shell">
         <Sidebar tab={tab} onNavigate={navigate} updateState={snapshot.update_state} />

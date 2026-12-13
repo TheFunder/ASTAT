@@ -38,82 +38,88 @@
 }
 
 :root {
-  --bg-base: #0b0e14;
-  --card-1: #11161f;
-  --card-2: #161c27;
-  --control: #1a2230;
-  --input: #0e131b;
-  --chip: #1a2230;
-  --chip-fg: #cbd5e1;
-  --logo-tile: #161c27;
-  --modal: #11161f;
-  --overlay: rgba(5, 7, 11, 0.78);
-  --item: rgba(255, 255, 255, 0.06);
-  --pill-track: #0e131b;
-  --toggle-off: #273142;
-  --hover: rgba(255, 255, 255, 0.055);
-  --close-hover: rgba(239, 68, 68, 0.20);
+  --bg-base: #05070c;
+  --card-1: rgba(10, 14, 22, 0.72);
+  --card-2: rgba(15, 22, 34, 0.74);
+  --control: rgba(20, 29, 44, 0.82);
+  --input: rgba(8, 12, 20, 0.86);
+  --chip: rgba(22, 32, 50, 0.85);
+  --chip-fg: #cbd8eb;
+  --logo-tile: rgba(16, 23, 36, 0.85);
+  --modal: rgba(10, 15, 24, 0.94);
+  --overlay: rgba(3, 5, 10, 0.80);
+  --item: rgba(186, 220, 255, 0.065);
+  --pill-track: rgba(8, 12, 20, 0.85);
+  --toggle-off: #222e42;
+  --hover: rgba(186, 220, 255, 0.06);
+  --close-hover: rgba(239, 68, 68, 0.22);
   --close-icon: #ef4444;
-  --text-1: #f1f5f9;
-  --text-2: #8b98a9;
-  --text-muted: #8b98a9;
-  --text-footer: #6e7b8f;
-  --accent: #22d3ee;
-  --accent-dot: #22d3ee;
-  --accent-soft: rgba(34, 211, 238, 0.12);
-  --on-accent: #051319;
-  --row-selected: rgba(34, 211, 238, 0.10);
-  --muted-btn-bg: rgba(34, 211, 238, 0.14);
-  --muted-btn-fg: #cffafe;
-  --muted-btn-hover: rgba(34, 211, 238, 0.22);
+  --text-1: #f3f7ff;
+  --text-2: #92a4bf;
+  --text-muted: #7688a6;
+  --text-footer: #5d6f8c;
+  --accent: #38bdf8;
+  --accent-dot: #38bdf8;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --cobalt: #2563eb;
+  --cobalt-deep: #0b2c8f;
+  --ice-rim: rgba(220, 240, 255, 0.36);
+  --on-accent: #041320;
+  --row-selected: rgba(37, 99, 235, 0.16);
+  --muted-btn-bg: rgba(56, 189, 248, 0.14);
+  --muted-btn-fg: #d6f3ff;
+  --muted-btn-hover: rgba(56, 189, 248, 0.24);
   --ping-ok: #10b981;
   --warn: #f59e0b;
   --danger: #ef4444;
-  --glass-border: rgba(255, 255, 255, 0.07);
-  --grid-line: rgba(255, 255, 255, 0.025);
-  --glow-color: rgba(34, 211, 238, 0.05);
-  --glow-connected: rgba(34, 211, 238, 0.075);
-  --track: rgba(255, 255, 255, 0.09);
-  --scroll: rgba(255, 255, 255, 0.14);
-  --scroll-hover: rgba(255, 255, 255, 0.24);
+  --glass-border: rgba(186, 220, 255, 0.095);
+  --grid-line: rgba(186, 220, 255, 0.024);
+  --glow-color: rgba(37, 99, 235, 0.16);
+  --glow-connected: rgba(56, 189, 248, 0.26);
+  --track: rgba(186, 220, 255, 0.09);
+  --scroll: rgba(186, 220, 255, 0.15);
+  --scroll-hover: rgba(186, 220, 255, 0.26);
 }
 
 :root[data-theme="light"] {
-  --bg-base: #f3f6fa;
-  --card-1: #ffffff;
-  --card-2: #f8fafc;
-  --control: #e8eef5;
-  --input: #ffffff;
-  --chip: #e8eef5;
-  --chip-fg: #334155;
-  --logo-tile: #e8eef5;
-  --modal: #ffffff;
-  --overlay: rgba(15, 23, 42, 0.52);
-  --item: rgba(15, 23, 42, 0.07);
-  --pill-track: #e8eef5;
-  --toggle-off: #cbd5e1;
+  --bg-base: #eef3fa;
+  --card-1: rgba(255, 255, 255, 0.78);
+  --card-2: rgba(244, 248, 253, 0.84);
+  --control: rgba(232, 239, 249, 0.88);
+  --input: rgba(255, 255, 255, 0.92);
+  --chip: rgba(226, 235, 248, 0.92);
+  --chip-fg: #1e2d44;
+  --logo-tile: rgba(235, 242, 252, 0.92);
+  --modal: rgba(255, 255, 255, 0.96);
+  --overlay: rgba(10, 18, 32, 0.52);
+  --item: rgba(15, 23, 42, 0.065);
+  --pill-track: rgba(228, 236, 247, 0.92);
+  --toggle-off: #c6d2e3;
   --hover: rgba(15, 23, 42, 0.05);
   --close-hover: rgba(220, 38, 38, 0.16);
   --close-icon: #dc2626;
-  --text-1: #0f172a;
-  --text-2: #475569;
-  --text-muted: #64748b;
-  --text-footer: #64748b;
-  --accent: #0891b2;
-  --accent-dot: #0891b2;
-  --accent-soft: rgba(8, 145, 178, 0.12);
+  --text-1: #0b1220;
+  --text-2: #42526b;
+  --text-muted: #60718c;
+  --text-footer: #60718c;
+  --accent: #0284c7;
+  --accent-dot: #0284c7;
+  --accent-soft: rgba(2, 132, 199, 0.12);
+  --cobalt: #2563eb;
+  --cobalt-deep: #1d4ed8;
+  --ice-rim: rgba(255, 255, 255, 0.88);
   --on-accent: #ffffff;
-  --row-selected: rgba(8, 145, 178, 0.10);
-  --muted-btn-bg: rgba(8, 145, 178, 0.14);
-  --muted-btn-fg: #0e7490;
-  --muted-btn-hover: rgba(8, 145, 178, 0.22);
+  --row-selected: rgba(37, 99, 235, 0.10);
+  --muted-btn-bg: rgba(2, 132, 199, 0.14);
+  --muted-btn-fg: #0369a1;
+  --muted-btn-hover: rgba(2, 132, 199, 0.22);
   --ping-ok: #059669;
   --warn: #d97706;
   --danger: #dc2626;
-  --glass-border: rgba(15, 23, 42, 0.09);
-  --grid-line: rgba(15, 23, 42, 0.04);
-  --glow-color: rgba(8, 145, 178, 0.05);
-  --glow-connected: rgba(8, 145, 178, 0.08);
+  --glass-border: rgba(15, 34, 66, 0.10);
+  --grid-line: rgba(15, 34, 66, 0.035);
+  --glow-color: rgba(37, 99, 235, 0.10);
+  --glow-connected: rgba(2, 132, 199, 0.18);
   --track: rgba(15, 23, 42, 0.12);
   --scroll: rgba(15, 23, 42, 0.18);
   --scroll-hover: rgba(15, 23, 42, 0.28);
@@ -177,25 +183,36 @@ textarea {
   background: var(--bg-base);
 }
 
-.arch-backdrop {
-  position: absolute;
+.obsidian-canvas,
+.obsidian-fallback,
+.obsidian-sleep-bg {
+  position: fixed;
   inset: 0;
+  width: 100%;
+  height: 100%;
   z-index: 0;
   pointer-events: none;
-  background-color: var(--bg-base);
-  background-image:
-    radial-gradient(640px 400px at 36% 28%, var(--glow-color), transparent 72%),
-    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
-  background-size: 100% 100%, 24px 24px, 24px 24px;
-  transition: background-image 320ms ease;
+  display: block;
 }
 
-.arch-backdrop.connected {
+.obsidian-sleep-bg {
+  background: var(--bg-base);
+}
+
+.obsidian-fallback {
+  background-color: var(--bg-base);
   background-image:
-    radial-gradient(640px 400px at 36% 28%, var(--glow-connected), transparent 72%),
-    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+    radial-gradient(680px 440px at 74% 72%, var(--glow-color), transparent 72%),
+    radial-gradient(520px 360px at 76% 24%, rgba(37, 99, 235, 0.12), transparent 68%),
+    linear-gradient(135deg, rgba(186, 220, 255, 0.025) 25%, transparent 25%);
+  background-size: 100% 100%, 100% 100%, 48px 48px;
+}
+
+.obsidian-fallback.connected {
+  background-image:
+    radial-gradient(720px 460px at 70% 68%, var(--glow-connected), transparent 72%),
+    radial-gradient(520px 360px at 76% 24%, rgba(56, 189, 248, 0.16), transparent 68%),
+    linear-gradient(135deg, rgba(186, 220, 255, 0.035) 25%, transparent 25%);
 }
 
 .shell {
@@ -211,12 +228,132 @@ textarea {
   position: relative;
   background: var(--card-1);
   border: 1px solid var(--glass-border);
+  backdrop-filter: blur(22px) saturate(145%);
+  -webkit-backdrop-filter: blur(22px) saturate(145%);
+  box-shadow:
+    inset 0 1px 0 rgba(226, 242, 255, 0.09),
+    0 18px 42px -28px rgba(0, 0, 0, 0.72);
+}
+
+.glass::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    138deg,
+    var(--ice-rim) 0%,
+    rgba(186, 220, 255, 0.11) 24%,
+    transparent 52%,
+    rgba(37, 99, 235, 0.22) 100%
+  );
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 1;
 }
 
 .glass-2 {
   position: relative;
   background: var(--card-2);
   border: 1px solid var(--glass-border);
+  box-shadow: inset 0 1px 0 rgba(226, 242, 255, 0.055);
+}
+
+/* Vaulta-style dark matte obsidian card + directional cobalt bottom backlight (Ref 3) */
+.hero-obsidian::after {
+  content: "";
+  position: absolute;
+  left: 6%;
+  right: 6%;
+  bottom: -1px;
+  height: 78px;
+  background: radial-gradient(
+    82% 100% at 58% 100%,
+    rgba(56, 189, 248, 0.22) 0%,
+    rgba(37, 99, 235, 0.18) 42%,
+    transparent 82%
+  );
+  border-bottom: 1.5px solid rgba(147, 197, 253, 0.42);
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.72;
+  transition: opacity 280ms ease;
+}
+
+.hero-obsidian.connected::after {
+  opacity: 1;
+  background: radial-gradient(
+    86% 100% at 58% 100%,
+    rgba(186, 230, 253, 0.34) 0%,
+    rgba(37, 99, 235, 0.28) 44%,
+    transparent 84%
+  );
+  border-bottom-color: rgba(214, 240, 255, 0.68);
+}
+
+:root[data-theme="light"] .hero-obsidian::after {
+  background: radial-gradient(
+    82% 100% at 58% 100%,
+    rgba(37, 99, 235, 0.14) 0%,
+    rgba(2, 132, 199, 0.09) 46%,
+    transparent 82%
+  );
+  border-bottom-color: rgba(37, 99, 235, 0.35);
+}
+
+/* Vertical fluted / reeded refractive glass chamber (Ref 2) */
+.fluted-chamber {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 56%;
+  pointer-events: none;
+  z-index: 0;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.45) 34%, #000 72%);
+  mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.45) 34%, #000 72%);
+  background-image:
+    repeating-linear-gradient(
+      90deg,
+      rgba(220, 242, 255, 0.075) 0px,
+      rgba(220, 242, 255, 0.018) 2px,
+      rgba(37, 99, 235, 0.055) 7px,
+      rgba(4, 7, 14, 0.24) 13px,
+      rgba(220, 242, 255, 0.075) 14px
+    ),
+    radial-gradient(240px 210px at 72% 48%, rgba(37, 99, 235, 0.24), transparent 72%);
+  transition: opacity 260ms ease, filter 260ms ease;
+}
+
+.fluted-chamber.connected {
+  background-image:
+    repeating-linear-gradient(
+      90deg,
+      rgba(224, 246, 255, 0.115) 0px,
+      rgba(56, 189, 248, 0.03) 2px,
+      rgba(37, 99, 235, 0.095) 7px,
+      rgba(4, 7, 14, 0.24) 13px,
+      rgba(224, 246, 255, 0.115) 14px
+    ),
+    radial-gradient(260px 220px at 72% 48%, rgba(56, 189, 248, 0.34), transparent 72%);
+}
+
+:root[data-theme="light"] .fluted-chamber {
+  background-image:
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.55) 0px,
+      rgba(255, 255, 255, 0.15) 3px,
+      rgba(37, 99, 235, 0.06) 8px,
+      rgba(15, 34, 66, 0.06) 13px,
+      rgba(255, 255, 255, 0.55) 14px
+    ),
+    radial-gradient(240px 210px at 72% 48%, rgba(37, 99, 235, 0.12), transparent 72%);
 }
 
 .tabular-nums {
@@ -226,7 +363,7 @@ textarea {
 .sidebar {
   width: 60px;
   flex: 0 0 60px;
-  border-radius: 12px;
+  border-radius: 14px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -398,12 +535,12 @@ p {
 }
 
 .card {
-  border-radius: 12px;
+  border-radius: 14px;
   padding: 16px;
 }
 .card.radius-22,
 .card.radius-20 {
-  border-radius: 12px;
+  border-radius: 14px;
   padding: 14px;
 }
 
@@ -505,8 +642,8 @@ p {
 /* Hero Power Button + Concentric Ripple Rings */
 .power-wrap {
   position: relative;
-  width: 56px;
-  height: 56px;
+  width: 68px;
+  height: 68px;
   display: grid;
   place-items: center;
   flex-shrink: 0;
@@ -515,15 +652,20 @@ p {
 .power-btn {
   position: relative;
   z-index: 2;
-  width: 56px;
-  height: 56px;
+  width: 68px;
+  height: 68px;
   border-radius: 999px;
   display: grid;
   place-items: center;
-  border: 1.5px solid var(--glass-border);
-  background: var(--card-2);
+  border: 1.5px solid rgba(186, 220, 255, 0.22);
+  background:
+    radial-gradient(circle at 32% 28%, rgba(220, 240, 255, 0.14), transparent 56%),
+    linear-gradient(180deg, rgba(20, 29, 46, 0.96), rgba(9, 13, 22, 0.98));
   color: var(--text-1);
-  transition: background 180ms ease, border-color 180ms ease, color 180ms ease, transform 140ms ease;
+  box-shadow:
+    inset 0 1px 0 rgba(226, 242, 255, 0.32),
+    0 12px 26px -14px rgba(0, 0, 0, 0.85);
+  transition: background 180ms ease, border-color 180ms ease, color 180ms ease, transform 140ms ease, box-shadow 220ms ease;
 }
 .power-btn:hover:not(:disabled) {
   border-color: var(--accent);
@@ -532,17 +674,24 @@ p {
   transform: scale(0.95);
 }
 .power-btn.ready {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
+  background:
+    radial-gradient(circle at 30% 24%, rgba(235, 248, 255, 0.42), transparent 54%),
+    linear-gradient(145deg, #38bdf8 0%, #2563eb 100%);
+  border-color: rgba(214, 240, 255, 0.72);
+  color: #ffffff;
 }
 .power-btn.connected {
-  background: var(--accent-soft);
-  border-color: var(--accent);
+  background:
+    radial-gradient(circle at 30% 24%, rgba(220, 244, 255, 0.24), transparent 56%),
+    linear-gradient(145deg, rgba(16, 46, 98, 0.92), rgba(8, 22, 52, 0.96));
+  border-color: rgba(56, 189, 248, 0.85);
   color: var(--accent);
+  box-shadow:
+    inset 0 1px 0 rgba(214, 242, 255, 0.45),
+    0 0 24px -6px rgba(56, 189, 248, 0.32);
 }
 .power-btn.connecting {
-  background: rgba(245, 158, 11, 0.12);
+  background: rgba(245, 158, 11, 0.14);
   border-color: var(--warn);
   color: var(--warn);
 }
@@ -551,22 +700,22 @@ p {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 56px;
-  height: 56px;
+  width: 68px;
+  height: 68px;
   border-radius: 999px;
-  border: 1.5px solid var(--accent);
+  border: 1.5px solid rgba(165, 228, 255, 0.85);
   pointer-events: none;
   z-index: 1;
   will-change: transform, opacity;
-  animation: connect-ripple 1.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: connect-ripple 1.45s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .breath-ring {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 56px;
-  height: 56px;
+  width: 68px;
+  height: 68px;
   border-radius: 999px;
   border: 1.5px solid var(--accent);
   pointer-events: none;
@@ -755,9 +904,14 @@ p {
 }
 
 .modal-card {
-  border-radius: 12px;
+  border-radius: 14px;
   background: var(--modal);
   border: 1px solid var(--glass-border);
+  backdrop-filter: blur(22px) saturate(145%);
+  -webkit-backdrop-filter: blur(22px) saturate(145%);
+  box-shadow:
+    inset 0 1px 0 rgba(226, 242, 255, 0.12),
+    0 24px 56px -24px rgba(0, 0, 0, 0.85);
   animation: modal-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
   max-height: calc(100vh - 40px);
   overflow: hidden;
@@ -821,7 +975,7 @@ p {
 }
 
 .stat-card {
-  border-radius: 12px;
+  border-radius: 14px;
   padding: 14px;
   display: flex;
   flex-direction: column;
@@ -1109,4 +1263,6 @@ html.tray-sleeping *::after {
   animation-play-state: paused !important;
   animation: none !important;
   transition: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
