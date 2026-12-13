@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { Action, AppSettings } from "../types";
 import { Icon } from "./Icons";
 import { FieldRow, Nested, PillSwitch } from "./ui";
+import { PALETTE_LIST } from "../lib/themes";
 
 export function OnboardingModal({
   settings,
@@ -52,7 +53,7 @@ export function OnboardingModal({
   };
 
   return (
-    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Добро пожаловать в ASTAT 3.2">
+    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Добро пожаловать в ASTAT 3.2.1">
       <div className="modal-card w-[580px] max-w-full">
         <div className="modal-body" style={{ padding: "22px 24px 20px" }}>
         <div className="flex items-center justify-between gap-3">
@@ -79,11 +80,11 @@ export function OnboardingModal({
         {step === 1 ? (
           <div className="mt-4">
             <h2 className="font-display font-bold text-[22px] leading-tight" style={{ color: "var(--text-1)" }}>
-              Добро пожаловать в ASTAT 3.2
+              Добро пожаловать в ASTAT 3.2.1
             </h2>
             <p className="text-[13px] leading-relaxed mt-2" style={{ color: "var(--text-2)" }}>
-              Оптический обсидиановый интерфейс с рельефными стеклянными гранями, ядро Citrus, локальный режим Zapret 2.0
-              и встроенная диагностика канала ASTAT Pulse. Выберите тему оформления:
+              Интерфейс матового стекла с рассеянным светом, ядро Citrus, локальный режим Zapret 2.0
+              и встроенная диагностика канала ASTAT Pulse. Выберите тему и палитру:
             </p>
 
             <div className="flex flex-col gap-2 mt-4">
@@ -97,6 +98,33 @@ export function OnboardingModal({
                   onChange={(next) => act({ SetDarkMode: next })}
                 />
               </FieldRow>
+              <div className="glass-2 rounded-[10px] p-2.5">
+                <div className="flex flex-wrap gap-1.5">
+                  {PALETTE_LIST.map((pal) => {
+                    const active = settings.backdrop_preset === pal.preset;
+                    return (
+                      <button
+                        key={pal.preset}
+                        type="button"
+                        className={`palette-chip ${active ? "active" : ""}`}
+                        style={{ padding: "6px 9px", fontSize: 11.5 }}
+                        onClick={() => act({ SetBackdropPreset: pal.preset })}
+                      >
+                        <span
+                          className="palette-swatch"
+                          style={{
+                            width: 13,
+                            height: 13,
+                            flexBasis: 13,
+                            background: `linear-gradient(135deg, ${pal.swatchStart}, ${pal.swatchEnd})`,
+                          }}
+                        />
+                        <span>{pal.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
 
             <div className="flex items-center justify-between gap-3 mt-6">

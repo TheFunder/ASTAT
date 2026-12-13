@@ -121,13 +121,13 @@ impl BackdropPreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            BackdropPreset::SpotifyWrapped => "Spotify Wrapped",
-            BackdropPreset::GraphiteCore => "Graphite Core",
-            BackdropPreset::KernelMatrix => "Kernel Matrix",
-            BackdropPreset::BiosMidnight => "BIOS Midnight",
-            BackdropPreset::ThermalThrottling => "Thermal Throttling",
-            BackdropPreset::CyberdeckCrt => "Cyberdeck CRT",
-            BackdropPreset::SiliconFrost => "Silicon Frost",
+            BackdropPreset::SpotifyWrapped => "Солнечный янтарь",
+            BackdropPreset::GraphiteCore => "Титан и жемчуг",
+            BackdropPreset::KernelMatrix => "Изумрудный нефрит",
+            BackdropPreset::BiosMidnight => "Полночный сапфир",
+            BackdropPreset::ThermalThrottling => "Гранат и медь",
+            BackdropPreset::CyberdeckCrt => "Аметист и роза",
+            BackdropPreset::SiliconFrost => "Ледяной астат",
         }
     }
 }

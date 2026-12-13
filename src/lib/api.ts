@@ -14,7 +14,7 @@ export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in
 
 export const DEFAULT_META: AppMeta = {
   displayName: "ASTAT",
-  version: "3.2.0",
+  version: "3.2.1",
   dataDir: "%APPDATA%\\RemontyashConnect",
   mixedProxyPort: 17890,
   clashApiAddr: "127.0.0.1:19090",
@@ -309,7 +309,7 @@ function applyDemoAction(action: Action) {
       case "CheckUpdates":
         demoSnapshot = { ...demoSnapshot, update_state: "Checking" };
         window.setTimeout(() => {
-          demoSnapshot = { ...demoSnapshot, update_state: { UpToDate: { version: "3.2.0" } } };
+          demoSnapshot = { ...demoSnapshot, update_state: { UpToDate: { version: "3.2.1" } } };
         }, 900);
         break;
       default:

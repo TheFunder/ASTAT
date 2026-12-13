@@ -18,6 +18,7 @@ import {
   Toggle,
 } from "../components/ui";
 import { Icon, type IconName } from "../components/Icons";
+import { PALETTE_LIST } from "../lib/themes";
 
 type SettingsSection = "general" | "startup" | "network" | "core" | "advanced";
 
@@ -75,7 +76,7 @@ export function SettingsPage({ snapshot, meta, act, navigate, onOpenPulse }: Pag
 
 function SettingsCard({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <GlassCard radius={14}>
+    <GlassCard radius={18}>
       <SectionLabel>{label}</SectionLabel>
       <div className="mt-2.5 flex flex-col gap-2">{children}</div>
     </GlassCard>
@@ -241,6 +242,48 @@ function GeneralSection({
           onChange={(next) => act({ SetDarkMode: next })}
         />
       </FieldRow>
+
+      <div className="glass-2 rounded-[10px] p-3">
+        <div className="flex items-center justify-between gap-2 mb-2.5">
+          <div>
+            <div className="text-[13.5px] leading-snug" style={{ color: "var(--text-1)" }}>
+              Палитра и фигура фона
+            </div>
+            <div className="text-[11.5px] leading-snug mt-0.5" style={{ color: "var(--text-muted)" }}>
+              Цвет объёмной фигуры, студийного фона и акцентов интерфейса
+            </div>
+          </div>
+        </div>
+        <div className="palette-grid">
+          {PALETTE_LIST.map((pal) => {
+            const active = settings.backdrop_preset === pal.preset;
+            return (
+              <button
+                key={pal.preset}
+                type="button"
+                className={`palette-chip ${active ? "active" : ""}`}
+                aria-pressed={active}
+                onClick={() => act({ SetBackdropPreset: pal.preset })}
+              >
+                <span
+                  className="palette-swatch"
+                  style={{
+                    background: `linear-gradient(135deg, ${pal.swatchStart}, ${pal.swatchEnd})`,
+                  }}
+                />
+                <span className="truncate">{pal.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <SwitchRow
+        title="Плавное движение фигуры"
+        subtitle="Мягкое дыхание и перетекание объёма на фоне (в трее автоматически приостанавливается)"
+        checked={settings.backdrop_animated}
+        onChange={(next) => act({ SetBackdropAnimated: next })}
+      />
     </SettingsCard>
   );
 }

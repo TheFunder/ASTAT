@@ -10,7 +10,7 @@ import {
 } from "../lib/format";
 import { CountryFlag, Icon } from "../components/Icons";
 import { Toggle, useTicker } from "../components/ui";
-import type { RippleOrigin } from "../components/ObsidianBackdrop";
+import type { RippleOrigin } from "../components/GlassBackdrop";
 
 export interface HomeProps extends PageProps {
   paused: boolean;
@@ -246,16 +246,13 @@ export function HomePage({
           )}
         </div>
 
-        {/* Top Row: Hero Obsidian Connection Card + Modes Panel */}
+        {/* Top Row: Hero Connection Card + Modes Panel */}
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3 flex-[1.08] min-h-[248px]">
-          {/* Left Hero Connection Panel (Ref 2 fluted glass + Ref 3 specular bottom light) */}
+          {/* Left Hero Connection Panel */}
           <div
-            className={`glass hero-obsidian md:col-span-7 relative overflow-hidden flex flex-col justify-between ${
-              isConnected ? "connected" : ""
-            }`}
-            style={{ borderRadius: 14, padding: 18 }}
+            className="glass md:col-span-7 relative overflow-hidden flex flex-col justify-between"
+            style={{ borderRadius: 18, padding: 18 }}
           >
-            <div className={`fluted-chamber ${isConnected ? "connected" : ""}`} aria-hidden="true" />
 
             {/* Status + Timer */}
             <div className="flex items-center gap-2 relative z-10">
@@ -277,7 +274,7 @@ export function HomePage({
               </span>
             </div>
 
-            {/* Node Identity + Power Orb inside Fluted Optical Field */}
+            {/* Node Identity + Power Orb */}
             <div className="flex items-center gap-4 my-3 relative z-10">
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-3 min-w-0">
@@ -428,7 +425,7 @@ export function HomePage({
           {/* Right Mode Switches Panel */}
           <div
             className="glass md:col-span-5 flex flex-col justify-between overflow-hidden"
-            style={{ borderRadius: 14 }}
+            style={{ borderRadius: 18 }}
           >
             <div className="px-4 pt-3.5 pb-1 flex items-center justify-between shrink-0">
               <span className="section-label">РЕЖИМЫ МАРШРУТА</span>
@@ -473,7 +470,7 @@ export function HomePage({
           {/* Speed & Live Sparkline */}
           <div
             className="glass md:col-span-5 flex flex-col justify-between overflow-hidden"
-            style={{ borderRadius: 14, padding: 16 }}
+            style={{ borderRadius: 18, padding: 16 }}
           >
             <div className="flex items-center justify-between gap-2">
               <span className="section-label">СКОРОСТЬ КАНАЛА</span>
@@ -524,7 +521,7 @@ export function HomePage({
           {/* Node Latency & Quick Switch */}
           <div
             className="glass md:col-span-4 flex flex-col justify-between overflow-hidden"
-            style={{ borderRadius: 14, padding: 16 }}
+            style={{ borderRadius: 18, padding: 16 }}
           >
             <div className="flex items-center justify-between gap-2">
               <span className="section-label">ЗАДЕРЖКА УЗЛА</span>
@@ -596,7 +593,7 @@ export function HomePage({
           {/* Diagnostics & DPI Tools */}
           <div
             className="glass md:col-span-3 relative overflow-hidden flex flex-col justify-between"
-            style={{ borderRadius: 14, padding: 16 }}
+            style={{ borderRadius: 18, padding: 16 }}
           >
             <div className="flex items-center justify-between gap-2">
               <span className="section-label">ИНСТРУМЕНТЫ</span>
@@ -713,8 +710,8 @@ function ThroughputSparkline({ samples }: { samples: Array<{ d: number; u: numbe
       <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-full overflow-visible" preserveAspectRatio="none">
         <defs>
           <linearGradient id="astat-dl-fill" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.28" />
-            <stop offset="100%" stopColor="#2563eb" stopOpacity="0.02" />
+            <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.32" />
+            <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.02" />
           </linearGradient>
         </defs>
         <path d={areaPath} fill="url(#astat-dl-fill)" />

@@ -60,7 +60,7 @@ export function LogsPage({ snapshot, act }: PageProps) {
       <PageTitle>Системные логи</PageTitle>
       <div style={{ height: 12 }} />
 
-      <GlassCard radius={14} className="flex flex-col flex-1 min-h-0">
+      <GlassCard radius={18} className="flex flex-col flex-1 min-h-0">
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <SectionLabel>ЗАПИСИ ({snapshot.logs.length})</SectionLabel>
 

@@ -15,7 +15,8 @@ import { Sidebar } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { PulseModal } from "./components/PulseModal";
-import { ObsidianBackdrop, type RippleOrigin } from "./components/ObsidianBackdrop";
+import { GlassBackdrop, type RippleOrigin } from "./components/GlassBackdrop";
+import { getGlassPalette } from "./lib/themes";
 import {
   ANNOUNCEMENT,
   AnnouncementModal,
@@ -179,7 +180,7 @@ export default function App() {
           const seenVer = initial.settings.last_seen_version;
           if (seenVer === null) {
             setOnboardingOpen(true);
-          } else if (isVersionBefore(seenVer, "3.2.0")) {
+          } else if (isVersionBefore(seenVer, "3.2.1")) {
             setAnnouncementOpen(true);
           }
         }
@@ -204,14 +205,16 @@ export default function App() {
   useEffect(() => {
     if (!snapshot) return;
     const dark = snapshot.settings.dark_mode;
+    const pal = getGlassPalette(snapshot.settings.backdrop_preset);
     document.documentElement.dataset.theme = dark ? "dark" : "light";
+    document.documentElement.dataset.palette = pal.id;
     document.documentElement.style.colorScheme = dark ? "dark" : "light";
   }, [snapshot]);
 
   useEffect(() => {
     if (!snapshot) return;
     const seen = snapshot.settings.last_seen_version;
-    if (seen && !isVersionBefore(seen, "3.2.0")) {
+    if (seen && !isVersionBefore(seen, "3.2.1")) {
       setOnboardingOpen(false);
       setAnnouncementOpen(false);
     }
@@ -238,12 +241,12 @@ export default function App() {
 
   const closeAnnouncement = useCallback(() => {
     setAnnouncementOpen(false);
-    act({ MarkVersionSeen: "3.2.0" });
+    act({ MarkVersionSeen: "3.2.1" });
   }, [act]);
 
   const closeOnboarding = useCallback(() => {
     setOnboardingOpen(false);
-    act({ MarkVersionSeen: "3.2.0" });
+    act({ MarkVersionSeen: "3.2.1" });
   }, [act]);
 
   const startLocalModeFromOnboarding = useCallback(() => {
@@ -253,13 +256,13 @@ export default function App() {
 
   const launchPulseFromOnboarding = useCallback(() => {
     setOnboardingOpen(false);
-    act({ MarkVersionSeen: "3.2.0" });
+    act({ MarkVersionSeen: "3.2.1" });
     setPulseOpen(true);
   }, [act]);
 
   const unreadAnnouncement = snapshot
     ? snapshot.settings.last_seen_version === null ||
-      isVersionBefore(snapshot.settings.last_seen_version, "3.2.0") ||
+      isVersionBefore(snapshot.settings.last_seen_version, "3.2.1") ||
       snapshot.settings.seen_announcement_id !== ANNOUNCEMENT.id
     : false;
 
@@ -287,7 +290,7 @@ export default function App() {
   if (!snapshot) {
     return (
       <div className="app-root grid place-items-center">
-        <div className="obsidian-fallback" aria-hidden="true" />
+        <div className="glass-backdrop-fallback" aria-hidden="true" />
         <div className="relative z-20 flex flex-col items-center gap-3">
           <div className="w-12 h-12 rounded-[14px] grid place-items-center glass">
             <img src="/astat-logo.png" alt="ASTAT" className="w-6 h-6 object-contain select-none" draggable={false} />
@@ -344,14 +347,16 @@ export default function App() {
   return (
     <div className="app-root">
       {!paused ? (
-        <ObsidianBackdrop
+        <GlassBackdrop
           dark={settings.dark_mode}
+          preset={settings.backdrop_preset}
+          animated={settings.backdrop_animated}
           connected={snapshot.connection === "Connected"}
           rippleOrigin={rippleOrigin}
           rippleSeq={rippleSeq}
         />
       ) : (
-        <div className="obsidian-sleep-bg" aria-hidden="true" />
+        <div className="glass-sleep-bg" aria-hidden="true" />
       )}
 
       <div className="shell">

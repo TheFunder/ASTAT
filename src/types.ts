@@ -306,13 +306,13 @@ export type Tab =
   | "settings";
 
 export const BACKDROP_PRESETS: Array<{ id: BackdropPreset; label: string }> = [
-  { id: "SpotifyWrapped", label: "Spotify Wrapped" },
-  { id: "GraphiteCore", label: "Graphite Core" },
-  { id: "KernelMatrix", label: "Kernel Matrix" },
-  { id: "BiosMidnight", label: "BIOS Midnight" },
-  { id: "ThermalThrottling", label: "Thermal Throttling" },
-  { id: "CyberdeckCrt", label: "Cyberdeck CRT" },
-  { id: "SiliconFrost", label: "Silicon Frost" },
+  { id: "SpotifyWrapped", label: "Солнечный янтарь" },
+  { id: "SiliconFrost", label: "Ледяной астат" },
+  { id: "BiosMidnight", label: "Полночный сапфир" },
+  { id: "KernelMatrix", label: "Изумрудный нефрит" },
+  { id: "ThermalThrottling", label: "Гранат и медь" },
+  { id: "CyberdeckCrt", label: "Аметист и роза" },
+  { id: "GraphiteCore", label: "Титан и жемчуг" },
 ];
 
 export const CONNECTION_MODES: Array<{ id: ConnectionMode; label: string }> = [

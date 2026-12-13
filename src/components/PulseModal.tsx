@@ -144,7 +144,7 @@ export function PulseModal({
               style={{
                 background: "var(--accent-soft)",
                 color: "var(--accent)",
-                border: "1px solid rgba(34, 211, 238, 0.25)",
+                border: "1px solid color-mix(in srgb, var(--accent) 28%, transparent)",
               }}
             >
               Отключите маршрут на главной, чтобы замерить чистый канал провайдера

@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 export function GlassCard({
   children,
   className = "",
-  radius = 14,
+  radius = 18,
   onClick,
 }: {
   children: ReactNode;
