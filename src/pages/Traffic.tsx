@@ -74,7 +74,7 @@ function RateStat({
   progress: number;
 }) {
   return (
-    <div className="stat-card glass" style={{ borderRadius: 18, padding: 14 }}>
+    <div className="stat-card glass" style={{ borderRadius: 24, padding: 14 }}>
       <div className="flex items-center gap-2 min-w-0">
         <Icon name={icon} size={13} className="shrink-0" style={{ color }} />
         <SectionLabel>{label}</SectionLabel>
@@ -224,7 +224,7 @@ export function TrafficPage({ snapshot, navigate, paused = false }: PageProps & 
             progress={Math.sqrt(Math.min(1, Math.max(0, snapshot.upload_bps / MAX_RATE)))}
           />
 
-          <div className="stat-card glass" style={{ borderRadius: 18, padding: 14 }}>
+          <div className="stat-card glass" style={{ borderRadius: 24, padding: 14 }}>
             <div className="flex items-center gap-2 min-w-0">
               <Icon
                 name="arrow-up-down"
@@ -252,7 +252,7 @@ export function TrafficPage({ snapshot, navigate, paused = false }: PageProps & 
 
         <div style={{ height: 14 }} />
 
-        <GlassCard radius={18}>
+        <GlassCard radius={24}>
           <SectionLabel>
             ТРАФИК ПРОЦЕССОВ ЗА СЕССИЮ ({snapshot.app_traffic.length})
           </SectionLabel>

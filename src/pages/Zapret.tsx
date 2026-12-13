@@ -16,7 +16,7 @@ export function ZapretPage({ snapshot, act }: PageProps) {
         <h1 className="page-title">Local DPI • Zapret 2.0</h1>
         <div style={{ height: 12 }} />
 
-        <GlassCard radius={18} className="relative overflow-hidden">
+        <GlassCard radius={24} className="relative overflow-hidden">
           <div className="relative flex flex-col md:flex-row md:items-center gap-5">
             <div className="flex items-center gap-4 min-w-0 flex-1">
               <div
@@ -134,7 +134,7 @@ export function ZapretPage({ snapshot, act }: PageProps) {
 
         <div style={{ height: 12 }} />
 
-        <GlassCard radius={18}>
+        <GlassCard radius={24}>
           <SectionLabel>СТРАТЕГИИ ({presets.length})</SectionLabel>
           <div style={{ height: 10 }} />
 

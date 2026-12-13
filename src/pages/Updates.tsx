@@ -202,7 +202,7 @@ export function UpdatesPage({ snapshot, act, meta }: PageProps) {
         <PageTitle>Обновления</PageTitle>
         <div style={{ height: 12 }} />
 
-        <GlassCard radius={18} className="relative overflow-hidden">
+        <GlassCard radius={24} className="relative overflow-hidden">
           <div className="relative flex flex-col md:flex-row md:items-center gap-4 justify-between">
             <div className="flex items-start gap-3.5 min-w-0">
               <span
@@ -267,7 +267,7 @@ export function UpdatesPage({ snapshot, act, meta }: PageProps) {
 
         <div style={{ height: 12 }} />
 
-        <GlassCard radius={18}>
+        <GlassCard radius={24}>
           <SectionLabel>СОСТОЯНИЕ ОБНОВЛЕНИЯ</SectionLabel>
           <div style={{ height: 10 }} />
 

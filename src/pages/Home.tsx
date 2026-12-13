@@ -251,7 +251,7 @@ export function HomePage({
           {/* Left Hero Connection Panel */}
           <div
             className="glass md:col-span-7 relative overflow-hidden flex flex-col justify-between"
-            style={{ borderRadius: 18, padding: 18 }}
+            style={{ borderRadius: 24, padding: 18 }}
           >
 
             {/* Status + Timer */}
@@ -425,7 +425,7 @@ export function HomePage({
           {/* Right Mode Switches Panel */}
           <div
             className="glass md:col-span-5 flex flex-col justify-between overflow-hidden"
-            style={{ borderRadius: 18 }}
+            style={{ borderRadius: 24 }}
           >
             <div className="px-4 pt-3.5 pb-1 flex items-center justify-between shrink-0">
               <span className="section-label">РЕЖИМЫ МАРШРУТА</span>
@@ -470,7 +470,7 @@ export function HomePage({
           {/* Speed & Live Sparkline */}
           <div
             className="glass md:col-span-5 flex flex-col justify-between overflow-hidden"
-            style={{ borderRadius: 18, padding: 16 }}
+            style={{ borderRadius: 24, padding: 16 }}
           >
             <div className="flex items-center justify-between gap-2">
               <span className="section-label">СКОРОСТЬ КАНАЛА</span>
@@ -521,7 +521,7 @@ export function HomePage({
           {/* Node Latency & Quick Switch */}
           <div
             className="glass md:col-span-4 flex flex-col justify-between overflow-hidden"
-            style={{ borderRadius: 18, padding: 16 }}
+            style={{ borderRadius: 24, padding: 16 }}
           >
             <div className="flex items-center justify-between gap-2">
               <span className="section-label">ЗАДЕРЖКА УЗЛА</span>
@@ -593,7 +593,7 @@ export function HomePage({
           {/* Diagnostics & DPI Tools */}
           <div
             className="glass md:col-span-3 relative overflow-hidden flex flex-col justify-between"
-            style={{ borderRadius: 18, padding: 16 }}
+            style={{ borderRadius: 24, padding: 16 }}
           >
             <div className="flex items-center justify-between gap-2">
               <span className="section-label">ИНСТРУМЕНТЫ</span>

@@ -39,14 +39,14 @@
 
 :root {
   --bg-base: #0e0c12;
-  --card-1: rgba(255, 255, 255, 0.055);
-  --card-2: rgba(255, 255, 255, 0.055);
-  --control: rgba(255, 255, 255, 0.085);
-  --input: rgba(10, 11, 16, 0.42);
-  --chip: rgba(255, 255, 255, 0.09);
+  --card-1: rgba(12, 13, 18, 0.34);
+  --card-2: rgba(12, 13, 18, 0.26);
+  --control: rgba(18, 20, 28, 0.38);
+  --input: rgba(8, 9, 14, 0.38);
+  --chip: rgba(255, 255, 255, 0.08);
   --chip-fg: #e7edf8;
-  --logo-tile: rgba(255, 255, 255, 0.08);
-  --modal: rgba(18, 19, 26, 0.86);
+  --logo-tile: rgba(255, 255, 255, 0.07);
+  --modal: rgba(14, 15, 22, 0.86);
   --overlay: rgba(5, 6, 10, 0.72);
   --item: rgba(255, 255, 255, 0.06);
   --pill-track: rgba(10, 11, 16, 0.46);
@@ -72,17 +72,12 @@
   --ping-ok: #10b981;
   --warn: #f59e0b;
   --danger: #ef4444;
-  --glass-border: rgba(255, 255, 255, 0.14);
-  --glass-rim-top: rgba(255, 255, 255, 0.44);
-  --glass-rim-mid: rgba(255, 255, 255, 0.10);
-  --glass-rim-bottom: rgba(255, 255, 255, 0.24);
-  --glass-surface-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.085) 0%, rgba(18, 20, 28, 0.36) 46%, rgba(10, 12, 18, 0.48) 100%);
-  --glass-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.16),
-    0 24px 56px -18px rgba(0, 0, 0, 0.62),
-    0 8px 20px -8px rgba(0, 0, 0, 0.36),
-    0 0 0 1px rgba(0, 0, 0, 0.18);
-  --grain-opacity: 0.026;
+  --glass-border: rgba(255, 255, 255, 0.13);
+  --glass-rim-top: rgba(255, 255, 255, 0.36);
+  --glass-rim-mid: rgba(255, 255, 255, 0.09);
+  --glass-rim-bottom: rgba(255, 255, 255, 0.18);
+  --glass-surface-bg: linear-gradient(160deg, rgba(255, 255, 255, 0.04) 0%, rgba(12, 13, 19, 0.28) 28%, rgba(8, 9, 14, 0.40) 100%);
+  --glass-shadow: 0 22px 48px -20px rgba(0, 0, 0, 0.58);
   --track: rgba(255, 255, 255, 0.10);
   --scroll: rgba(255, 255, 255, 0.16);
   --scroll-hover: rgba(255, 255, 255, 0.28);
@@ -123,17 +118,12 @@
   --ping-ok: #059669;
   --warn: #d97706;
   --danger: #dc2626;
-  --glass-border: rgba(255, 255, 255, 0.56);
+  --glass-border: rgba(255, 255, 255, 0.62);
   --glass-rim-top: rgba(255, 255, 255, 0.92);
-  --glass-rim-mid: rgba(255, 255, 255, 0.34);
-  --glass-rim-bottom: rgba(255, 255, 255, 0.62);
-  --glass-surface-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.56) 0%, rgba(255, 255, 255, 0.30) 52%, rgba(246, 246, 252, 0.40) 100%);
-  --glass-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.72),
-    0 24px 52px -16px rgba(24, 20, 34, 0.18),
-    0 8px 18px -8px rgba(24, 20, 34, 0.09),
-    0 0 0 1px rgba(255, 255, 255, 0.22);
-  --grain-opacity: 0.022;
+  --glass-rim-mid: rgba(255, 255, 255, 0.38);
+  --glass-rim-bottom: rgba(255, 255, 255, 0.64);
+  --glass-surface-bg: linear-gradient(160deg, rgba(255, 255, 255, 0.56) 0%, rgba(255, 255, 255, 0.38) 54%, rgba(255, 255, 255, 0.46) 100%);
+  --glass-shadow: 0 20px 44px -18px rgba(24, 20, 34, 0.16);
   --track: rgba(18, 20, 30, 0.12);
   --scroll: rgba(18, 20, 30, 0.20);
   --scroll-hover: rgba(18, 20, 30, 0.32);
@@ -427,16 +417,16 @@ textarea {
 .glass {
   position: relative;
   background: var(--glass-surface-bg);
-  border: 1px solid transparent;
-  backdrop-filter: blur(28px) saturate(155%);
-  -webkit-backdrop-filter: blur(28px) saturate(155%);
+  border: 0;
+  backdrop-filter: blur(24px) saturate(165%) brightness(1.03);
+  -webkit-backdrop-filter: blur(24px) saturate(165%) brightness(1.03);
   box-shadow: var(--glass-shadow);
 }
 
 .glass::before {
   content: "";
   position: absolute;
-  inset: -1px;
+  inset: 0;
   border-radius: inherit;
   padding: 1px;
   background: linear-gradient(
@@ -455,17 +445,6 @@ textarea {
   z-index: 2;
 }
 
-.glass::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  opacity: var(--grain-opacity);
-  pointer-events: none;
-  z-index: 0;
-  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
-}
-
 .glass > * {
   position: relative;
   z-index: 1;
@@ -475,7 +454,6 @@ textarea {
   position: relative;
   background: var(--card-2);
   border: 1px solid var(--glass-border);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 .tabular-nums {
@@ -485,7 +463,7 @@ textarea {
 .sidebar {
   width: 60px;
   flex: 0 0 60px;
-  border-radius: 18px;
+  border-radius: 24px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -512,7 +490,7 @@ textarea {
 
 .profile-pill {
   height: 32px;
-  border-radius: 10px;
+  border-radius: 13px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -546,7 +524,7 @@ textarea {
 .window-capsule {
   height: 32px;
   width: 96px;
-  border-radius: 10px;
+  border-radius: 13px;
   background: var(--glass-surface-bg);
   backdrop-filter: blur(22px) saturate(145%);
   -webkit-backdrop-filter: blur(22px) saturate(145%);
@@ -578,7 +556,7 @@ textarea {
 .icon-btn {
   width: 32px;
   height: 32px;
-  border-radius: 10px;
+  border-radius: 12px;
   display: grid;
   place-items: center;
   background: var(--glass-surface-bg);
@@ -601,7 +579,7 @@ textarea {
 .nav-tile {
   width: 40px;
   height: 40px;
-  border-radius: 8px;
+  border-radius: 13px;
   display: grid;
   place-items: center;
   color: var(--text-2);
@@ -716,7 +694,7 @@ p {
 
 .btn {
   height: 34px;
-  border-radius: 8px;
+  border-radius: 12px;
   padding: 0 14px;
   display: inline-flex;
   align-items: center;
@@ -880,7 +858,7 @@ p {
 
 .input {
   height: 34px;
-  border-radius: 8px;
+  border-radius: 12px;
   background: var(--input);
   border: 1px solid var(--glass-border);
   padding: 0 11px;
@@ -901,8 +879,8 @@ p {
   display: inline-flex;
   align-items: center;
   height: 20px;
-  padding: 0 7px;
-  border-radius: 6px;
+  padding: 0 8px;
+  border-radius: 999px;
   background: var(--chip);
   color: var(--chip-fg);
   border: 1px solid var(--glass-border);
@@ -941,8 +919,8 @@ p {
 
 .pill-switch {
   display: inline-flex;
-  padding: 2px;
-  border-radius: 8px;
+  padding: 3px;
+  border-radius: 13px;
   background: var(--pill-track);
   border: 1px solid var(--glass-border);
   gap: 2px;
@@ -953,7 +931,7 @@ p {
   border: 0;
   background: transparent;
   color: var(--text-2);
-  border-radius: 6px;
+  border-radius: 10px;
   padding: 0 11px;
   height: 24px;
   font-size: 11.5px;
@@ -976,7 +954,7 @@ p {
   gap: 10px;
   min-height: 46px;
   padding: 9px 12px;
-  border-radius: 8px;
+  border-radius: 14px;
   background: var(--card-2);
   border: 1px solid var(--glass-border);
 }
@@ -1035,7 +1013,7 @@ p {
 }
 
 .modal-card {
-  border-radius: 18px;
+  border-radius: 24px;
   background: var(--modal);
   border: 1px solid var(--glass-border);
   backdrop-filter: blur(26px) saturate(150%);
@@ -1061,7 +1039,7 @@ p {
   align-items: center;
   gap: 9px;
   padding: 8px 11px;
-  border-radius: 10px;
+  border-radius: 13px;
   background: var(--card-2);
   border: 1px solid var(--glass-border);
   color: var(--text-2);
@@ -1189,7 +1167,7 @@ p {
 }
 
 .switch-tile {
-  border-radius: 8px;
+  border-radius: 14px;
   padding: 9px 12px;
   background: var(--card-2);
   display: flex;
@@ -1390,7 +1368,7 @@ p {
 .logo-tile {
   width: 40px;
   height: 40px;
-  border-radius: 8px;
+  border-radius: 13px;
   display: grid;
   place-items: center;
   background: var(--logo-tile);

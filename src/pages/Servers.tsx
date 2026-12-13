@@ -196,7 +196,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
       </PageTitle>
 
       <div className="page-scroll scroll-thin mt-3 flex flex-col gap-2.5 pb-1">
-        <GlassCard radius={18} className="shrink-0">
+        <GlassCard radius={24} className="shrink-0">
           <div className="flex items-center justify-between gap-3">
             <SectionLabel>Подписки и импорт</SectionLabel>
             {snapshot.subscriptions.length > 0 ? (
@@ -425,7 +425,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
         </GlassCard>
 
         {inspected ? (
-          <GlassCard radius={18} className="shrink-0">
+          <GlassCard radius={24} className="shrink-0">
             <div className="flex items-center gap-3">
               <CountryFlag code={inspected.country_code} size={28} />
 
@@ -520,7 +520,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
         ) : null}
 
         <GlassCard
-          radius={18}
+          radius={24}
           className="flex min-h-[200px] flex-1 flex-col overflow-hidden"
         >
           <div className="flex shrink-0 items-center justify-between gap-3">

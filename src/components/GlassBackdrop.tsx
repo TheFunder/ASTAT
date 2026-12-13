@@ -47,38 +47,19 @@ float hash12(vec2 p) {
   return fract((p3.x + p3.y) * p3.z);
 }
 
-float smin(float a, float b, float k) {
-  float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
-  return mix(b, a, h) - k * h * (1.0 - h);
-}
-
-float mapOrb(vec2 q, float t, float seed, float conn) {
-  vec2 c1 = vec2(0.055 * sin(t * 0.31 + seed), 0.042 * cos(t * 0.25 + seed * 1.3));
-  vec2 c2 = vec2(0.175 * cos(t * 0.22 + seed * 0.7), 0.145 * sin(t * 0.27 - seed * 0.5));
-  vec2 c3 = vec2(-0.165 * sin(t * 0.18 + seed * 1.6), 0.135 * cos(t * 0.24 + seed));
-
-  float r1 = 0.38 + 0.018 * conn + 0.012 * sin(t * 0.42 + seed);
-  float r2 = 0.265 + 0.012 * conn;
-  float r3 = 0.215;
-
-  float d1 = length(q - c1) - r1;
-  float d2 = length(q - c2) - r2;
-  float d3 = length(q - c3) - r3;
-
-  float d = smin(d1, d2, 0.34);
-  d = smin(d, d3, 0.38);
-  d += 0.016 * sin(q.x * 2.3 + t * 0.36 + seed) * cos(q.y * 2.1 - t * 0.31);
-  return d;
+float gauss(vec2 p, vec2 c, float r) {
+  vec2 d = (p - c) / max(r, 0.001);
+  return exp(-dot(d, d) * 1.35);
 }
 
 void main() {
   vec2 res = max(u_resolution, vec2(1.0));
   vec2 uv = vec2(gl_FragCoord.x / res.x, 1.0 - gl_FragCoord.y / res.y);
-  float aspect = res.x / res.y;
-  vec2 aspectScale = vec2(aspect, 1.0);
+  float minDim = max(min(res.x, res.y), 1.0);
+  vec2 aspectScale = res / minDim;
 
-  // Subtle slow organic drift; subtly livelier when connected
-  float t = u_time * (0.68 + 0.28 * u_connected);
+  // Gentle organic drift; subtly livelier when connected
+  float t = u_time * (0.62 + 0.24 * u_connected);
 
   // Connect wavefront propagation from Power button center
   float wave = 0.0;
@@ -92,7 +73,7 @@ void main() {
     float dist = length(diff);
     waveDir = dist > 0.0001 ? diff / dist : vec2(0.0, 1.0);
     float fade = (1.0 - smoothstep(0.58, 1.0, prog)) * smoothstep(0.0, 0.05, prog);
-    float sigma = mix(0.032, 0.082, prog);
+    float sigma = mix(0.036, 0.090, prog);
     float w1 = exp(-((dist - radius) * (dist - radius)) / (2.0 * sigma * sigma));
     float r2 = max(radius - 0.10, 0.0);
     float w2 = exp(-((dist - r2) * (dist - r2)) / (2.0 * (sigma * 0.88) * (sigma * 0.88))) * 0.42;
@@ -100,53 +81,52 @@ void main() {
     waveTrail = w2 * fade;
   }
 
-  // Aspect-corrected sculptural coordinate space + gentle liquid wave displacement
-  vec2 p = (uv - vec2(0.54, 0.48)) * aspectScale;
-  p -= waveDir * (wave * 0.032 + waveTrail * 0.012);
+  // Smooth C-infinity coordinate space with gentle organic contour warp (zero singularities/peaks)
+  vec2 p = (uv - vec2(0.52, 0.48)) * aspectScale;
+  p -= waveDir * (wave * 0.028 + waveTrail * 0.010);
+  vec2 warp = vec2(
+    0.032 * sin(p.y * 2.1 + t * 0.34 + u_shape_seed),
+    0.028 * cos(p.x * 1.9 - t * 0.29 + u_shape_seed * 1.2)
+  );
+  vec2 q = p + warp;
 
-  float d = mapOrb(p, t, u_shape_seed, u_connected);
-  float eps = 0.008;
-  float dx = mapOrb(p + vec2(eps, 0.0), t, u_shape_seed, u_connected) - d;
-  float dy = mapOrb(p + vec2(0.0, eps), t, u_shape_seed, u_connected) - d;
-  vec2 grad = vec2(dx, dy) / eps;
-  float gradSq = dot(grad, grad);
-  vec3 normal = normalize(vec3(grad * 0.90, sqrt(max(0.09, 1.0 - min(gradSq * 0.70, 0.88)))));
+  vec2 center = vec2(
+    0.060 * sin(t * 0.29 + u_shape_seed),
+    0.045 * cos(t * 0.23 + u_shape_seed * 1.3)
+  );
+  vec2 corePos = center + vec2(
+    -0.16 + 0.035 * cos(t * 0.21 + u_shape_seed),
+    0.15 + 0.030 * sin(t * 0.26 - u_shape_seed)
+  );
+  vec2 crownPos = center + vec2(
+    0.19 + 0.040 * sin(t * 0.19 + u_shape_seed * 0.8),
+    -0.18 + 0.035 * cos(t * 0.24 + u_shape_seed)
+  );
+  vec2 bloomPos = center + vec2(0.24, -0.20);
 
-  vec3 keyLight = normalize(vec3(0.58 + 0.08 * sin(t * 0.18), -0.62 + 0.06 * cos(t * 0.15), 0.52));
-  float ndotl = dot(normal, keyLight);
-  float lightTerm = smoothstep(-0.62, 0.92, ndotl);
+  float breathe = 1.0 + 0.035 * sin(t * 0.38 + u_shape_seed) + 0.05 * u_connected;
 
-  float body = smoothstep(0.30, -0.17, d);
-  float shadowCore = smoothstep(0.24, -0.75, ndotl) * smoothstep(0.22, -0.08, d);
-  float crescent = pow(smoothstep(0.20, 0.96, ndotl), 1.65)
-                 * smoothstep(0.26, -0.02, d)
-                 * (1.0 - 0.32 * smoothstep(-0.18, -0.40, d));
+  float gOuter = gauss(q, bloomPos, 0.88 * breathe);
+  float gMid = gauss(q, center, 0.56 * breathe);
+  float gCore = gauss(q, corePos, 0.50 * breathe);
+  float gCrown = gauss(q, crownPos, 0.46 * breathe);
 
-  float radialDir = smoothstep(-0.25, 0.85, dot(normalize(p + vec2(0.0001)), normalize(vec2(0.56, -0.54))));
-  float outerBleed = exp(-max(d, 0.0) * 4.2) * radialDir;
-  float ambientHalo = exp(-max(d, 0.0) * 2.8) * 0.28;
+  // Clean studio canvas base with subtle radial depth
+  float vignette = dot(uv - vec2(0.5), uv - vec2(0.5));
+  vec3 col = u_base * (1.0 - vignette * (u_dark > 0.5 ? 0.18 : 0.07));
 
-  // Clean studio canvas base with subtle radial depth vignette
-  float vignette = length((uv - vec2(0.5, 0.5)) * vec2(1.0, 0.88));
-  vec3 col = u_base * (1.0 - vignette * (u_dark > 0.5 ? 0.14 : 0.06));
-
-  // Soft ambient outer aura
-  col = mix(col, mix(u_mid, u_crown, 0.55), clamp(ambientHalo * (0.28 + 0.14 * u_connected), 0.0, 0.45));
-  col = mix(col, mix(u_crown, u_bloom, 0.45), clamp(outerBleed * (0.42 + 0.16 * u_connected), 0.0, 0.62));
-
-  // Sculpted volumetric gradient orb
-  vec3 volCol = mix(u_core, u_mid, smoothstep(0.05, 0.72, lightTerm));
-  volCol = mix(volCol, u_crown, smoothstep(0.50, 0.98, lightTerm) * 0.92);
-  volCol = mix(volCol, u_core * (u_dark > 0.5 ? 0.55 : 0.72), shadowCore * 0.62);
-  volCol += u_bloom * crescent * (u_dark > 0.5 ? (0.26 + 0.08 * u_connected) : (0.20 + 0.06 * u_connected));
-
-  col = mix(col, volCol, body * (u_dark > 0.5 ? 0.94 : 0.88));
+  // Smooth layered gradient volume (zero hard edges, zero cone pinches)
+  col = mix(col, mix(u_mid, u_crown, 0.48), clamp(gOuter * (0.36 + 0.12 * u_connected), 0.0, 0.58));
+  col = mix(col, u_core, clamp(gCore * (u_dark > 0.5 ? 0.82 : 0.68), 0.0, 0.86));
+  col = mix(col, u_mid, clamp(gMid * (0.76 + 0.08 * u_connected), 0.0, 0.84));
+  col = mix(col, u_crown, clamp(gCrown * (0.72 + 0.12 * u_connected), 0.0, 0.82));
+  col += u_bloom * pow(clamp(gCrown, 0.0, 1.0), 1.8) * (u_dark > 0.5 ? 0.22 : 0.16);
 
   // Connect luminous silk wavefront
   if (wave + waveTrail > 0.001) {
     vec3 waveCol = mix(u_crown, u_bloom, 0.55);
-    col += waveCol * (wave * 0.28 + waveTrail * 0.12) * (u_dark > 0.5 ? 1.0 : 0.65);
-    col += vec3(1.0) * wave * (u_dark > 0.5 ? 0.11 : 0.16);
+    col += waveCol * (wave * 0.26 + waveTrail * 0.11) * (u_dark > 0.5 ? 1.0 : 0.65);
+    col += vec3(1.0) * wave * (u_dark > 0.5 ? 0.10 : 0.14);
   }
 
   // 2-sample triangular dithering eliminates 8-bit gradient banding

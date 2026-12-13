@@ -76,7 +76,7 @@ export function SettingsPage({ snapshot, meta, act, navigate, onOpenPulse }: Pag
 
 function SettingsCard({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <GlassCard radius={18}>
+    <GlassCard radius={24}>
       <SectionLabel>{label}</SectionLabel>
       <div className="mt-2.5 flex flex-col gap-2">{children}</div>
     </GlassCard>

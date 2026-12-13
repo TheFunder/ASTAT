@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 export function GlassCard({
   children,
   className = "",
-  radius = 18,
+  radius = 24,
   onClick,
 }: {
   children: ReactNode;
@@ -26,7 +26,7 @@ export function GlassCard({
 export function Nested({
   children,
   className = "",
-  radius = 10,
+  radius = 14,
   style,
 }: {
   children: ReactNode;
