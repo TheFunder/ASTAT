@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { AppSettings, Subscription, Tab } from "../types";
+import type { Subscription, Tab } from "../types";
 import {
   windowHide,
   windowIsMaximized,
@@ -12,14 +12,14 @@ import { Icon } from "./Icons";
 import { Tooltip } from "./ui";
 
 export function Titlebar({
-  settings,
+  dark,
   subscriptions,
   unread,
   onToggleTheme,
   onOpenAnnouncement,
   onNavigate,
 }: {
-  settings: AppSettings;
+  dark: boolean;
   subscriptions: Subscription[];
   unread: boolean;
   onToggleTheme: () => void;
@@ -107,7 +107,7 @@ export function Titlebar({
             onClick={onToggleTheme}
             aria-label="Переключить тему"
           >
-            <Icon name={settings.dark_mode ? "sun" : "moon"} size={17} />
+            <Icon name={dark ? "sun" : "moon"} size={16} />
           </button>
         </Tooltip>
 

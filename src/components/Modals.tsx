@@ -3,18 +3,18 @@ import { formatBytes } from "../lib/format";
 import { ProgressBar } from "./ui";
 
 export const ANNOUNCEMENT = {
-  id: "v3.0.1",
-  eyebrow: "ОБНОВЛЕНИЕ СТАБИЛЬНОСТИ • 85 At • V3.0.1",
-  title: "ASTAT 3.0.1",
+  id: "v3.1.0",
+  eyebrow: "ИНЖЕНЕРНЫЙ РЕДИЗАЙН • 85 At • V3.1.0",
+  title: "ASTAT 3.1.0",
   description:
-    "Патч стабильности WebView2 (без OOM-крашей и с глубоким сном при Minimize), обновлённый Frosted Glass 3.0.1 и быстрая ручная диагностика ASTAT Pulse.",
+    "Строгий матовый инженерный интерфейс без лишнего визуального шума, концентрическая ripple-анимация при подключении и зачистка legacy-кода.",
   items: [
-    "Устранён краш WebView2 «Out of Memory» при выходе из трея, добавлен сон при обычном сворачивании окна в панель задач и автовосстановление рендера при сбое.",
-    "Тёмные контрастные карточки Frosted Glass без грязных теней, плавная 1.8с изумрудная волна при подключении с сохранением пресета фона и единый читаемый серый текст #A3B1C6.",
-    "ASTAT Pulse 3.0.1: только ручные замеры «До» и «После» без автопереключения туннеля, 3-поточный замер скорости CDN, прогретый пинг и проверка РФ/Global без Сбербанка.",
-    "Исправлена вёрстка скроллбаров внутри скруглённых модалок и тултипов шапки, фильтр имён RemontyashVPN -> ASTAT Cloud.",
+    "Инженерная геометрия (12px / 8px) и палитра #0B0E14 / #11161F / #161C27 с микро-сеткой и 5% радиальным циановым акцентом.",
+    "Концентрический ripple (3 кольца 1.5px за 1.4с) из кнопки подключения и спокойное дыхание при активном туннеле.",
+    "Плотный Bento-дашборд на главной: переключатели TUN Mode, Smart Routing и Zapret DPI с 1px разделителями и табличные цифры (tabular-nums).",
+    "Зачистка мёртвого кода, исправление детекта кириллических стран и Таиланда (TH), фильтрация плейсхолдеров 127.0.0.1:1.",
   ],
-  footer: "ASTAT 85 At • RELEASE 3.0.1",
+  footer: "ASTAT 85 At · RELEASE 3.1.0",
 };
 
 export function AnnouncementModal({
@@ -25,9 +25,9 @@ export function AnnouncementModal({
   onLaunchPulse?: () => void;
 }) {
   return (
-    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Что нового в ASTAT 3.0.1">
-      <div className="modal-card w-[620px] max-w-full">
-        <div className="modal-body" style={{ padding: "26px 28px 24px" }}>
+    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Что нового в ASTAT 3.1.0">
+      <div className="modal-card w-[600px] max-w-full">
+        <div className="modal-body" style={{ padding: "22px 24px 20px" }}>
           <div className="text-[10.5px] font-mono uppercase tracking-[0.16em]" style={{ color: "var(--text-muted)" }}>
             {ANNOUNCEMENT.eyebrow}
           </div>
@@ -41,7 +41,7 @@ export function AnnouncementModal({
             {ANNOUNCEMENT.items.map((item) => (
               <div
                 key={item}
-                className="rounded-[14px] px-4 py-2.5 text-[12.5px] leading-relaxed"
+                className="rounded-[8px] px-3.5 py-2.5 text-[12.5px] leading-relaxed"
                 style={{ background: "var(--item)", color: "var(--text-1)" }}
               >
                 {item}
@@ -65,7 +65,7 @@ export function AnnouncementModal({
                   Открыть ASTAT Pulse
                 </button>
               ) : null}
-              <button type="button" className="btn btn-accent rgb-focus w-[112px] h-[38px]" onClick={onClose}>
+              <button type="button" className="btn btn-accent w-[112px] h-[36px]" onClick={onClose}>
                 Готово
               </button>
             </div>
@@ -104,7 +104,7 @@ export function UpdateReadyModal({
           </p>
           {notes ? (
             <div
-              className="rounded-[14px] p-3 mt-3 text-[12px] leading-relaxed max-h-[150px] overflow-y-auto scroll-thin"
+              className="rounded-[8px] p-3 mt-3 text-[12px] leading-relaxed max-h-[150px] overflow-y-auto scroll-thin"
               style={{ background: "var(--card-2)", color: "var(--text-2)" }}
             >
               {notes.slice(0, 600)}

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { Action, AppSettings } from "../types";
 import { Icon } from "./Icons";
-import { FieldRow, Nested, PillSwitch, Toggle } from "./ui";
+import { FieldRow, Nested, PillSwitch } from "./ui";
 
 export function OnboardingModal({
   settings,
@@ -52,12 +52,12 @@ export function OnboardingModal({
   };
 
   return (
-    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Добро пожаловать в ASTAT 3.0">
-      <div className="modal-card w-[600px] max-w-full">
-        <div className="modal-body" style={{ padding: "26px 30px 24px" }}>
+    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Добро пожаловать в ASTAT 3.1">
+      <div className="modal-card w-[580px] max-w-full">
+        <div className="modal-body" style={{ padding: "22px 24px 20px" }}>
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <span className="badge-new rgb-focus">ASTAT • 85 At</span>
+            <span className="badge-new">ASTAT · 85 At</span>
             <span className="text-[11px] font-mono uppercase tracking-[0.14em]" style={{ color: "var(--text-muted)" }}>
               Шаг {step} из 3
             </span>
@@ -78,12 +78,12 @@ export function OnboardingModal({
 
         {step === 1 ? (
           <div className="mt-4">
-            <h2 className="font-display font-bold text-[24px] leading-tight" style={{ color: "var(--text-1)" }}>
-              Добро пожаловать в ASTAT 3.0
+            <h2 className="font-display font-bold text-[22px] leading-tight" style={{ color: "var(--text-1)" }}>
+              Добро пожаловать в ASTAT 3.1
             </h2>
             <p className="text-[13px] leading-relaxed mt-2" style={{ color: "var(--text-2)" }}>
-              Сатинированный Frosted Glass интерфейс, ядро Citrus, усиленный локальный режим Zapret 2.0
-              и встроенная диагностика канала ASTAT Pulse. Настройте внешний вид за пару кликов:
+              Инженерный интерфейс с минимальной нагрузкой на GPU, ядро Citrus, локальный режим Zapret 2.0
+              и встроенная диагностика канала ASTAT Pulse. Выберите тему оформления:
             </p>
 
             <div className="flex flex-col gap-2 mt-4">
@@ -95,25 +95,6 @@ export function OnboardingModal({
                   ]}
                   value={settings.dark_mode}
                   onChange={(next) => act({ SetDarkMode: next })}
-                />
-              </FieldRow>
-
-              <FieldRow
-                title="Тонкая RGB-обводка (1px)"
-                subtitle="Циан-фиолетово-мятный акцент на главных элементах фокуса"
-              >
-                <Toggle
-                  checked={settings.rgb_accent_enabled}
-                  onChange={(next) => act({ SetRgbAccentEnabled: next })}
-                  label="Тонкая RGB-обводка"
-                />
-              </FieldRow>
-
-              <FieldRow title="Живой fBm-фон">
-                <Toggle
-                  checked={settings.backdrop_animated}
-                  onChange={(next) => act({ SetBackdropAnimated: next })}
-                  label="Живой фон"
                 />
               </FieldRow>
             </div>
@@ -128,7 +109,7 @@ export function OnboardingModal({
               </button>
               <button
                 type="button"
-                className="btn btn-accent rgb-focus px-6 h-[38px]"
+                className="btn btn-accent px-6 h-[36px]"
                 onClick={() => setStep(2)}
               >
                 Далее
@@ -149,7 +130,7 @@ export function OnboardingModal({
               либо запустите бесплатный локальный DPI-обход без внешнего сервера.
             </p>
 
-            <Nested radius={16} className="mt-4 p-3.5">
+            <Nested radius={8} className="mt-4 p-3.5">
               <div className="flex items-center justify-between gap-2 mb-2">
                 <span className="section-label">Ключ или URL подписки</span>
                 <button
@@ -239,7 +220,7 @@ export function OnboardingModal({
                 : "Диагностика замерит прямой канал (провайдер, скорость, пинг и матрицу сервисов РФ/Global) и сравнит его с активным маршрутом."}
             </p>
 
-            <Nested radius={16} className="mt-4 p-4">
+            <Nested radius={8} className="mt-4 p-4">
               <div className="flex items-start gap-3">
                 <span className="telemetry-icon" style={{ color: "var(--accent)", background: "var(--accent-soft)" }}>
                   <Icon name="gauge" size={18} />
@@ -256,7 +237,7 @@ export function OnboardingModal({
               </button>
               <button
                 type="button"
-                className="btn btn-accent rgb-focus px-6 h-[38px]"
+                className="btn btn-accent px-6 h-[36px]"
                 onClick={onLaunchPulse}
               >
                 <Icon name="gauge" size={15} />

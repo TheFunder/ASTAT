@@ -358,8 +358,16 @@ pub fn parse_subscription_payload(payload: &str, group: &str) -> Vec<ServerNode>
         }
     }
 
+    nodes.retain(|n| !is_addon_placeholder(n));
     nodes.truncate(MAX_PARSED_NODES);
     nodes
+}
+
+/// Filters `mikan-external-subs` placeholder entries (e.g., `127.0.0.1:1` or `\u{26D4}` expiry notices).
+fn is_addon_placeholder(node: &ServerNode) -> bool {
+    let host = node.server.trim();
+    node.name.trim_start().starts_with('\u{26D4}')
+        || (node.port == 1 && (host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")))
 }
 
 fn extract_json_nodes(
@@ -1851,7 +1859,7 @@ pub fn detect_country_code(name: &str) -> Option<String> {
         }
     }
 
-    let upper = name.to_ascii_uppercase();
+    let upper = name.to_uppercase();
     const CODES: &[(&str, &[&str])] = &[
         ("FI", &["FI-", "FINLAND", "HELSINKI", "ХЕЛЬСИНКИ", "ФИНЛЯНД"]),
         ("DE", &["DE-", "GERMANY", "FRANKFURT", "BERLIN", "ГЕРМАН", "ФРАНКФУРТ"]),
@@ -1874,6 +1882,7 @@ pub fn detect_country_code(name: &str) -> Option<String> {
         ("CA", &["CA-", "CANADA", "TORONTO", "КАНАД"]),
         ("KZ", &["KZ-", "KAZAKHSTAN", "ALMATY", "КАЗАХСТ"]),
         ("UA", &["UA-", "UKRAINE", "KYIV", "УКРАИН"]),
+        ("TH", &["TH-", "THAILAND", "BANGKOK", "ТАИЛАНД", "БАНГКОК"]),
     ];
 
     for (code, hints) in CODES {
@@ -2196,5 +2205,25 @@ proxy-groups:
         assert!(parse_uri("anytls://pw@ex.com:0#Bad", "G").is_none());
         assert!(parse_uri("socks5://user:pw@ex.com:0#Bad", "G").is_none());
         assert!(parse_uri("http://user:pw@ex.com:0#Bad", "G").is_none());
+    }
+
+    #[test]
+    fn detects_cyrillic_and_thailand_countries() {
+        assert_eq!(detect_country_code("Финляндия Хельсинки"), Some("FI".into()));
+        assert_eq!(detect_country_code("Таиланд Бангкок"), Some("TH".into()));
+        assert_eq!(detect_country_code("th-bangkok"), Some("TH".into()));
+    }
+
+    #[test]
+    fn filters_mikan_addon_placeholders() {
+        let payload = concat!(
+            "vless://11111111-2222-3333-4444-555555555555@127.0.0.1:1#Info\n",
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443#%E2%9B%94%20Expired\n",
+            "vless://11111111-2222-3333-4444-555555555555@bkk.example.com:443#TH-Bangkok%20Node\n"
+        );
+        let nodes = parse_subscription_payload(payload, "Mikan");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].country_code.as_deref(), Some("TH"));
+        assert_eq!(nodes[0].server, "bkk.example.com");
     }
 }

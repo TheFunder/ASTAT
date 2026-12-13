@@ -4,15 +4,9 @@ members = [
     "crates/rc-core",
     "src-tauri",
 ]
-# The egui based UI is kept on disk as a design reference only; the shipping
-# client is the Tauri v2 application in `src-tauri`.
-exclude = [
-    "crates/rc-ui",
-    "crates/rc-app",
-]
 
 [workspace.package]
-version = "3.0.3"
+version = "3.1.0"
 edition = "2021"
 authors = ["TheFunder"]
 license = "MIT"

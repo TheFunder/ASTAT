@@ -255,7 +255,6 @@ interface FlagProps {
 export function CountryFlag({ code, size = 34, className }: FlagProps) {
   const c = (code ?? "").toUpperCase();
   const id = `flag-${c || "xx"}-${size}`;
-  const r = size / 2;
   return (
     <svg
       width={size}
@@ -469,6 +468,14 @@ function FlagArt({ code }: { code: string }) {
         <>
           <rect width="40" height="40" fill="#fff" />
           <circle cx="20" cy="20" r="11" fill="#BC002D" />
+        </>
+      );
+    case "TH":
+      return (
+        <>
+          <rect width="40" height="40" fill="#A51931" />
+          <rect y="6.7" width="40" height="26.6" fill="#F4F5F8" />
+          <rect y="13.3" width="40" height="13.4" fill="#2D2A4A" />
         </>
       );
     case "KZ":

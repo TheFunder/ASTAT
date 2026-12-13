@@ -34,14 +34,14 @@ export function Sidebar({
       <Tooltip tip="ASTAT • 85 At" placement="right">
         <button
           type="button"
-          className="logo-tile rgb-focus"
+          className="logo-tile"
           onClick={() => onNavigate("home")}
           aria-label="ASTAT"
         >
           <img
             src="/astat-logo.png"
             alt="ASTAT"
-            className="w-6 h-6 object-contain select-none"
+            className="w-5 h-5 object-contain select-none"
             draggable={false}
           />
         </button>
@@ -92,7 +92,7 @@ function NavTile({
     <Tooltip tip={label} placement="right">
       <button
         type="button"
-        className={`nav-tile ${active ? "active rgb-focus" : ""}`}
+        className={`nav-tile ${active ? "active" : ""}`}
         onClick={onClick}
         aria-label={label}
         aria-current={active ? "page" : undefined}

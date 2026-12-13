@@ -526,7 +526,7 @@ pub fn clean_node_display_name(raw: &str, country_code: Option<&str>) -> String 
 
     const KNOWN_CODES: &[&str] = &[
         "SE", "FI", "DE", "NL", "US", "GB", "UK", "FR", "RU", "TR", "PL", "EE", "LV", "LT",
-        "CH", "AT", "CZ", "JP", "SG", "CA", "KZ", "UA", "HK", "TW", "KR", "AU", "BR", "IT",
+        "CH", "AT", "CZ", "JP", "SG", "CA", "KZ", "UA", "TH", "HK", "TW", "KR", "AU", "BR", "IT",
         "ES", "PT", "NO", "DK", "IE", "BG", "RO", "MD", "AM", "GE",
     ];
 

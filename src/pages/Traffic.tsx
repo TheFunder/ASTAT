@@ -74,7 +74,7 @@ function RateStat({
   progress: number;
 }) {
   return (
-    <div className="stat-card glass" style={{ borderRadius: 20, padding: 16 }}>
+    <div className="stat-card glass" style={{ borderRadius: 12, padding: 14 }}>
       <div className="flex items-center gap-2 min-w-0">
         <Icon name={icon} size={13} className="shrink-0" style={{ color }} />
         <SectionLabel>{label}</SectionLabel>
@@ -97,7 +97,7 @@ function TrafficRow({ row, maxBytes }: { row: AppTrafficRow; maxBytes: number })
   const name = displayProcessName(row.process_name);
 
   return (
-    <Nested radius={14} className="row-hover" style={{ padding: "10px 12px" }}>
+    <Nested radius={8} className="row-hover" style={{ padding: "9px 12px" }}>
       <div className="flex items-center gap-2.5 min-w-0">
         <span
           className="text-[13.5px] font-semibold truncate min-w-0"
@@ -125,7 +125,7 @@ function TrafficRow({ row, maxBytes }: { row: AppTrafficRow; maxBytes: number })
   );
 }
 
-export function TrafficPage({ snapshot, act, navigate, paused = false }: PageProps & { paused?: boolean }) {
+export function TrafficPage({ snapshot, navigate, paused = false }: PageProps & { paused?: boolean }) {
   const now = useTicker(1000, !paused && snapshot.connection === "Connected");
   const settings = snapshot.settings;
   const down = useSmoothNumber(snapshot.download_bps, 9.5, paused);
@@ -224,7 +224,7 @@ export function TrafficPage({ snapshot, act, navigate, paused = false }: PagePro
             progress={Math.sqrt(Math.min(1, Math.max(0, snapshot.upload_bps / MAX_RATE)))}
           />
 
-          <div className="stat-card glass" style={{ borderRadius: 20, padding: 16 }}>
+          <div className="stat-card glass" style={{ borderRadius: 12, padding: 14 }}>
             <div className="flex items-center gap-2 min-w-0">
               <Icon
                 name="arrow-up-down"
@@ -252,7 +252,7 @@ export function TrafficPage({ snapshot, act, navigate, paused = false }: PagePro
 
         <div style={{ height: 14 }} />
 
-        <GlassCard radius={22}>
+        <GlassCard radius={12}>
           <SectionLabel>
             ТРАФИК ПРОЦЕССОВ ЗА СЕССИЮ ({snapshot.app_traffic.length})
           </SectionLabel>

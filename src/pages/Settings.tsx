@@ -1,11 +1,9 @@
-import { useEffect, useState } from "react";
-import type { CSSProperties, ReactNode } from "react";
+import { useState } from "react";
+import type { ReactNode } from "react";
 import {
-  BACKDROP_PRESETS,
   CONNECTION_MODES,
   ROUTING_MODES,
   type AppSettings,
-  type BackdropPreset,
   type ConnectionState,
   type ZapretPreset,
 } from "../types";
@@ -31,7 +29,7 @@ const SECTIONS: Array<{ value: SettingsSection; label: string }> = [
   { value: "advanced", label: "Дополнительно" },
 ];
 
-export function SettingsPage({ snapshot, meta, act, navigate, onClearSnow, onOpenPulse }: PageProps) {
+export function SettingsPage({ snapshot, meta, act, navigate, onOpenPulse }: PageProps) {
   const [section, setSection] = useState<SettingsSection>("general");
   const settings = snapshot.settings;
 
@@ -45,9 +43,7 @@ export function SettingsPage({ snapshot, meta, act, navigate, onClearSnow, onOpe
 
       <div className="page-scroll mt-3 pb-1">
         <div className="flex max-w-[920px] flex-col gap-2">
-          {section === "general" ? (
-            <GeneralSection settings={settings} act={act} onClearSnow={onClearSnow} />
-          ) : null}
+          {section === "general" ? <GeneralSection settings={settings} act={act} /> : null}
           {section === "startup" ? (
             <StartupSection settings={settings} isAdmin={snapshot.is_admin} act={act} />
           ) : null}
@@ -79,7 +75,7 @@ export function SettingsPage({ snapshot, meta, act, navigate, onClearSnow, onOpe
 
 function SettingsCard({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <GlassCard radius={22}>
+    <GlassCard radius={12}>
       <SectionLabel>{label}</SectionLabel>
       <div className="mt-2.5 flex flex-col gap-2">{children}</div>
     </GlassCard>
@@ -179,7 +175,7 @@ function InfoLine({ label, value }: { label: string; value: string }) {
       <span className="text-[13px] leading-snug" style={{ color: "var(--text-2)" }}>
         {label}
       </span>
-      <span className="shrink-0 font-mono text-[12.5px]" style={{ color: "var(--text-1)" }}>
+      <span className="shrink-0 font-mono text-[12.5px] tabular-nums" style={{ color: "var(--text-1)" }}>
         {value}
       </span>
     </div>
@@ -209,7 +205,7 @@ function AdminRow({ isAdmin, act }: { isAdmin: boolean; act: PageProps["act"] })
       title={
         <span
           className="text-[13px] leading-snug"
-          style={{ color: isAdmin ? "var(--accent)" : "var(--warn)" }}
+          style={{ color: isAdmin ? "var(--ping-ok)" : "var(--warn)" }}
         >
           {isAdmin
             ? "Права администратора: активны (TUN и Zapret готовы)"
@@ -229,23 +225,12 @@ function AdminRow({ isAdmin, act }: { isAdmin: boolean; act: PageProps["act"] })
 function GeneralSection({
   settings,
   act,
-  onClearSnow,
 }: {
   settings: AppSettings;
   act: PageProps["act"];
-  onClearSnow?: () => void;
 }) {
-  const [intensity, setIntensity] = useState(settings.backdrop_intensity);
-  const [adjusting, setAdjusting] = useState(false);
-
-  useEffect(() => {
-    if (!adjusting) setIntensity(settings.backdrop_intensity);
-  }, [adjusting, settings.backdrop_intensity]);
-
-  const safeIntensity = Math.max(0, Math.min(100, intensity));
-
   return (
-    <SettingsCard label="ОФОРМЛЕНИЕ И ЖИВОЙ FBM-ФОН">
+    <SettingsCard label="ОФОРМЛЕНИЕ">
       <FieldRow title="Тема интерфейса">
         <PillSwitch
           options={[
@@ -256,78 +241,6 @@ function GeneralSection({
           onChange={(next) => act({ SetDarkMode: next })}
         />
       </FieldRow>
-
-      <FieldRow title="Пресет fBm-градиента">
-        <SelectBox
-          ariaLabel="Пресет fBm-градиента"
-          dark={settings.dark_mode}
-          width={220}
-          value={settings.backdrop_preset}
-          onChange={(value) => act({ SetBackdropPreset: value as BackdropPreset })}
-        >
-          {BACKDROP_PRESETS.map((preset) => (
-            <option key={preset.id} value={preset.id}>
-              {preset.label}
-            </option>
-          ))}
-        </SelectBox>
-      </FieldRow>
-
-      <FieldRow title="Интенсивность волн фона">
-        <div className="flex shrink-0 items-center gap-2.5">
-          <input
-            type="range"
-            min={0}
-            max={100}
-            step={1}
-            value={safeIntensity}
-            aria-label="Интенсивность волн фона"
-            className="range w-[212px] sm:w-[228px]"
-            style={{ "--fill": `${safeIntensity}%` } as CSSProperties}
-            onFocus={() => setAdjusting(true)}
-            onBlur={() => setAdjusting(false)}
-            onChange={(event) => {
-              const next = Number(event.target.value);
-              setIntensity(next);
-              act({ SetBackdropIntensity: next });
-            }}
-          />
-          <span className="w-9 text-right font-mono text-[11.5px]" style={{ color: "var(--text-2)" }}>
-            {safeIntensity}%
-          </span>
-        </div>
-      </FieldRow>
-
-      <SwitchRow
-        title="Живая анимация волн фона"
-        checked={settings.backdrop_animated}
-        onChange={(next) => act({ SetBackdropAnimated: next })}
-      />
-
-      <SwitchRow
-        title="Тонкая RGB-обводка (1px)"
-        subtitle="Циан-фиолетовый акцент на главной карточке, кнопке и активной вкладке"
-        checked={settings.rgb_accent_enabled}
-        onChange={(next) => act({ SetRgbAccentEnabled: next })}
-      />
-
-      <SwitchRow
-        title="Зимний снегопад и сугробы"
-        checked={settings.snow_enabled}
-        onChange={(next) => act({ SetSnowEnabled: next })}
-      />
-
-      {settings.snow_enabled ? (
-        <FieldRow title="Накопленный снежный покров снизу">
-          <ActionButton
-            title="Очистить сугробы"
-            ariaLabel="Очистить сугробы"
-            onClick={() => onClearSnow?.()}
-          >
-            Смести сугробы
-          </ActionButton>
-        </FieldRow>
-      ) : null}
     </SettingsCard>
   );
 }
@@ -351,7 +264,7 @@ function StartupSection({
 
       <SwitchRow
         title="Быстрый автозапуск вместе с Windows"
-        subtitle="Мгновенный запуск при входе в систему через Планировщик задач (0 сек)"
+        subtitle="Мгновенный запуск при входе в систему через Планировщик задач"
         checked={settings.auto_start_with_windows}
         onChange={(next) => act({ SetAutoStart: next })}
       />
@@ -394,7 +307,7 @@ function NetworkSection({
         />
       </FieldRow>
 
-      <Nested className="flex flex-col gap-1.5 p-3.5">
+      <Nested className="flex flex-col gap-1.5 p-3">
         <InfoLine
           label="Локальный прокси-порт (Mixed HTTP/SOCKS5)"
           value={`127.0.0.1:${meta.mixedProxyPort}`}
@@ -409,7 +322,7 @@ function connectionView(connection: ConnectionState): { label: string; color: st
   if (connection === "Connected") {
     return {
       label: "Ядро Citrus: подключено",
-      color: "var(--accent)",
+      color: "var(--ping-ok)",
       live: false,
     };
   }
@@ -459,7 +372,7 @@ function CoreSection({
           <span className="flex min-w-0 items-center gap-2">
             <span
               className={`dot ${status.live ? "dot-live" : ""}`}
-              style={{ background: status.color, color: status.color }}
+              style={{ background: status.color }}
             />
             <span className="truncate" title={status.label}>
               {status.label}
@@ -480,7 +393,7 @@ function CoreSection({
 
       <SwitchRow
         title="Усиление Telegram (MTProto, медиа и звонки)"
-        subtitle="Подсети ipset-telegram + десинхронизация TCP 80/443/5222 и UDP 1024-65535"
+        subtitle="Подсети ipset-telegram и десинхронизация TCP 80/443/5222, UDP 1024-65535"
         checked={settings.telegram_dpi_enabled}
         onChange={(next) => act({ SetTelegramDpiEnabled: next })}
       />
@@ -577,10 +490,10 @@ function AdvancedSection({
 
       <AdminRow isAdmin={isAdmin} act={act} />
 
-      <Nested className="flex items-center gap-2.5 px-3.5 py-3">
-        <Icon name="sparkles" size={15} style={{ color: "var(--accent)" }} />
-        <span className="font-mono text-[11.5px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
-          ASTAT ({meta.elementSymbol || "85 At"}) v{meta.version} • TheFunder (MIT) • Ядро Citrus + Zapret 2.0.0
+      <Nested className="flex items-center gap-2.5 px-3 py-2.5">
+        <Icon name="sparkles" size={14} style={{ color: "var(--accent)" }} />
+        <span className="font-mono text-[11.5px] leading-relaxed tabular-nums" style={{ color: "var(--text-muted)" }}>
+          ASTAT ({meta.elementSymbol || "85 At"}) v{meta.version} · TheFunder (MIT) · Citrus + Zapret 2.0.0
         </span>
       </Nested>
     </SettingsCard>

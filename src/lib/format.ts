@@ -75,7 +75,7 @@ export function protoBadge(protocol: string): string {
 
 const COUNTRY_CODES = [
   "SE", "FI", "DE", "NL", "US", "GB", "UK", "FR", "RU", "TR", "PL", "EE", "LV", "LT",
-  "CH", "AT", "CZ", "JP", "SG", "CA", "KZ", "UA", "HK", "TW", "KR", "AU", "BR", "IT",
+  "CH", "AT", "CZ", "JP", "SG", "CA", "KZ", "UA", "TH", "HK", "TW", "KR", "AU", "BR", "IT",
   "ES", "PT", "NO", "DK", "IE", "BG", "RO", "MD", "AM", "GE",
 ];
 

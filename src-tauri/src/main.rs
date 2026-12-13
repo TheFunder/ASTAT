@@ -1,8 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::VecDeque;
-use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -12,7 +10,7 @@ use rc_core::controller::CoreHandle;
 use rc_core::{
     APP_DISPLAY_NAME, APP_ELEMENT_SYMBOL, APP_VERSION, GITHUB_REPO, UiAction, UiSnapshot, paths,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, Wry};
@@ -36,39 +34,6 @@ struct AppMeta {
     mixed_proxy_port: u16,
     clash_api_addr: String,
     github_repo: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct MinigameRecords {
-    #[serde(default)]
-    block_blast_best: u32,
-    #[serde(default)]
-    snake_best: u32,
-}
-
-fn minigame_records_path() -> PathBuf {
-    paths::config_path()
-        .parent()
-        .map(|p| p.join("minigames.txt"))
-        .unwrap_or_else(|| PathBuf::from("minigames.txt"))
-}
-
-fn load_minigame_records() -> MinigameRecords {
-    let mut records = MinigameRecords::default();
-    if let Ok(text) = fs::read_to_string(minigame_records_path()) {
-        for line in text.lines() {
-            if let Some((key, value)) = line.split_once('=') {
-                if let Ok(n) = value.trim().parse::<u32>() {
-                    match key.trim() {
-                        "block_blast_best" => records.block_blast_best = n,
-                        "snake_best" => records.snake_best = n,
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    records
 }
 
 #[tauri::command]
@@ -102,24 +67,6 @@ fn get_app_meta() -> AppMeta {
         clash_api_addr: rc_core::CLASH_API_ADDR.to_string(),
         github_repo: GITHUB_REPO.to_string(),
     }
-}
-
-#[tauri::command]
-fn load_minigame_records_cmd() -> MinigameRecords {
-    load_minigame_records()
-}
-
-#[tauri::command]
-fn save_minigame_records_cmd(records: MinigameRecords) -> Result<(), String> {
-    let path = minigame_records_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let body = format!(
-        "block_blast_best={}\nsnake_best={}\n",
-        records.block_blast_best, records.snake_best
-    );
-    fs::write(path, body).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -376,35 +323,8 @@ fn win_start_resize(window: tauri::Window, direction: String) -> Result<(), Stri
 }
 
 #[tauri::command]
-fn refresh_window_effect(window: WebviewWindow, dark: bool) {
-    apply_window_effect(&window, dark);
-}
-
-#[tauri::command]
 fn quit_app(app: AppHandle) {
     graceful_quit(&app);
-}
-
-#[cfg(target_os = "windows")]
-fn apply_window_effect(window: &WebviewWindow, dark: bool) {
-    use window_vibrancy::{apply_acrylic, apply_mica};
-
-    // Windows 11 Mica is the premium look; Windows 10 falls back to Acrylic.
-    if apply_mica(window, Some(dark)).is_err() {
-        let tint = if dark {
-            (17, 22, 29, 200)
-        } else {
-            (230, 238, 245, 165)
-        };
-        let _ = apply_acrylic(window, Some(tint));
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn apply_window_effect(window: &WebviewWindow, _dark: bool) {
-    use window_vibrancy::{apply_blur, apply_vibrancy, NSVisualEffectMaterial};
-    let _ = apply_vibrancy(window, NSVisualEffectMaterial::HudWindow, None, None);
-    let _ = apply_blur(window, Some((18, 18, 18, 120)));
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -461,8 +381,6 @@ fn main() {
             get_snapshot,
             core_send_action,
             get_app_meta,
-            load_minigame_records_cmd,
-            save_minigame_records_cmd,
             win_minimize,
             win_toggle_maximize,
             win_hide,
@@ -471,7 +389,6 @@ fn main() {
             win_is_minimized,
             win_is_visible,
             win_start_resize,
-            refresh_window_effect,
             quit_app
         ])
         .setup(|app| {
@@ -501,7 +418,6 @@ fn main() {
             attach_process_failed_handler(&window);
 
             let snapshot = core.snapshot();
-            apply_window_effect(&window, snapshot.settings.dark_mode);
             rc_core::win_sys::apply_window_rounding();
 
             // System tray with a live Connect/Disconnect item.

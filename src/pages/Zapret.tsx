@@ -16,39 +16,26 @@ export function ZapretPage({ snapshot, act }: PageProps) {
         <h1 className="page-title">Local DPI • Zapret 2.0</h1>
         <div style={{ height: 12 }} />
 
-        <GlassCard radius={20} className="relative overflow-hidden">
-          <div
-            aria-hidden="true"
-            className="absolute inset-0 pointer-events-none"
-            style={{
-              background: running
-                ? "radial-gradient(560px 240px at 12% 0%, rgba(16, 185, 129, 0.16), transparent 70%)"
-                : "transparent",
-            }}
-          />
-
+        <GlassCard radius={12} className="relative overflow-hidden">
           <div className="relative flex flex-col md:flex-row md:items-center gap-5">
             <div className="flex items-center gap-4 min-w-0 flex-1">
               <div
                 className="grid place-items-center shrink-0"
                 style={{
-                  width: 74,
-                  height: 74,
-                  borderRadius: 22,
+                  width: 60,
+                  height: 60,
+                  borderRadius: 10,
                   background: running ? "var(--accent-soft)" : "var(--card-2)",
                   border: `1px solid ${
                     running
-                      ? "color-mix(in srgb, var(--accent) 28%, transparent)"
+                      ? "color-mix(in srgb, var(--accent) 34%, transparent)"
                       : "var(--glass-border)"
                   }`,
                   color: running ? "var(--accent)" : "var(--text-2)",
-                  boxShadow: running
-                    ? "0 14px 36px rgba(16, 185, 129, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.08)"
-                    : "inset 0 1px 0 rgba(255, 255, 255, 0.05)",
-                  transition: "background 220ms ease, color 220ms ease, border-color 220ms ease",
+                  transition: "background 180ms ease, color 180ms ease, border-color 180ms ease",
                 }}
               >
-                <Icon name="shield" size={35} strokeWidth={1.5} />
+                <Icon name="shield" size={28} strokeWidth={1.6} />
               </div>
 
               <div className="min-w-0">
@@ -147,7 +134,7 @@ export function ZapretPage({ snapshot, act }: PageProps) {
 
         <div style={{ height: 12 }} />
 
-        <GlassCard radius={22}>
+        <GlassCard radius={12}>
           <SectionLabel>СТРАТЕГИИ ({presets.length})</SectionLabel>
           <div style={{ height: 10 }} />
 
@@ -167,13 +154,13 @@ export function ZapretPage({ snapshot, act }: PageProps) {
                     aria-pressed={selected}
                     onClick={() => act({ SelectZapretPreset: preset.id })}
                     style={{
-                      borderRadius: 14,
-                      padding: "10px 14px",
+                      borderRadius: 8,
+                      padding: "9px 12px",
                       background: selected ? "var(--row-selected)" : "var(--card-2)",
                       border: `1px solid ${
                         selected
-                          ? "color-mix(in srgb, var(--accent) 26%, transparent)"
-                          : "rgba(255, 255, 255, 0.04)"
+                          ? "color-mix(in srgb, var(--accent) 34%, transparent)"
+                          : "var(--glass-border)"
                       }`,
                       transition: "background 140ms ease, border-color 140ms ease",
                     }}

@@ -5,7 +5,6 @@ import type {
   AppMeta,
   AppSettings,
   ConnectionMode,
-  MinigameRecords,
   RoutingMode,
   ServerNode,
   UiSnapshot,
@@ -16,7 +15,7 @@ export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in
 export const DEFAULT_META: AppMeta = {
   displayName: "ASTAT",
   elementSymbol: "85 At",
-  version: "3.0.0",
+  version: "3.1.0",
   dataDir: "%APPDATA%\\RemontyashConnect",
   mixedProxyPort: 17890,
   clashApiAddr: "127.0.0.1:19090",
@@ -428,31 +427,6 @@ function emitDemoSnapshot() {
   // Immediate UI feedback is handled by the React action handlers' optimistic state.
 }
 
-export async function loadMinigameRecords(): Promise<MinigameRecords> {
-  if (!isTauri) {
-    try {
-      const raw = localStorage.getItem("rc-minigames");
-      if (raw) return JSON.parse(raw) as MinigameRecords;
-    } catch {
-      /* ignore */
-    }
-    return { block_blast_best: 0, snake_best: 0 };
-  }
-  return invoke<MinigameRecords>("load_minigame_records_cmd");
-}
-
-export async function saveMinigameRecords(records: MinigameRecords): Promise<void> {
-  if (!isTauri) {
-    try {
-      localStorage.setItem("rc-minigames", JSON.stringify(records));
-    } catch {
-      /* ignore */
-    }
-    return;
-  }
-  await invoke("save_minigame_records_cmd", { records });
-}
-
 export async function windowMinimize(): Promise<void> {
   if (isTauri) await invoke("win_minimize");
 }
@@ -486,8 +460,4 @@ export async function windowIsMinimized(): Promise<boolean> {
 export async function windowIsVisible(): Promise<boolean> {
   if (!isTauri) return !document.hidden;
   return invoke<boolean>("win_is_visible");
-}
-
-export async function refreshWindowEffect(dark: boolean): Promise<void> {
-  if (isTauri) await invoke("refresh_window_effect", { dark });
 }

@@ -616,9 +616,12 @@ async fn run_backend_loop(
                             };
 
                             if !switched {
-                                if cfg.settings.connection_mode == ConnectionMode::VpnTun {
-                                    graceful_disable_tun(&http, CLASH_API_ADDR).await;
-                                }
+                                graceful_disable_tun_if_needed(
+                                    &http,
+                                    cfg.settings.connection_mode == ConnectionMode::VpnTun,
+                                    &conn_state,
+                                )
+                                .await;
                                 stop_connection(
                                     &mut runner,
                                     &mut telemetry,
@@ -838,11 +841,12 @@ async fn run_backend_loop(
                 match act {
                     UiAction::ConnectSelected => {
                         if let Some(node) = select_node_for_connect(&cfg) {
-                            if cfg.settings.connection_mode == ConnectionMode::VpnTun
-                                && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting)
-                            {
-                                graceful_disable_tun(&http, CLASH_API_ADDR).await;
-                            }
+                            graceful_disable_tun_if_needed(
+                                &http,
+                                cfg.settings.connection_mode == ConnectionMode::VpnTun,
+                                &conn_state,
+                            )
+                            .await;
                             let _ = start_connection(
                                 &node,
                                 &cfg,
@@ -860,9 +864,12 @@ async fn run_backend_loop(
                     }
                     UiAction::QuickConnect => {
                         if matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
-                            if cfg.settings.connection_mode == ConnectionMode::VpnTun {
-                                graceful_disable_tun(&http, CLASH_API_ADDR).await;
-                            }
+                            graceful_disable_tun_if_needed(
+                                &http,
+                                cfg.settings.connection_mode == ConnectionMode::VpnTun,
+                                &conn_state,
+                            )
+                            .await;
                             stop_connection(&mut runner, &mut telemetry, &mut conn_state, &mut connected_since, &mut connected_server, &mut active_proxy_map);
                         } else if let Some(node) = pick_fastest_or_selected(&cfg) {
                             cfg.settings.selected_server_id = Some(node.id.clone());
@@ -883,11 +890,12 @@ async fn run_backend_loop(
                         }
                     }
                     UiAction::Disconnect => {
-                        if cfg.settings.connection_mode == ConnectionMode::VpnTun
-                            && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting)
-                        {
-                            graceful_disable_tun(&http, CLASH_API_ADDR).await;
-                        }
+                        graceful_disable_tun_if_needed(
+                            &http,
+                            cfg.settings.connection_mode == ConnectionMode::VpnTun,
+                            &conn_state,
+                        )
+                        .await;
                         stop_connection(&mut runner, &mut telemetry, &mut conn_state, &mut connected_since, &mut connected_server, &mut active_proxy_map);
                     }
                     UiAction::SelectServer(id) => {
@@ -939,11 +947,12 @@ async fn run_backend_loop(
                     UiAction::RestartCore => {
                         let node_opt = connected_server.clone().or_else(|| select_node_for_connect(&cfg));
                         if let Some(node) = node_opt {
-                            if cfg.settings.connection_mode == ConnectionMode::VpnTun
-                                && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting)
-                            {
-                                graceful_disable_tun(&http, CLASH_API_ADDR).await;
-                            }
+                            graceful_disable_tun_if_needed(
+                                &http,
+                                cfg.settings.connection_mode == ConnectionMode::VpnTun,
+                                &conn_state,
+                            )
+                            .await;
                             if start_connection(
                                 &node,
                                 &cfg,
@@ -1279,9 +1288,7 @@ async fn run_backend_loop(
                         cfg.settings.connection_mode = mode;
                         let _ = save_config(&cfg);
                         if changed && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
-                            if was_tun {
-                                graceful_disable_tun(&http, CLASH_API_ADDR).await;
-                            }
+                            graceful_disable_tun_if_needed(&http, was_tun, &conn_state).await;
                             if let Some(node) = connected_server.clone().or_else(|| select_node_for_connect(&cfg)) {
                                 let _ = start_connection(
                                     &node,
@@ -1302,9 +1309,12 @@ async fn run_backend_loop(
                         cfg.settings.routing_mode = routing;
                         let _ = save_config(&cfg);
                         if changed && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
-                            if cfg.settings.connection_mode == ConnectionMode::VpnTun {
-                                graceful_disable_tun(&http, CLASH_API_ADDR).await;
-                            }
+                            graceful_disable_tun_if_needed(
+                                &http,
+                                cfg.settings.connection_mode == ConnectionMode::VpnTun,
+                                &conn_state,
+                            )
+                            .await;
                             if let Some(node) = connected_server.clone().or_else(|| select_node_for_connect(&cfg)) {
                                 let _ = start_connection(
                                     &node,
@@ -1443,11 +1453,12 @@ async fn run_backend_loop(
                                 tag: tag.clone(),
                             };
                             wake();
-                            if cfg.settings.connection_mode == ConnectionMode::VpnTun
-                                && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting)
-                            {
-                                graceful_disable_tun(&http, CLASH_API_ADDR).await;
-                            }
+                            graceful_disable_tun_if_needed(
+                                &http,
+                                cfg.settings.connection_mode == ConnectionMode::VpnTun,
+                                &conn_state,
+                            )
+                            .await;
                             stop_connection(
                                 &mut runner,
                                 &mut telemetry,
@@ -1476,11 +1487,12 @@ async fn run_backend_loop(
                         }
                     }
                     UiAction::RelaunchElevated => {
-                        if cfg.settings.connection_mode == ConnectionMode::VpnTun
-                            && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting)
-                        {
-                            graceful_disable_tun(&http, CLASH_API_ADDR).await;
-                        }
+                        graceful_disable_tun_if_needed(
+                            &http,
+                            cfg.settings.connection_mode == ConnectionMode::VpnTun,
+                            &conn_state,
+                        )
+                        .await;
                         stop_connection(
                             &mut runner,
                             &mut telemetry,
@@ -1519,11 +1531,12 @@ async fn run_backend_loop(
                         }
                     }
                     UiAction::Shutdown => {
-                        if cfg.settings.connection_mode == ConnectionMode::VpnTun
-                            && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting)
-                        {
-                            graceful_disable_tun(&http, CLASH_API_ADDR).await;
-                        }
+                        graceful_disable_tun_if_needed(
+                            &http,
+                            cfg.settings.connection_mode == ConnectionMode::VpnTun,
+                            &conn_state,
+                        )
+                        .await;
                         stop_connection(&mut runner, &mut telemetry, &mut conn_state, &mut connected_since, &mut connected_server, &mut active_proxy_map);
                         runner.stop_zapret();
                         shutdown_done.store(true, Ordering::SeqCst);
@@ -1545,6 +1558,16 @@ async fn run_backend_loop(
                 wake();
             }
         }
+    }
+}
+
+async fn graceful_disable_tun_if_needed(
+    http: &reqwest::Client,
+    is_tun: bool,
+    conn_state: &ConnectionState,
+) {
+    if is_tun && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
+        graceful_disable_tun(http, CLASH_API_ADDR).await;
     }
 }
 

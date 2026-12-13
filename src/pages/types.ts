@@ -5,6 +5,5 @@ export interface PageProps {
   meta: AppMeta;
   act: (action: Action) => void;
   navigate: (tab: Tab) => void;
-  onClearSnow?: () => void;
   onOpenPulse?: () => void;
 }

@@ -84,17 +84,6 @@ pub fn set_tracked_zapret_pid(pid: u32) {
     ZAPRET_PID.store(pid, Ordering::SeqCst);
 }
 
-/// Trims working sets of the current process and all child WebView2 processes to minimize RAM in tray.
-pub fn trim_process_tree_memory() {
-    #[cfg(windows)]
-    {
-        imp::trim_process_tree_memory(
-            CITRUS_PID.load(Ordering::SeqCst),
-            ZAPRET_PID.load(Ordering::SeqCst),
-        );
-    }
-}
-
 /// Registers OS shutdown / logoff / Ctrl+C console control cleanup on Windows.
 pub fn install_shutdown_handler() {
     #[cfg(windows)]
@@ -365,24 +354,19 @@ mod imp {
     };
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
         RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
-        PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-        PROCESS_TERMINATE, QueryFullProcessImageNameW, SetProcessWorkingSetSize, TerminateProcess,
+        CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+        TerminateProcess,
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -728,57 +712,6 @@ mod imp {
                     }
                 }
                 CloseHandle(h);
-            }
-        }
-    }
-
-    pub fn trim_process_tree_memory(citrus_pid: u32, zapret_pid: u32) {
-        unsafe {
-            let self_pid = GetCurrentProcessId();
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            let mut edges: Vec<(u32, u32)> = Vec::new();
-            if snap != INVALID_HANDLE_VALUE && !snap.is_null() {
-                let mut pe: PROCESSENTRY32W = zeroed();
-                pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-                if Process32FirstW(snap, &mut pe) != 0 {
-                    loop {
-                        edges.push((pe.th32ParentProcessID, pe.th32ProcessID));
-                        if Process32NextW(snap, &mut pe) == 0 {
-                            break;
-                        }
-                    }
-                }
-                CloseHandle(snap);
-            }
-
-            let mut tree_pids = vec![self_pid];
-            let mut cursor = 0;
-            while cursor < tree_pids.len() {
-                let parent = tree_pids[cursor];
-                cursor += 1;
-                for &(p, child) in &edges {
-                    if p == parent
-                        && child != 0
-                        && child != citrus_pid
-                        && child != zapret_pid
-                        && !tree_pids.contains(&child)
-                    {
-                        tree_pids.push(child);
-                    }
-                }
-            }
-
-            let cur = GetCurrentProcess();
-            let _ = EmptyWorkingSet(cur);
-            let _ = SetProcessWorkingSetSize(cur, usize::MAX, usize::MAX);
-
-            for pid in tree_pids.into_iter().skip(1) {
-                let h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, 0, pid);
-                if !h.is_null() {
-                    let _ = EmptyWorkingSet(h);
-                    let _ = SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
-                    CloseHandle(h);
-                }
             }
         }
     }

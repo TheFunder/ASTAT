@@ -1,24 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Action, AppMeta, MinigameRecords, Tab, UiSnapshot, UpdateState } from "./types";
+import type { Action, AppMeta, Tab, UiSnapshot, UpdateState } from "./types";
 import {
   DEFAULT_META,
   getAppMeta,
   getSnapshot,
   listenSnapshots,
-  loadMinigameRecords,
-  refreshWindowEffect,
   sanitizeError,
-  saveMinigameRecords,
   sendAction,
   windowIsMinimized,
   windowIsVisible,
   windowStartResize,
 } from "./lib/api";
-import { Backdrop } from "./components/Backdrop";
-import { Snow } from "./components/Snow";
 import { Sidebar } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
-import { MinigamesModal } from "./components/Minigames";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { PulseModal } from "./components/PulseModal";
 import {
@@ -56,8 +50,6 @@ const RESIZE_DIRECTIONS: Record<string, string> = {
   se: "SouthEast",
   sw: "SouthWest",
 };
-
-const PLAYABLE_GAMES = ["blast", "snake", "calc"] as const;
 
 function isVersionBefore(version: string, target: string): boolean {
   const parse = (raw: string) =>
@@ -157,15 +149,9 @@ export default function App() {
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [announcementOpen, setAnnouncementOpen] = useState(false);
   const [pulseOpen, setPulseOpen] = useState(false);
-  const [records, setRecords] = useState<MinigameRecords>({ block_blast_best: 0, snake_best: 0 });
-  const [launcherOpen, setLauncherOpen] = useState(false);
-  const [game, setGame] = useState<(typeof PLAYABLE_GAMES)[number] | null>(null);
-  const [snowReset, setSnowReset] = useState(0);
   const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
   const [tabKey, setTabKey] = useState(0);
   const paused = useRenderPause();
-  const recordsLoaded = useRef(false);
-  const lastDark = useRef<boolean | null>(null);
   const versionModalChecked = useRef(false);
 
   const act = useCallback((action: Action) => {
@@ -189,7 +175,7 @@ export default function App() {
           const seenVer = initial.settings.last_seen_version;
           if (seenVer === null) {
             setOnboardingOpen(true);
-          } else if (isVersionBefore(seenVer, "3.0.0")) {
+          } else if (isVersionBefore(seenVer, "3.1.0")) {
             setAnnouncementOpen(true);
           }
         }
@@ -212,48 +198,20 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (recordsLoaded.current) return;
-    recordsLoaded.current = true;
-    void loadMinigameRecords()
-      .then((loaded) => setRecords(loaded))
-      .catch(() => undefined);
-  }, []);
-
-  useEffect(() => {
     if (!snapshot) return;
     const dark = snapshot.settings.dark_mode;
     document.documentElement.dataset.theme = dark ? "dark" : "light";
-    document.documentElement.dataset.rgb = snapshot.settings.rgb_accent_enabled ? "on" : "off";
     document.documentElement.style.colorScheme = dark ? "dark" : "light";
-    if (lastDark.current !== dark) {
-      lastDark.current = dark;
-      void refreshWindowEffect(dark).catch(() => undefined);
-    }
   }, [snapshot]);
 
   useEffect(() => {
     if (!snapshot) return;
     const seen = snapshot.settings.last_seen_version;
-    if (seen && !isVersionBefore(seen, "3.0.0")) {
+    if (seen && !isVersionBefore(seen, "3.1.0")) {
       setOnboardingOpen(false);
       setAnnouncementOpen(false);
     }
   }, [snapshot]);
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      const typing =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable);
-      if (typing || event.key !== "Escape") return;
-      if (game) setGame(null);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [game]);
 
   const navigate = useCallback((next: Tab) => {
     setTab((prev) => {
@@ -262,19 +220,14 @@ export default function App() {
     });
   }, []);
 
-  const updateRecords = useCallback((next: MinigameRecords) => {
-    setRecords(next);
-    void saveMinigameRecords(next).catch(() => undefined);
-  }, []);
-
   const closeAnnouncement = useCallback(() => {
     setAnnouncementOpen(false);
-    act({ MarkVersionSeen: "3.0.0" });
+    act({ MarkVersionSeen: "3.1.0" });
   }, [act]);
 
   const closeOnboarding = useCallback(() => {
     setOnboardingOpen(false);
-    act({ MarkVersionSeen: "3.0.0" });
+    act({ MarkVersionSeen: "3.1.0" });
   }, [act]);
 
   const startLocalModeFromOnboarding = useCallback(() => {
@@ -284,17 +237,13 @@ export default function App() {
 
   const launchPulseFromOnboarding = useCallback(() => {
     setOnboardingOpen(false);
-    act({ MarkVersionSeen: "3.0.0" });
+    act({ MarkVersionSeen: "3.1.0" });
     setPulseOpen(true);
   }, [act]);
 
-  const clearSnow = useCallback(() => {
-    setSnowReset((v) => v + 1);
-  }, []);
-
   const unreadAnnouncement = snapshot
     ? snapshot.settings.last_seen_version === null ||
-      isVersionBefore(snapshot.settings.last_seen_version, "3.0.0") ||
+      isVersionBefore(snapshot.settings.last_seen_version, "3.1.0") ||
       snapshot.settings.seen_announcement_id !== ANNOUNCEMENT.id
     : false;
 
@@ -322,19 +271,10 @@ export default function App() {
   if (!snapshot) {
     return (
       <div className="app-root grid place-items-center">
-        {!paused ? (
-          <Backdrop
-            dark
-            preset="SpotifyWrapped"
-            intensity={85}
-            animated
-            connection="Disconnected"
-            paused={paused}
-          />
-        ) : null}
+        <div className="arch-backdrop" aria-hidden="true" />
         <div className="relative z-20 flex flex-col items-center gap-3">
-          <div className="w-12 h-12 rounded-[14px] grid place-items-center" style={{ background: "var(--logo-tile)" }}>
-            <span className="font-display text-[17px]">At</span>
+          <div className="w-11 h-11 rounded-[10px] grid place-items-center glass">
+            <span className="font-display text-[15px]" style={{ color: "var(--accent)" }}>At</span>
           </div>
           <div className="font-mono text-[11.5px]" style={{ color: "var(--text-muted)" }}>
             Запуск ядра ASTAT…
@@ -376,7 +316,6 @@ export default function App() {
             meta={meta}
             act={act}
             navigate={navigate}
-            onClearSnow={clearSnow}
             onOpenPulse={() => setPulseOpen(true)}
           />
         );
@@ -387,32 +326,18 @@ export default function App() {
 
   return (
     <div className="app-root">
-      {!paused ? (
-        <Backdrop
-          dark={settings.dark_mode}
-          preset={settings.backdrop_preset}
-          intensity={settings.backdrop_intensity}
-          animated={settings.backdrop_animated}
-          connection={snapshot.connection}
-          paused={paused}
-        />
-      ) : null}
-      {!paused && settings.snow_enabled ? (
-        <Snow
-          enabled={settings.snow_enabled}
-          dark={settings.dark_mode}
-          paused={paused}
-          resetToken={snowReset}
-        />
-      ) : null}
+      <div
+        className={`arch-backdrop ${snapshot.connection === "Connected" ? "connected" : ""}`}
+        aria-hidden="true"
+      />
 
       <div className="shell">
         <Sidebar tab={tab} onNavigate={navigate} updateState={snapshot.update_state} />
         <div className="main-area">
           <Titlebar
-            settings={settings}
             subscriptions={snapshot.subscriptions}
             unread={unreadAnnouncement}
+            dark={settings.dark_mode}
             onToggleTheme={() => act({ SetDarkMode: !settings.dark_mode })}
             onOpenAnnouncement={() => setAnnouncementOpen(true)}
             onNavigate={navigate}
@@ -434,13 +359,6 @@ export default function App() {
           }}
         />
       ))}
-
-      <MinigamesModal
-        open={game !== null}
-        onClose={() => setGame(null)}
-        records={records}
-        onRecords={updateRecords}
-      />
 
       {onboardingOpen ? (
         <OnboardingModal

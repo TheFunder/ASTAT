@@ -80,7 +80,7 @@ export function PulseModal({
           <div className="flex items-start justify-between gap-3">
             <div>
               <div className="flex items-center gap-2">
-                <span className="badge-new rgb-focus">ASTAT PULSE</span>
+                <span className="badge-new">ASTAT PULSE</span>
                 <span className="font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
                   Движок «До / После»
                 </span>
@@ -104,7 +104,7 @@ export function PulseModal({
           <div className="flex flex-wrap items-center gap-2 mt-4">
             <button
               type="button"
-              className={`btn h-[36px] px-4 ${!hasActiveRoute ? "btn-accent rgb-focus" : "btn-glass"}`}
+              className={`btn h-[34px] px-4 ${!hasActiveRoute ? "btn-accent" : "btn-glass"}`}
               disabled={busy || hasActiveRoute}
               onClick={() => act({ RunPulseBaseline: { force_refresh: true } })}
             >
@@ -113,7 +113,7 @@ export function PulseModal({
             </button>
             <button
               type="button"
-              className={`btn h-[36px] px-4 ${hasActiveRoute ? "btn-accent rgb-focus" : "btn-glass"}`}
+              className={`btn h-[34px] px-4 ${hasActiveRoute ? "btn-accent" : "btn-glass"}`}
               disabled={busy || !hasActiveRoute}
               onClick={() => act("RunPulseActive")}
             >
@@ -140,7 +140,7 @@ export function PulseModal({
 
           {hasActiveRoute && !busy ? (
             <div
-              className="mt-2.5 rounded-[14px] px-3.5 py-2 text-[12px]"
+              className="mt-2.5 rounded-[8px] px-3.5 py-2 text-[12px]"
               style={{
                 background: "var(--accent-soft)",
                 color: "var(--accent)",
@@ -153,7 +153,7 @@ export function PulseModal({
 
         {/* Progress / Error */}
         {busy || pulse.current_step ? (
-          <Nested radius={14} className="mt-3 p-3">
+          <Nested radius={8} className="mt-3 p-3">
             <div className="flex items-center justify-between gap-2 text-[12px]">
               <span style={{ color: errText ? "var(--danger)" : "var(--text-2)" }}>
                 {errText ?? (pulse.current_step || "Готово к диагностике")}
@@ -173,10 +173,10 @@ export function PulseModal({
 
         {/* Verdict Hero */}
         {verdict ? (
-          <Nested radius={18} className="mt-3.5 p-4">
+          <Nested radius={12} className="mt-3.5 p-4">
             <div className="flex flex-col sm:flex-row sm:items-center gap-4">
               <div
-                className="shrink-0 w-[86px] h-[72px] rounded-[16px] flex flex-col items-center justify-center"
+                className="shrink-0 w-[86px] h-[72px] rounded-[8px] flex flex-col items-center justify-center"
                 style={{
                   background: "var(--item)",
                   border: `1px solid color-mix(in srgb, ${scoreColor} 45%, transparent)`,
@@ -282,7 +282,7 @@ function SampleCard({
 }) {
   if (!sample) {
     return (
-      <Nested radius={16} className="p-4 flex flex-col justify-center min-h-[170px]">
+      <Nested radius={12} className="p-4 flex flex-col justify-center min-h-[170px]">
         <div className="section-label">{title}</div>
         <div className="text-[12px] mt-2" style={{ color: "var(--text-muted)" }}>
           {emptyHint}
@@ -297,7 +297,7 @@ function SampleCard({
       : null;
 
   return (
-    <Nested radius={16} className="p-4">
+    <Nested radius={12} className="p-4">
       <div className="flex items-center justify-between gap-2">
         <span className="section-label">{title}</span>
         <span className="chip">{sample.country_code ?? "—"}</span>
@@ -357,7 +357,7 @@ function MetricCell({
   delta?: string;
 }) {
   return (
-    <div className="rounded-[12px] p-2" style={{ background: "var(--item)" }}>
+    <div className="rounded-[8px] p-2" style={{ background: "var(--item)" }}>
       <div className="text-[10px] font-mono uppercase" style={{ color: "var(--text-muted)" }}>
         {label}
       </div>

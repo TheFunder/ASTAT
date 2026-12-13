@@ -60,7 +60,7 @@ export function LogsPage({ snapshot, act }: PageProps) {
       <PageTitle>Системные логи</PageTitle>
       <div style={{ height: 12 }} />
 
-      <GlassCard radius={22} className="flex flex-col flex-1 min-h-0">
+      <GlassCard radius={12} className="flex flex-col flex-1 min-h-0">
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <SectionLabel>ЗАПИСИ ({snapshot.logs.length})</SectionLabel>
 
@@ -80,7 +80,7 @@ export function LogsPage({ snapshot, act }: PageProps) {
         <div style={{ height: 12 }} />
 
         <Nested
-          radius={16}
+          radius={8}
           className="flex-1 min-h-0 overflow-hidden flex"
           style={{ padding: 0 }}
         >

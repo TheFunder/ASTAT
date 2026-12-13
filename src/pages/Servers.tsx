@@ -16,7 +16,7 @@ import type { ServerNode } from "../types";
 import type { PageProps } from "./types";
 
 function pingColor(ms: number): string {
-  if (ms < 130) return "var(--accent)";
+  if (ms < 130) return "var(--ping-ok)";
   if (ms < 260) return "var(--warn)";
   return "var(--danger)";
 }
@@ -27,7 +27,7 @@ const resetBtnStyle: CSSProperties = { height: 28, padding: "0 12px", fontSize: 
 const rowChipStyle: CSSProperties = { height: 18, padding: "0 6px", fontSize: 9.5, lineHeight: 1 };
 const smallChipStyle: CSSProperties = { height: 17, padding: "0 6px", fontSize: 9, lineHeight: 1 };
 
-export function ServersPage({ snapshot, act, navigate }: PageProps) {
+export function ServersPage({ snapshot, act }: PageProps) {
   const [subName, setSubName] = useState("");
   const [subUrl, setSubUrl] = useState("");
   const [rawImport, setRawImport] = useState("");
@@ -186,7 +186,7 @@ export function ServersPage({ snapshot, act, navigate }: PageProps) {
     <div className="page">
       <PageTitle
         right={
-          <div className="hide-narrow flex items-center gap-1.5">
+          <div className="hide-narrow flex items-center gap-1.5 tabular-nums">
             <span className="mini-chip">узлов: {snapshot.nodes.length}</span>
             <span className="mini-chip">подписок: {snapshot.subscriptions.length}</span>
           </div>
@@ -196,7 +196,7 @@ export function ServersPage({ snapshot, act, navigate }: PageProps) {
       </PageTitle>
 
       <div className="page-scroll scroll-thin mt-3 flex flex-col gap-2.5 pb-1">
-        <GlassCard radius={22} className="shrink-0">
+        <GlassCard radius={12} className="shrink-0">
           <div className="flex items-center justify-between gap-3">
             <SectionLabel>Подписки и импорт</SectionLabel>
             {snapshot.subscriptions.length > 0 ? (
@@ -320,7 +320,7 @@ export function ServersPage({ snapshot, act, navigate }: PageProps) {
                     : undefined;
 
                 return (
-                  <Nested key={sub.id} radius={14} className="px-2.5 py-2">
+                  <Nested key={sub.id} radius={8} className="px-2.5 py-2">
                     <div className="flex items-center gap-3">
                       <div className="min-w-0 flex-1">
                         <div className="flex min-w-0 items-center gap-1.5">
@@ -346,7 +346,7 @@ export function ServersPage({ snapshot, act, navigate }: PageProps) {
                         </div>
                         <div className="mt-0.5 flex min-w-0 items-center gap-2">
                           <div
-                            className="min-w-0 flex-1 truncate font-mono text-[10.5px]"
+                            className="min-w-0 flex-1 truncate font-mono text-[10.5px] tabular-nums"
                             style={{
                               color: sub.last_error ? "var(--danger)" : "var(--text-muted)",
                             }}
@@ -409,7 +409,7 @@ export function ServersPage({ snapshot, act, navigate }: PageProps) {
             </div>
           ) : (
             <div
-              className="mt-2.5 flex items-center gap-2 rounded-[14px] border border-dashed px-3 py-2 text-[11.5px]"
+              className="mt-2.5 flex items-center gap-2 rounded-[8px] border border-dashed px-3 py-2 text-[11.5px]"
               style={{
                 borderColor: "var(--glass-border)",
                 background: "var(--item)",
@@ -425,7 +425,7 @@ export function ServersPage({ snapshot, act, navigate }: PageProps) {
         </GlassCard>
 
         {inspected ? (
-          <GlassCard radius={20} className="shrink-0">
+          <GlassCard radius={12} className="shrink-0">
             <div className="flex items-center gap-3">
               <CountryFlag code={inspected.country_code} size={28} />
 
@@ -520,7 +520,7 @@ export function ServersPage({ snapshot, act, navigate }: PageProps) {
         ) : null}
 
         <GlassCard
-          radius={22}
+          radius={12}
           className="flex min-h-[200px] flex-1 flex-col overflow-hidden"
         >
           <div className="flex shrink-0 items-center justify-between gap-3">
@@ -627,7 +627,7 @@ export function ServersPage({ snapshot, act, navigate }: PageProps) {
                       role="button"
                       tabIndex={0}
                       aria-current={isSelected ? "true" : undefined}
-                      className={`relative flex min-h-[52px] cursor-pointer items-center gap-2.5 rounded-[14px] border px-3.5 py-1.5 outline-none transition-colors duration-150 focus-visible:ring-2 ${
+                      className={`relative flex min-h-[50px] cursor-pointer items-center gap-2.5 rounded-[8px] border px-3 py-1.5 outline-none transition-colors duration-150 focus-visible:ring-2 ${
                         isSelected ? "" : "row-hover bg-[var(--card-2)]"
                       }`}
                       style={
@@ -635,10 +635,9 @@ export function ServersPage({ snapshot, act, navigate }: PageProps) {
                           ? {
                               background: "var(--row-selected)",
                               borderColor:
-                                "color-mix(in srgb, var(--accent) 38%, transparent)",
-                              boxShadow: "inset 0 1px 0 rgba(255,255,255,0.05)",
+                                "color-mix(in srgb, var(--accent) 42%, transparent)",
                             }
-                          : { borderColor: "var(--item)" }
+                          : { borderColor: "var(--glass-border)" }
                       }
                       onClick={() => selectNode(node.id)}
                       onKeyDown={(event) => {
@@ -672,10 +671,10 @@ export function ServersPage({ snapshot, act, navigate }: PageProps) {
                             {chip}
                           </span>
                           <span
-                            className="truncate font-mono text-[10.5px]"
+                            className="truncate font-mono text-[10.5px] tabular-nums"
                             style={{ color: "var(--text-muted)" }}
                           >
-                            {node.server}:{node.port}  •  {brandLabel(node.group) || "—"}
+                            {node.server}:{node.port} · {brandLabel(node.group) || "—"}
                           </span>
                         </div>
                       </div>
@@ -713,7 +712,7 @@ export function ServersPage({ snapshot, act, navigate }: PageProps) {
                           <Icon name="trash" size={15} />
                         </button>
 
-                        <div className="ml-1.5 w-[58px] shrink-0 text-right">
+                        <div className="ml-1.5 w-[58px] shrink-0 text-right tabular-nums">
                           {node.delay_ms !== null ? (
                             <span
                               className={`font-mono text-[11.5px] ${

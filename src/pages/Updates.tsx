@@ -122,7 +122,7 @@ function UpdateStateView({
 
         {trimmedNotes ? (
           <div
-            className="mt-2.5 rounded-[12px] p-3 text-[12.5px] leading-relaxed whitespace-pre-wrap max-h-[170px] overflow-y-auto scroll-thin"
+            className="mt-2.5 rounded-[8px] p-3 text-[12.5px] leading-relaxed whitespace-pre-wrap max-h-[170px] overflow-y-auto scroll-thin"
             style={{ background: "var(--item)", color: "var(--text-2)" }}
           >
             {trimmedNotes}
@@ -202,29 +202,20 @@ export function UpdatesPage({ snapshot, act, meta }: PageProps) {
         <PageTitle>Обновления</PageTitle>
         <div style={{ height: 12 }} />
 
-        <GlassCard radius={24} className="relative overflow-hidden">
-          <div
-            aria-hidden="true"
-            className="absolute inset-0 pointer-events-none"
-            style={{
-              background:
-                "radial-gradient(560px 240px at 12% 0%, rgba(16, 185, 129, 0.12), transparent 70%)",
-            }}
-          />
-
+        <GlassCard radius={12} className="relative overflow-hidden">
           <div className="relative flex flex-col md:flex-row md:items-center gap-4 justify-between">
             <div className="flex items-start gap-3.5 min-w-0">
               <span
                 className="telemetry-icon shrink-0"
                 style={{
-                  width: 46,
-                  height: 46,
-                  flexBasis: 46,
+                  width: 42,
+                  height: 42,
+                  flexBasis: 42,
                   color: "var(--accent)",
                   background: "var(--accent-soft)",
                 }}
               >
-                <Icon name="updates" size={22} />
+                <Icon name="updates" size={20} />
               </span>
 
               <div className="min-w-0">
@@ -276,15 +267,15 @@ export function UpdatesPage({ snapshot, act, meta }: PageProps) {
 
         <div style={{ height: 12 }} />
 
-        <GlassCard radius={22}>
+        <GlassCard radius={12}>
           <SectionLabel>СОСТОЯНИЕ ОБНОВЛЕНИЯ</SectionLabel>
           <div style={{ height: 10 }} />
 
           <div aria-live="polite">
             <Nested
-              radius={16}
+              radius={8}
               className={isChecking ? "shimmer" : ""}
-              style={{ padding: 14 }}
+              style={{ padding: 12 }}
             >
               <UpdateStateView
                 state={state}
