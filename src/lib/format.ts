@@ -79,8 +79,15 @@ const COUNTRY_CODES = [
   "ES", "PT", "NO", "DK", "IE", "BG", "RO", "MD", "AM", "GE",
 ];
 
+export function brandLabel(raw: string): string {
+  return (raw || "")
+    .replace(/remontyash\s*vpn/gi, "ASTAT Cloud")
+    .replace(/remontyash\s*relay/gi, "ASTAT")
+    .replace(/remontyash/gi, "ASTAT");
+}
+
 export function cleanNodeName(name: string, countryCode?: string | null): string {
-  let cur = (name || "").trim();
+  let cur = brandLabel(name).trim();
   const stripPrefix = (code: string) => {
     const up = cur.toUpperCase();
     const upper = code.toUpperCase();
@@ -113,7 +120,7 @@ export function cleanNodeName(name: string, countryCode?: string | null): string
     }
     if (!changed) break;
   }
-  return cur.replace(/\s+/g, " ").trim() || (name || "").trim();
+  return cur.replace(/\s+/g, " ").trim() || brandLabel(name).trim();
 }
 
 export function protocolChip(node: {

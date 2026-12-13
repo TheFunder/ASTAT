@@ -119,7 +119,6 @@ export interface AppSettings {
 export type PulseStage =
   | "Idle"
   | "RunningBaseline"
-  | "SwitchingToActive"
   | "RunningActive"
   | "Completed"
   | { Error: string };
@@ -280,7 +279,6 @@ export type Action =
   | { MarkVersionSeen: string }
   | { RunPulseBaseline: { force_refresh: boolean } }
   | "RunPulseActive"
-  | { RunPulseFull: { force_refresh: boolean } }
   | "CancelPulse"
   | "ResetPulse";
 

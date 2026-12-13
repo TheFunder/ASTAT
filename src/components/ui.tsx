@@ -26,7 +26,7 @@ export function GlassCard({
 export function Nested({
   children,
   className = "",
-  radius = 16,
+  radius = 14,
   style,
 }: {
   children: ReactNode;
@@ -157,11 +157,16 @@ export function Tooltip({
   className = "",
 }: {
   tip: string;
-  placement?: "top" | "right";
+  placement?: "top" | "right" | "bottom";
   children: ReactNode;
   className?: string;
 }) {
-  const posCls = placement === "right" ? "tooltip-right" : "";
+  const posCls =
+    placement === "right"
+      ? "tooltip-right"
+      : placement === "bottom"
+        ? "tooltip-bottom"
+        : "";
   return (
     <span className={`tooltip-host ${posCls} inline-flex ${className}`} data-tip={tip}>
       {children}

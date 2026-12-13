@@ -279,7 +279,6 @@ export default function App() {
     setOnboardingOpen(false);
     act({ MarkVersionSeen: "3.0.0" });
     setPulseOpen(true);
-    act({ RunPulseFull: { force_refresh: true } });
   }, [act]);
 
   const clearSnow = useCallback(() => {
@@ -349,11 +348,6 @@ export default function App() {
             meta={meta}
             act={act}
             navigate={navigate}
-            records={records}
-            onRecords={updateRecords}
-            launcherOpen={launcherOpen}
-            onLauncherToggle={setLauncherOpen}
-            onOpenGame={(g) => setGame(g)}
             onOpenPulse={() => setPulseOpen(true)}
             paused={paused}
           />

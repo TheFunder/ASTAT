@@ -39,25 +39,25 @@
 
 :root {
   --bg-base: #11161d;
-  --card-1: rgba(255, 255, 255, 0.058);
-  --card-2: rgba(255, 255, 255, 0.045);
-  --control: rgba(255, 255, 255, 0.075);
-  --input: rgba(13, 17, 23, 0.78);
+  --card-1: rgba(15, 20, 28, 0.78);
+  --card-2: rgba(20, 26, 35, 0.72);
+  --control: rgba(24, 32, 44, 0.84);
+  --input: rgba(13, 17, 23, 0.84);
   --chip: rgba(255, 255, 255, 0.085);
   --chip-fg: #cbd5e1;
   --logo-tile: rgba(255, 255, 255, 0.07);
-  --modal: rgba(17, 22, 29, 0.94);
+  --modal: rgba(15, 20, 28, 0.96);
   --overlay: rgba(7, 10, 14, 0.72);
   --item: rgba(255, 255, 255, 0.045);
-  --pill-track: rgba(13, 17, 23, 0.72);
+  --pill-track: rgba(13, 17, 23, 0.78);
   --toggle-off: #2c3442;
   --hover: rgba(255, 255, 255, 0.085);
   --close-hover: rgba(239, 68, 68, 0.22);
   --close-icon: #f87171;
   --text-1: #f8fafc;
-  --text-2: #a3b1c2;
-  --text-muted: #7c8b9e;
-  --text-footer: #64748b;
+  --text-2: #a3b1c6;
+  --text-muted: #a3b1c6;
+  --text-footer: #8b9bb2;
   --accent: #22d3ee;
   --accent-dot: #67e8f9;
   --accent-soft: rgba(34, 211, 238, 0.14);
@@ -68,8 +68,8 @@
   --muted-btn-hover: rgba(34, 211, 238, 0.24);
   --warn: #f59e0b;
   --danger: #f87171;
-  --glass-border: rgba(255, 255, 255, 0.11);
-  --glass-highlight: rgba(255, 255, 255, 0.15);
+  --glass-border: rgba(255, 255, 255, 0.10);
+  --glass-highlight: rgba(255, 255, 255, 0.08);
   --glass-shadow: rgba(0, 0, 0, 0.22);
   --spring: cubic-bezier(0.34, 1.56, 0.64, 1);
   --track: rgba(255, 255, 255, 0.1);
@@ -218,9 +218,7 @@ html[data-tauri] .shader-canvas {
   backdrop-filter: blur(26px) saturate(150%);
   -webkit-backdrop-filter: blur(26px) saturate(150%);
   border: 1px solid var(--glass-border);
-  box-shadow:
-    inset 0 1px 0 var(--glass-highlight),
-    0 12px 32px var(--glass-shadow);
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
 }
 
 .glass-2 {
@@ -229,7 +227,7 @@ html[data-tauri] .shader-canvas {
   backdrop-filter: blur(18px) saturate(140%);
   -webkit-backdrop-filter: blur(18px) saturate(140%);
   border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 .tabular-nums {
@@ -237,37 +235,33 @@ html[data-tauri] .shader-canvas {
 }
 
 html[data-rgb="on"] .rgb-focus {
-  position: relative;
+  border: 1px solid transparent !important;
+  background-image:
+    linear-gradient(var(--rgb-fill, var(--card-1)), var(--rgb-fill, var(--card-1))),
+    linear-gradient(125deg, #22d3ee 0%, #a78bfa 50%, #34d399 100%);
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
 }
-html[data-rgb="on"] .rgb-focus::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  padding: 1px;
-  background: linear-gradient(125deg, #22d3ee 0%, #a78bfa 50%, #34d399 100%);
-  background-size: 200% 200%;
-  animation: rgb-drift 8s ease-in-out infinite;
-  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
-  pointer-events: none;
-  opacity: 0.72;
+html[data-rgb="on"] .btn-accent.rgb-focus {
+  background-image:
+    linear-gradient(180deg, var(--accent-dot), var(--accent)),
+    linear-gradient(125deg, #22d3ee 0%, #a78bfa 50%, #34d399 100%);
 }
-@keyframes rgb-drift {
-  0%, 100% {
-    background-position: 0% 50%;
-  }
-  50% {
-    background-position: 100% 50%;
-  }
+html[data-rgb="on"] .btn-muted.rgb-focus {
+  --rgb-fill: var(--muted-btn-bg);
+}
+html[data-rgb="on"] .nav-tile.active.rgb-focus {
+  background-image:
+    linear-gradient(145deg, var(--accent-dot), var(--accent)),
+    linear-gradient(125deg, #22d3ee 0%, #a78bfa 50%, #34d399 100%);
+}
+html[data-rgb="on"] .chip.rgb-focus {
+  --rgb-fill: var(--chip);
 }
 
 :root[data-theme="light"] .glass-2 {
   border-color: rgba(255, 255, 255, 0.65);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.8),
-    0 8px 24px rgba(30, 64, 102, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8);
 }
 
 .sidebar {
@@ -309,7 +303,7 @@ html[data-rgb="on"] .rgb-focus::after {
   border: 1px solid var(--glass-border);
   backdrop-filter: blur(22px) saturate(150%);
   -webkit-backdrop-filter: blur(22px) saturate(150%);
-  box-shadow: inset 0 1px 0 var(--glass-highlight), 0 8px 22px rgba(0, 0, 0, 0.16);
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
   max-width: 260px;
   transition: background 160ms ease, transform 160ms ease;
 }
@@ -328,7 +322,7 @@ html[data-rgb="on"] .rgb-focus::after {
   font-family: "JetBrains Mono", monospace;
   font-size: 10px;
   font-weight: 700;
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.24) inset, 0 4px 12px rgba(16, 185, 129, 0.26);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.24) inset;
 }
 
 .window-capsule {
@@ -340,8 +334,8 @@ html[data-rgb="on"] .rgb-focus::after {
   backdrop-filter: blur(22px) saturate(150%);
   -webkit-backdrop-filter: blur(22px) saturate(150%);
   display: flex;
-  overflow: hidden;
-  box-shadow: inset 0 1px 0 var(--glass-highlight), 0 8px 22px rgba(0, 0, 0, 0.16);
+  overflow: visible;
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
 }
 
 .window-slot {
@@ -395,7 +389,7 @@ html[data-rgb="on"] .rgb-focus::after {
   -webkit-backdrop-filter: blur(22px) saturate(150%);
   transition: color 150ms ease, background 150ms ease, transform 150ms ease;
   position: relative;
-  box-shadow: inset 0 1px 0 var(--glass-highlight), 0 8px 22px rgba(0, 0, 0, 0.14);
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
 }
 .icon-btn:hover {
   color: var(--text-1);
@@ -422,7 +416,7 @@ html[data-rgb="on"] .rgb-focus::after {
 .nav-tile.active {
   color: var(--on-accent);
   background: linear-gradient(145deg, var(--accent-dot), var(--accent));
-  box-shadow: 0 6px 16px rgba(34, 211, 238, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.34);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34);
   transition: color 180ms ease, background 180ms ease, transform 220ms var(--spring);
 }
 .nav-tile:active {
@@ -474,11 +468,11 @@ p {
 }
 
 .card {
-  border-radius: 24px;
+  border-radius: 20px;
   padding: 20px;
 }
 .card.radius-22 {
-  border-radius: 22px;
+  border-radius: 20px;
   padding: 18px;
 }
 .card.radius-20 {
@@ -578,7 +572,7 @@ p {
 .btn-accent {
   background: linear-gradient(180deg, var(--accent-dot), var(--accent));
   color: var(--on-accent);
-  box-shadow: 0 8px 22px rgba(34, 211, 238, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.38);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.38);
 }
 .btn-accent:hover {
   filter: brightness(1.06);
@@ -732,9 +726,9 @@ p {
   gap: 12px;
   min-height: 56px;
   padding: 11px 14px;
-  border-radius: 16px;
+  border-radius: 14px;
   background: var(--card-2);
-  border: 1px solid rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.05);
 }
 :root[data-theme="light"] .field-row {
   border-color: rgba(15, 23, 42, 0.04);
@@ -799,17 +793,23 @@ p {
 }
 
 .modal-card {
-  border-radius: 26px;
+  border-radius: 20px;
   background: var(--modal);
   border: 1px solid var(--glass-border);
-  box-shadow:
-    inset 0 1px 0 var(--glass-highlight),
-    0 40px 120px rgba(0, 0, 0, 0.55);
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
   backdrop-filter: blur(38px) saturate(170%);
   -webkit-backdrop-filter: blur(38px) saturate(170%);
   animation: modal-in 220ms cubic-bezier(0.22, 0.9, 0.3, 1) both;
   max-height: calc(100vh - 48px);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.modal-body {
   overflow-y: auto;
+  padding: 24px 26px;
+  flex: 1;
+  min-height: 0;
 }
 @keyframes modal-in {
   from {
@@ -830,26 +830,27 @@ p {
 .scroll-thin::-webkit-scrollbar,
 .page-scroll::-webkit-scrollbar,
 .scroll-area::-webkit-scrollbar,
-.modal-card::-webkit-scrollbar {
+.modal-body::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 .scroll-thin::-webkit-scrollbar-thumb,
 .page-scroll::-webkit-scrollbar-thumb,
 .scroll-area::-webkit-scrollbar-thumb,
-.modal-card::-webkit-scrollbar-thumb {
+.modal-body::-webkit-scrollbar-thumb {
   background: var(--scroll);
   border-radius: 999px;
 }
 .scroll-thin::-webkit-scrollbar-thumb:hover,
 .page-scroll::-webkit-scrollbar-thumb:hover,
 .scroll-area::-webkit-scrollbar-thumb:hover,
-.modal-card::-webkit-scrollbar-thumb:hover {
+.modal-body::-webkit-scrollbar-thumb:hover {
   background: var(--scroll-hover);
 }
 .scroll-thin::-webkit-scrollbar-track,
 .page-scroll::-webkit-scrollbar-track,
-.scroll-area::-webkit-scrollbar-track {
+.scroll-area::-webkit-scrollbar-track,
+.modal-body::-webkit-scrollbar-track {
   background: transparent;
 }
 
@@ -900,13 +901,13 @@ p {
 }
 
 .switch-tile {
-  border-radius: 16px;
+  border-radius: 14px;
   padding: 13px 14px;
   background: var(--card-2);
   display: flex;
   align-items: center;
   gap: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.05);
 }
 :root[data-theme="light"] .switch-tile {
   border-color: rgba(15, 23, 42, 0.04);
@@ -959,7 +960,7 @@ p {
 }
 
 .empty-card {
-  border-radius: 16px;
+  border-radius: 14px;
   background: var(--card-2);
   padding: 22px;
   text-align: center;
@@ -1156,6 +1157,16 @@ p {
   opacity: 1;
   transform: translateY(-50%) scale(1);
 }
+.tooltip-host.tooltip-bottom::after {
+  top: calc(100% + 8px);
+  bottom: auto;
+  left: 50%;
+  transform: translateX(-50%) scale(0.96);
+}
+.tooltip-host.tooltip-bottom:hover::after {
+  opacity: 1;
+  transform: translateX(-50%) scale(1);
+}
 
 .logo-tile {
   width: 42px;
@@ -1164,27 +1175,17 @@ p {
   display: grid;
   place-items: center;
   background: var(--logo-tile);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.12),
-    0 8px 18px rgba(0, 0, 0, 0.24);
-  transition: transform 160ms ease, box-shadow 160ms ease;
+  border: 1px solid var(--glass-border);
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
+  transition: transform 160ms ease, background 160ms ease;
   flex: 0 0 42px;
 }
 .logo-tile:hover {
   transform: translateY(-1px);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.16),
-    0 10px 24px rgba(34, 211, 238, 0.18);
+  background: var(--hover);
 }
 .logo-tile:active {
   transform: scale(0.96);
-}
-.logo-tile img {
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
-  object-fit: contain;
-  pointer-events: none;
 }
 
 .topbar-drag {

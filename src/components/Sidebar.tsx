@@ -2,7 +2,6 @@ import { ArrowDownToLine } from "lucide-react";
 import type { Tab, UpdateState } from "../types";
 import { Icon, type IconName } from "./Icons";
 import { Tooltip } from "./ui";
-import logoUrl from "../../assets/icon_64.png";
 
 const TOP_NAV: Array<{ tab: Tab; icon: IconName; label: string }> = [
   { tab: "home", icon: "home", label: "Главная" },
@@ -35,11 +34,18 @@ export function Sidebar({
       <Tooltip tip="ASTAT • 85 At" placement="right">
         <button
           type="button"
-          className="logo-tile"
+          className="logo-tile rgb-focus"
           onClick={() => onNavigate("home")}
           aria-label="ASTAT"
         >
-          <img src={logoUrl} alt="" draggable={false} />
+          <div className="flex flex-col items-center justify-center leading-none">
+            <span className="font-mono text-[9px] font-bold tracking-wider" style={{ color: "var(--text-2)" }}>
+              85
+            </span>
+            <span className="font-display text-[14px] font-bold" style={{ color: "var(--accent)" }}>
+              At
+            </span>
+          </div>
         </button>
       </Tooltip>
 

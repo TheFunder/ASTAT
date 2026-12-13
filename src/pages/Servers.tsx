@@ -11,7 +11,7 @@ import {
   SectionLabel,
   Tooltip,
 } from "../components/ui";
-import { cleanNodeName, formatBytes, protoBadge, protocolChip } from "../lib/format";
+import { cleanNodeName, formatBytes, protoBadge, protocolChip, brandLabel } from "../lib/format";
 import type { ServerNode } from "../types";
 import type { PageProps } from "./types";
 
@@ -300,7 +300,7 @@ export function ServersPage({ snapshot, act, navigate }: PageProps) {
               {snapshot.subscriptions.map((sub) => {
                 const copyKey = `sub:${sub.id}`;
                 const copiedThis = copied === copyKey;
-                const title = sub.name || "Без названия";
+                const title = brandLabel(sub.name) || "Без названия";
                 const trafficMeta =
                   sub.used_bytes !== null && sub.total_bytes !== null
                     ? `  •  ${formatBytes(sub.used_bytes)} / ${formatBytes(sub.total_bytes)}`
@@ -675,7 +675,7 @@ export function ServersPage({ snapshot, act, navigate }: PageProps) {
                             className="truncate font-mono text-[10.5px]"
                             style={{ color: "var(--text-muted)" }}
                           >
-                            {node.server}:{node.port}  •  {node.group || "—"}
+                            {node.server}:{node.port}  •  {brandLabel(node.group) || "—"}
                           </span>
                         </div>
                       </div>

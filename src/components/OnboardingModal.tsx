@@ -53,7 +53,8 @@ export function OnboardingModal({
 
   return (
     <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Добро пожаловать в ASTAT 3.0">
-      <div className="modal-card w-[600px] max-w-full" style={{ padding: "26px 30px 24px" }}>
+      <div className="modal-card w-[600px] max-w-full">
+        <div className="modal-body" style={{ padding: "26px 30px 24px" }}>
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <span className="badge-new rgb-focus">ASTAT • 85 At</span>
@@ -264,6 +265,7 @@ export function OnboardingModal({
             </div>
           </div>
         ) : null}
+        </div>
       </div>
     </div>
   );

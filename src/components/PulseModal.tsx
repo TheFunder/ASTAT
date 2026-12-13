@@ -27,9 +27,7 @@ export function PulseModal({
   if (!open) return null;
 
   const busy =
-    pulse.stage === "RunningBaseline" ||
-    pulse.stage === "SwitchingToActive" ||
-    pulse.stage === "RunningActive";
+    pulse.stage === "RunningBaseline" || pulse.stage === "RunningActive";
 
   const errText =
     typeof pulse.stage === "object" && "Error" in pulse.stage ? pulse.stage.Error : null;
@@ -77,77 +75,81 @@ export function PulseModal({
 
   return (
     <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="ASTAT Pulse диагностика">
-      <div className="modal-card w-[760px] max-w-full" style={{ padding: "24px 26px" }}>
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="badge-new rgb-focus">ASTAT PULSE</span>
-              <span className="font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-                Движок «До / После»
-              </span>
+      <div className="modal-card w-[760px] max-w-full">
+        <div className="modal-body">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="badge-new rgb-focus">ASTAT PULSE</span>
+                <span className="font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                  Движок «До / После»
+                </span>
+              </div>
+              <h2 className="font-display font-semibold text-[20px] mt-1.5" style={{ color: "var(--text-1)" }}>
+                Диагностика маршрута и разблокировки
+              </h2>
             </div>
-            <h2 className="font-display font-semibold text-[20px] mt-1.5" style={{ color: "var(--text-1)" }}>
-              Диагностика маршрута и разблокировки
-            </h2>
+
+            <button
+              type="button"
+              className="icon-btn shrink-0"
+              onClick={onClose}
+              aria-label="Закрыть диагностику"
+            >
+              <Icon name="x" size={16} />
+            </button>
           </div>
 
-          <button
-            type="button"
-            className="icon-btn shrink-0"
-            onClick={onClose}
-            aria-label="Закрыть диагностику"
-          >
-            <Icon name="x" size={16} />
-          </button>
-        </div>
-
-        {/* Action toolbar */}
-        <div className="flex flex-wrap items-center gap-2 mt-4">
-          <button
-            type="button"
-            className="btn btn-accent rgb-focus h-[36px] px-4"
-            disabled={busy}
-            onClick={() => act({ RunPulseFull: { force_refresh: false } })}
-          >
-            <Icon name="gauge" size={15} />
-            {busy ? "Идёт замер..." : "Полный тест «До / После»"}
-          </button>
-          <button
-            type="button"
-            className="btn btn-glass h-[36px] px-3.5"
-            disabled={busy}
-            onClick={() => act({ RunPulseBaseline: { force_refresh: true } })}
-          >
-            Обновить эталон (До)
-          </button>
-          {hasActiveRoute ? (
+          {/* Action toolbar */}
+          <div className="flex flex-wrap items-center gap-2 mt-4">
             <button
               type="button"
-              className="btn btn-glass h-[36px] px-3.5"
-              disabled={busy}
+              className={`btn h-[36px] px-4 ${!hasActiveRoute ? "btn-accent rgb-focus" : "btn-glass"}`}
+              disabled={busy || hasActiveRoute}
+              onClick={() => act({ RunPulseBaseline: { force_refresh: true } })}
+            >
+              <Icon name="gauge" size={15} />
+              Замерить прямой канал (До)
+            </button>
+            <button
+              type="button"
+              className={`btn h-[36px] px-4 ${hasActiveRoute ? "btn-accent rgb-focus" : "btn-glass"}`}
+              disabled={busy || !hasActiveRoute}
               onClick={() => act("RunPulseActive")}
             >
-              Замерить активный маршрут
+              Замерить активный маршрут (После)
             </button>
-          ) : null}
-          {busy ? (
-            <button
-              type="button"
-              className="btn btn-danger-ghost h-[36px] ml-auto"
-              onClick={() => act("CancelPulse")}
+            {busy ? (
+              <button
+                type="button"
+                className="btn btn-danger-ghost h-[36px] ml-auto"
+                onClick={() => act("CancelPulse")}
+              >
+                Отменить
+              </button>
+            ) : pulse.baseline || pulse.active ? (
+              <button
+                type="button"
+                className="btn btn-glass h-[36px] ml-auto"
+                onClick={() => act("ResetPulse")}
+              >
+                Сбросить
+              </button>
+            ) : null}
+          </div>
+
+          {hasActiveRoute && !busy ? (
+            <div
+              className="mt-2.5 rounded-[14px] px-3.5 py-2 text-[12px]"
+              style={{
+                background: "var(--accent-soft)",
+                color: "var(--accent)",
+                border: "1px solid rgba(34, 211, 238, 0.25)",
+              }}
             >
-              Отменить
-            </button>
-          ) : pulse.baseline || pulse.active ? (
-            <button
-              type="button"
-              className="btn btn-glass h-[36px] ml-auto"
-              onClick={() => act("ResetPulse")}
-            >
-              Сбросить
-            </button>
+              Отключите маршрут на главной, чтобы замерить чистый канал провайдера
+            </div>
           ) : null}
-        </div>
 
         {/* Progress / Error */}
         {busy || pulse.current_step ? (
@@ -245,17 +247,22 @@ export function PulseModal({
 
         {/* Before / After comparison cards */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3.5">
-          <SampleCard title="До (Прямой канал)" sample={pulse.baseline} emptyHint="Нажмите «Полный тест» или «Обновить эталон»." />
+          <SampleCard
+            title="До (Прямой канал)"
+            sample={pulse.baseline}
+            emptyHint="Отключите маршрут на главной и нажмите «Замерить прямой канал (До)»."
+          />
           <SampleCard
             title="После (Активный маршрут)"
             sample={pulse.active}
             baseline={pulse.baseline}
             emptyHint={
               hasActiveRoute
-                ? "Нажмите «Замерить активный маршрут»."
+                ? "Нажмите «Замерить активный маршрут (После)»."
                 : "Подключите узел или включите Zapret 2.0 для сравнения."
             }
           />
+        </div>
         </div>
       </div>
     </div>

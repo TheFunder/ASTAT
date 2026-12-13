@@ -16,7 +16,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, Wry};
 
-const WEBVIEW_MEMORY_ARGS: &str = "--js-flags=\"--max-old-space-size=96\" --disk-cache-size=10485760 --media-cache-size=1048576 --renderer-process-limit=1 --disable-background-networking --disable-component-update --disable-sync --disable-default-apps --disable-extensions --disable-speech-api --disable-breakpad --disable-features=msEdgeOnRamp,msEdgeAccountConsistency,Translate,AutofillServerCommunication,OptimizationHints";
+const WEBVIEW_MEMORY_ARGS: &str = "--js-flags=\"--max-old-space-size=128\" --disk-cache-size=10485760 --media-cache-size=1048576 --renderer-process-limit=1 --disable-background-networking --disable-component-update --disable-sync --disable-default-apps --disable-extensions --disable-speech-api --disable-breakpad --disable-features=msEdgeOnRamp,msEdgeAccountConsistency,Translate,AutofillServerCommunication,OptimizationHints";
 
 struct AppState {
     core: Arc<CoreHandle>,
@@ -173,9 +173,33 @@ fn resume_webview(window: &WebviewWindow) {
 #[cfg(not(target_os = "windows"))]
 fn resume_webview(_window: &WebviewWindow) {}
 
-fn enter_tray_sleep(app: &AppHandle, window: &WebviewWindow) {
+#[cfg(target_os = "windows")]
+fn attach_process_failed_handler(window: &WebviewWindow) {
+    use webview2_com::ProcessFailedEventHandler;
+
+    let _ = window.with_webview(|wv| unsafe {
+        let controller = wv.controller();
+        if let Ok(core) = controller.CoreWebView2() {
+            let handler = ProcessFailedEventHandler::create(Box::new(|webview, _args| {
+                if let Some(wv) = webview {
+                    let _ = wv.Reload();
+                }
+                Ok(())
+            }));
+            let mut token: i64 = 0;
+            let _ = core.add_ProcessFailed(&handler, &mut token);
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_process_failed_handler(_window: &WebviewWindow) {}
+
+fn suspend_render_and_webview(app: &AppHandle, window: &WebviewWindow) {
     let sleeping_flag = if let Some(state) = app.try_state::<AppState>() {
-        state.sleeping.store(true, Ordering::SeqCst);
+        if state.sleeping.swap(true, Ordering::SeqCst) {
+            return;
+        }
         state.core.send(UiAction::SetUiSleeping(true));
         Some(Arc::clone(&state.sleeping))
     } else {
@@ -183,12 +207,10 @@ fn enter_tray_sleep(app: &AppHandle, window: &WebviewWindow) {
     };
 
     let _ = window.emit("app://tray-sleep", true);
-    let _ = window.minimize();
-    let _ = window.hide();
 
     let app_clone = app.clone();
     std::thread::Builder::new()
-        .name("astat-tray-sleep".into())
+        .name("astat-webview-sleep".into())
         .spawn(move || {
             std::thread::sleep(Duration::from_millis(220));
             if let Some(ref flag) = sleeping_flag {
@@ -202,24 +224,38 @@ fn enter_tray_sleep(app: &AppHandle, window: &WebviewWindow) {
                     suspend_webview(&win);
                 }
             });
-
-            std::thread::sleep(Duration::from_millis(280));
-            if let Some(ref flag) = sleeping_flag {
-                if !flag.load(Ordering::SeqCst) {
-                    return;
-                }
-            }
-            rc_core::win_sys::trim_process_tree_memory();
-
-            std::thread::sleep(Duration::from_millis(2000));
-            if let Some(ref flag) = sleeping_flag {
-                if !flag.load(Ordering::SeqCst) {
-                    return;
-                }
-            }
-            rc_core::win_sys::trim_process_tree_memory();
         })
         .ok();
+}
+
+fn wake_from_sleep(app: &AppHandle, window: &WebviewWindow) {
+    let was_sleeping = app
+        .try_state::<AppState>()
+        .map(|state| {
+            let prev = state.sleeping.swap(false, Ordering::SeqCst);
+            if prev {
+                state.core.send(UiAction::SetUiSleeping(false));
+            }
+            prev
+        })
+        .unwrap_or(false);
+
+    if !was_sleeping {
+        return;
+    }
+
+    resume_webview(window);
+    let _ = window.emit("app://tray-sleep", false);
+    if let Some(state) = app.try_state::<AppState>() {
+        let snap = state.core.snapshot();
+        let _ = app.emit("core://snapshot", &snap);
+    }
+}
+
+fn enter_tray_sleep(app: &AppHandle, window: &WebviewWindow) {
+    suspend_render_and_webview(app, window);
+    let _ = window.minimize();
+    let _ = window.hide();
 }
 
 #[tauri::command]
@@ -298,20 +334,12 @@ fn apply_window_effect(window: &WebviewWindow, _dark: bool) {
 }
 
 fn show_main_window(app: &AppHandle) {
-    if let Some(state) = app.try_state::<AppState>() {
-        state.sleeping.store(false, Ordering::SeqCst);
-        state.core.send(UiAction::SetUiSleeping(false));
-    }
     if let Some(window) = app.get_webview_window("main") {
         resume_webview(&window);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
-        let _ = window.emit("app://tray-sleep", false);
-    }
-    if let Some(state) = app.try_state::<AppState>() {
-        let snap = state.core.snapshot();
-        let _ = app.emit("core://snapshot", &snap);
+        wake_from_sleep(app, &window);
     }
 }
 
@@ -391,6 +419,7 @@ fn main() {
             let window = app
                 .get_webview_window("main")
                 .ok_or_else(|| "main window is missing".to_string())?;
+            attach_process_failed_handler(&window);
 
             let snapshot = core.snapshot();
             apply_window_effect(&window, snapshot.settings.dark_mode);
@@ -508,8 +537,8 @@ fn main() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 let app = window.app_handle();
                 let quitting = app
                     .try_state::<AppState>()
@@ -526,6 +555,25 @@ fn main() {
                     }
                 }
             }
+            tauri::WindowEvent::Resized(_) => {
+                let app = window.app_handle();
+                if let Some(ww) = app.get_webview_window("main") {
+                    if window.is_minimized().unwrap_or(false) {
+                        suspend_render_and_webview(app, &ww);
+                    } else if window.is_visible().unwrap_or(false) {
+                        wake_from_sleep(app, &ww);
+                    }
+                }
+            }
+            tauri::WindowEvent::Focused(true) => {
+                let app = window.app_handle();
+                if !window.is_minimized().unwrap_or(false) && window.is_visible().unwrap_or(false) {
+                    if let Some(ww) = app.get_webview_window("main") {
+                        wake_from_sleep(app, &ww);
+                    }
+                }
+            }
+            _ => {}
         })
         .run(tauri::generate_context!())
         .expect("error while running ASTAT");

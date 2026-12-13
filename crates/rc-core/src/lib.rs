@@ -484,7 +484,6 @@ pub enum UiAction {
     MarkVersionSeen(String),
     RunPulseBaseline { force_refresh: bool },
     RunPulseActive,
-    RunPulseFull { force_refresh: bool },
     CancelPulse,
     ResetPulse,
     ClearLogs,

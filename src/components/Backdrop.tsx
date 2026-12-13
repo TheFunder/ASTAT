@@ -56,12 +56,10 @@ const PRESET_FREQ: Record<BackdropPreset, number> = {
 function paletteFor(preset: BackdropPreset, conn: ConnectionState, dark: boolean): Palette {
   if (!dark) {
     if (conn === "Connecting") return LIGHT_CONNECTING;
-    if (conn === "Connected") return LIGHT_CONNECTED;
     if (typeof conn === "object") return LIGHT_ERROR;
     return LIGHT_DISCONNECTED[preset];
   }
   if (conn === "Connecting") return DARK_CONNECTING;
-  if (conn === "Connected") return DARK_CONNECTED;
   if (typeof conn === "object") return DARK_ERROR;
   return DARK_DISCONNECTED[preset];
 }
@@ -86,6 +84,7 @@ uniform vec3 uPal3;
 uniform vec3 uBase;
 uniform float uDark;
 uniform float uFreq;
+uniform float uFlash;
 
 out vec4 outColor;
 
@@ -180,6 +179,15 @@ void main() {
   col *= mix(0.84, 1.0, vig);
   col += vec3(0.045, 0.11, 0.11) * exp(-2.2 * length(uv - vec2(-0.75, 0.62))) * mix(0.4, 1.0, uDark);
 
+  if (uFlash > 0.0 && uFlash < 1.0) {
+    float waveR = uFlash * 1.85;
+    float dist = length(uv);
+    float ring = exp(-pow((dist - waveR) * 3.6, 2.0));
+    float env = sin(uFlash * 3.14159265) * (1.0 - uFlash * 0.3);
+    vec3 flashCol = vec3(0.08, 0.78, 0.72);
+    col += flashCol * (ring * 0.42 + 0.08) * env;
+  }
+
   outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }`;
 
@@ -189,6 +197,8 @@ export function Backdrop({ dark, preset, intensity, animated, connection, paused
   const stateRef = useRef({ dark, preset, intensity, animated, connection });
   const currentPalette = useRef<Float32Array>(new Float32Array(12));
   const initializedPalette = useRef(false);
+  const prevConnRef = useRef<ConnectionState>(connection);
+  const flashElapsedRef = useRef(0);
   const wakeRef = useRef<() => void>(() => {});
 
   pauseRef.current = paused;
@@ -251,6 +261,7 @@ export function Backdrop({ dark, preset, intensity, animated, connection, paused
     const uDark = gl.getUniformLocation(program, "uDark");
     const uFreq = gl.getUniformLocation(program, "uFreq");
     const uBase = gl.getUniformLocation(program, "uBase");
+    const uFlash = gl.getUniformLocation(program, "uFlash");
     const paletteLocs = [0, 1, 2, 3].map((i) => gl.getUniformLocation(program, `uPal${i}`));
 
     let raf = 0;
@@ -297,6 +308,14 @@ export function Backdrop({ dark, preset, intensity, animated, connection, paused
       if (state.animated && !pauseRef.current) elapsed += dt;
       else if (!state.animated) elapsed = 12.0;
 
+      if (flashElapsedRef.current > 0 && !pauseRef.current) {
+        flashElapsedRef.current += dt;
+        if (flashElapsedRef.current >= 1.8) {
+          flashElapsedRef.current = 0;
+        }
+      }
+      const flashNorm = flashElapsedRef.current > 0 ? Math.min(flashElapsedRef.current / 1.8, 0.999) : 0;
+
       const target = targetPalette(state);
       easePalette(target, state.animated ? dt : 0.1);
       const cur = currentPalette.current;
@@ -308,6 +327,7 @@ export function Backdrop({ dark, preset, intensity, animated, connection, paused
       gl.uniform1f(uIntensity, state.intensity / 100);
       gl.uniform1f(uDark, state.dark ? 1 : 0);
       gl.uniform1f(uFreq, PRESET_FREQ[state.preset]);
+      gl.uniform1f(uFlash, flashNorm);
       const base = state.dark ? DARK_BASE : LIGHT_BASE;
       gl.uniform3f(uBase, base[0], base[1], base[2]);
       for (let i = 0; i < 4; i += 1) {
@@ -321,7 +341,7 @@ export function Backdrop({ dark, preset, intensity, animated, connection, paused
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
       const stateKey = `${canvas.width}x${canvas.height}:${state.animated}:${pauseRef.current}:${state.preset}:${state.intensity}:${state.dark}:${JSON.stringify(state.connection)}`;
-      if (state.animated && !pauseRef.current) {
+      if ((state.animated || flashElapsedRef.current > 0) && !pauseRef.current) {
         raf = requestAnimationFrame(draw);
       } else if (stateKey !== lastDrawState) {
         lastDrawState = stateKey;
@@ -356,6 +376,16 @@ export function Backdrop({ dark, preset, intensity, animated, connection, paused
       wakeRef.current = () => {};
     };
   }, []);
+
+  // Trigger 1.8s connect light wave on transition to Connected
+  useEffect(() => {
+    const prev = prevConnRef.current;
+    prevConnRef.current = connection;
+    if (connection === "Connected" && prev !== "Connected") {
+      flashElapsedRef.current = 0.001;
+      wakeRef.current();
+    }
+  }, [connection]);
 
   // The animation loop self-schedules while active; wake it up after prop changes.
   useEffect(() => {

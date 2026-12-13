@@ -7,6 +7,7 @@ import {
   windowStartDrag,
   windowToggleMaximize,
 } from "../lib/api";
+import { brandLabel } from "../lib/format";
 import { Icon } from "./Icons";
 import { Tooltip } from "./ui";
 
@@ -43,7 +44,8 @@ export function Titlebar({
     };
   }, []);
 
-  const profile = subscriptions.find((s) => s.name.trim())?.name.trim() ?? "Профиль ASTAT";
+  const rawProfile = subscriptions.find((s) => s.name.trim())?.name.trim() ?? "Профиль ASTAT";
+  const profile = brandLabel(rawProfile);
   const display = Array.from(profile).slice(0, 18).join("");
 
   const beginDrag = (event: React.PointerEvent) => {
@@ -75,7 +77,7 @@ export function Titlebar({
       />
 
       <div className="flex items-center gap-2 ml-auto relative z-10">
-        <Tooltip tip="Уведомления">
+        <Tooltip tip="Уведомления" placement="bottom">
           <button
             type="button"
             className="icon-btn"
@@ -98,7 +100,7 @@ export function Titlebar({
             ) : null}
           </button>
         </Tooltip>
-        <Tooltip tip="Переключить тему">
+        <Tooltip tip="Переключить тему" placement="bottom">
           <button
             type="button"
             className="icon-btn"
@@ -110,30 +112,36 @@ export function Titlebar({
         </Tooltip>
 
         <div className="window-capsule">
-          <button
-            type="button"
-            className="window-slot"
-            onClick={() => void windowMinimize()}
-            aria-label="Свернуть"
-          >
-            <Icon name="minimize" size={15} />
-          </button>
-          <button
-            type="button"
-            className="window-slot"
-            onClick={() => void windowToggleMaximize()}
-            aria-label={maximized ? "Восстановить" : "Развернуть"}
-          >
-            <Icon name={maximized ? "restore" : "maximize"} size={14} />
-          </button>
-          <button
-            type="button"
-            className="window-slot close"
-            onClick={() => void windowHide()}
-            aria-label="Свернуть в трей"
-          >
-            <Icon name="close" size={15} />
-          </button>
+          <Tooltip tip="Свернуть" placement="bottom">
+            <button
+              type="button"
+              className="window-slot"
+              onClick={() => void windowMinimize()}
+              aria-label="Свернуть"
+            >
+              <Icon name="minimize" size={15} />
+            </button>
+          </Tooltip>
+          <Tooltip tip={maximized ? "Восстановить" : "Развернуть"} placement="bottom">
+            <button
+              type="button"
+              className="window-slot"
+              onClick={() => void windowToggleMaximize()}
+              aria-label={maximized ? "Восстановить" : "Развернуть"}
+            >
+              <Icon name={maximized ? "restore" : "maximize"} size={14} />
+            </button>
+          </Tooltip>
+          <Tooltip tip="Свернуть в трей" placement="bottom">
+            <button
+              type="button"
+              className="window-slot close"
+              onClick={() => void windowHide()}
+              aria-label="Свернуть в трей"
+            >
+              <Icon name="close" size={15} />
+            </button>
+          </Tooltip>
         </div>
       </div>
     </header>

@@ -1,16 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import type { Action, AppSettings, AppTrafficRow, MinigameRecords, ServerNode, UiSnapshot } from "../types";
+import type { Action, AppSettings, AppTrafficRow, ServerNode, UiSnapshot } from "../types";
 import type { PageProps } from "./types";
 import { formatDuration, formatRate, cleanNodeName, protocolChip } from "../lib/format";
 import { CountryFlag, Icon } from "../components/Icons";
-import { Nested, Toggle, useTicker } from "../components/ui";
+import { Toggle, useTicker } from "../components/ui";
 
 export interface HomeProps extends PageProps {
-  records: MinigameRecords;
-  onRecords: (next: MinigameRecords) => void;
-  launcherOpen: boolean;
-  onLauncherToggle: (open: boolean) => void;
-  onOpenGame: (game: "blast" | "snake" | "calc") => void;
   paused: boolean;
 }
 
@@ -59,11 +54,6 @@ export function HomePage({
   meta,
   act,
   navigate,
-  records,
-  onRecords: _onRecords,
-  launcherOpen,
-  onLauncherToggle,
-  onOpenGame,
   onOpenPulse,
   paused,
 }: HomeProps) {
@@ -109,23 +99,6 @@ export function HomePage({
             <h1 className="page-title">ASTAT</h1>
             <span className="chip font-mono shrink-0 rgb-focus">{meta.elementSymbol || "85 At"}</span>
           </div>
-          <button
-            type="button"
-            onClick={() => onLauncherToggle(!launcherOpen)}
-            title="Мини-игры и калькулятор"
-            aria-label="Мини-игры и калькулятор"
-            className="grid place-items-center rounded-full transition-all"
-            style={{
-              width: 26,
-              height: 26,
-              color: launcherOpen ? "var(--accent)" : "var(--text-muted)",
-              background: launcherOpen ? "var(--card-2)" : "transparent",
-              opacity: launcherOpen ? 1 : 0.55,
-              fontSize: 13,
-            }}
-          >
-            ✦
-          </button>
         </div>
         <div style={{ height: 12 }} />
 
@@ -385,36 +358,6 @@ export function HomePage({
             </div>
           </TelemetryCard>
         </div>
-
-        {launcherOpen ? (
-          <div className="mt-3">
-            <Nested radius={20} style={{ padding: 14 }}>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[13px] font-semibold" style={{ color: "var(--text-2)" }}>
-                  Мини-игры и инструменты
-                </span>
-                <span className="font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-                  fun edition
-                </span>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5 mt-2.5">
-                <button type="button" className="btn btn-glass h-[38px]" onClick={() => onOpenGame("blast")}>
-                  🎮 Блок Бласт
-                </button>
-                <button type="button" className="btn btn-glass h-[38px]" onClick={() => onOpenGame("snake")}>
-                  🐍 Змейка
-                </button>
-                <button type="button" className="btn btn-glass h-[38px]" onClick={() => onOpenGame("calc")}>
-                  🧮 Калькулятор
-                </button>
-              </div>
-              <div className="flex items-center justify-between mt-2 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-                <span>Блок Бласт: рекорд {records.block_blast_best}</span>
-                <span>Змейка: рекорд {records.snake_best}</span>
-              </div>
-            </Nested>
-          </div>
-        ) : null}
 
         <div style={{ height: 4 }} />
       </div>

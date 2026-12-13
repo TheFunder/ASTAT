@@ -11,7 +11,6 @@ pub enum PulseStage {
     #[default]
     Idle,
     RunningBaseline,
-    SwitchingToActive,
     RunningActive,
     Completed,
     Error(String),
@@ -189,30 +188,22 @@ async fn measure_ping_jitter_loss(
         "https://cp.cloudflare.com/generate_204"
     };
 
+    // Discard cold DNS/TLS handshake so keep-alive probes measure true RTT.
+    let _ = client.head(url).timeout(Duration::from_millis(1500)).send().await;
+
     let mut samples: Vec<u32> = Vec::with_capacity(PROBES);
     let mut losses = 0usize;
 
-    // Warm-up connection silently if HTTP
-    let _ = client.head(url).timeout(Duration::from_millis(1600)).send().await;
-
     for idx in 0..PROBES {
         let start = Instant::now();
-        let ok = match mode {
-            PulseProbeMode::DirectBaseline if is_ru => {
-                // Direct TCP RTT is immune to TLS session ticket jitter
-                tokio::time::timeout(Duration::from_millis(2000), TcpStream::connect("ya.ru:443"))
-                    .await
-                    .is_ok_and(|r| r.is_ok())
-            }
-            _ => match client
-                .head(url)
-                .timeout(Duration::from_millis(2000))
-                .send()
-                .await
-            {
-                Ok(resp) => resp.status().as_u16() < 500,
-                Err(_) => false,
-            },
+        let ok = match client
+            .head(url)
+            .timeout(Duration::from_millis(1500))
+            .send()
+            .await
+        {
+            Ok(resp) => resp.status().as_u16() < 500,
+            Err(_) => false,
         };
         if ok {
             samples.push(start.elapsed().as_millis().max(1) as u32);
@@ -220,7 +211,7 @@ async fn measure_ping_jitter_loss(
             losses += 1;
         }
         if idx + 1 < PROBES {
-            tokio::time::sleep(Duration::from_millis(90)).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
         }
     }
 
@@ -241,15 +232,17 @@ async fn measure_ping_jitter_loss(
     (Some(avg), jitter, loss_pct)
 }
 
-async fn download_once(client: &reqwest::Client, url: &str, max_dur: Duration) -> Option<f64> {
+async fn download_stream(client: &reqwest::Client, url: &str, max_dur: Duration) -> u64 {
     let start = Instant::now();
-    let mut resp = client.get(url).timeout(Duration::from_secs(4)).send().await.ok()?;
+    let Ok(mut resp) = client.get(url).timeout(Duration::from_millis(3200)).send().await else {
+        return 0;
+    };
     if !resp.status().is_success() {
-        return None;
+        return 0;
     }
     let mut total_bytes: u64 = 0;
-    const MAX_BYTES: u64 = 3 * 1024 * 1024;
-    while start.elapsed() < max_dur && total_bytes < MAX_BYTES {
+    const MAX_STREAM_BYTES: u64 = 50 * 1024 * 1024;
+    while start.elapsed() < max_dur && total_bytes < MAX_STREAM_BYTES {
         let remaining = max_dur.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             break;
@@ -259,12 +252,25 @@ async fn download_once(client: &reqwest::Client, url: &str, max_dur: Duration) -
             _ => break,
         }
     }
-    let secs = start.elapsed().as_secs_f64().max(0.08);
-    if total_bytes < 16_384 {
-        return None;
+    total_bytes
+}
+
+async fn download_parallel_mbps(client: &reqwest::Client, urls: &[&str], max_dur: Duration) -> Option<f64> {
+    for &url in urls {
+        let start = Instant::now();
+        let (b1, b2, b3) = tokio::join!(
+            download_stream(client, url, max_dur),
+            download_stream(client, url, max_dur),
+            download_stream(client, url, max_dur),
+        );
+        let total_bytes = b1 + b2 + b3;
+        if total_bytes >= 32_768 {
+            let secs = start.elapsed().as_secs_f64().max(0.10);
+            let mbps = (total_bytes as f64 * 8.0) / (secs * 1_000_000.0);
+            return Some((mbps * 10.0).round() / 10.0);
+        }
     }
-    let mbps = (total_bytes as f64 * 8.0) / (secs * 1_000_000.0);
-    Some((mbps * 10.0).round() / 10.0)
+    None
 }
 
 async fn measure_download_mbps(
@@ -272,48 +278,63 @@ async fn measure_download_mbps(
     mode: PulseProbeMode,
     is_ru: bool,
 ) -> Option<f64> {
-    let max_dur = Duration::from_millis(3400);
+    let max_dur = Duration::from_millis(2500);
     if mode == PulseProbeMode::DirectBaseline && is_ru {
-        if let Some(v) =
-            download_once(client, "https://mirror.yandex.ru/debian/ls-lR.gz", max_dur).await
-        {
-            return Some(v);
-        }
-        download_once(client, "https://speed.cloudflare.com/__down?bytes=3000000", max_dur).await
+        download_parallel_mbps(
+            client,
+            &[
+                "https://mirror.yandex.ru/debian/ls-lR.gz",
+                "https://speedtest.selectel.ru/10MB",
+                "https://speed.cloudflare.com/__down?bytes=10000000",
+            ],
+            max_dur,
+        )
+        .await
     } else {
-        if let Some(v) =
-            download_once(client, "https://speed.cloudflare.com/__down?bytes=3000000", max_dur).await
-        {
-            return Some(v);
-        }
-        download_once(client, "https://mirror.yandex.ru/debian/ls-lR.gz", max_dur).await
+        download_parallel_mbps(
+            client,
+            &[
+                "https://speed.cloudflare.com/__down?bytes=10000000",
+                "https://mirror.yandex.ru/debian/ls-lR.gz",
+            ],
+            max_dur,
+        )
+        .await
     }
 }
 
-async fn upload_once(client: &reqwest::Client, url: &str) -> Option<f64> {
-    const PAYLOAD_BYTES: usize = 512 * 1024;
-    let payload = vec![b'A'; PAYLOAD_BYTES];
-    let start = Instant::now();
-    let resp = client
+async fn upload_stream(client: &reqwest::Client, url: &str, payload: Vec<u8>) -> u64 {
+    let len = payload.len() as u64;
+    let Ok(resp) = client
         .post(url)
         .body(payload)
-        .timeout(Duration::from_millis(2800))
+        .timeout(Duration::from_millis(2500))
         .send()
         .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let secs = start.elapsed().as_secs_f64().max(0.05);
-    let mbps = (PAYLOAD_BYTES as f64 * 8.0) / (secs * 1_000_000.0);
-    Some((mbps * 10.0).round() / 10.0)
+    else {
+        return 0;
+    };
+    if resp.status().is_success() { len } else { 0 }
 }
 
 async fn measure_upload_mbps(client: &reqwest::Client) -> Option<f64> {
-    if let Some(v) = upload_once(client, "https://speed.cloudflare.com/__up").await {
-        return Some(v);
+    const PAYLOAD_BYTES: usize = 1024 * 1024;
+    for url in ["https://speed.cloudflare.com/__up", "https://httpbin.org/post"] {
+        let p1 = vec![b'A'; PAYLOAD_BYTES];
+        let p2 = vec![b'A'; PAYLOAD_BYTES];
+        let start = Instant::now();
+        let (b1, b2) = tokio::join!(
+            upload_stream(client, url, p1),
+            upload_stream(client, url, p2),
+        );
+        let total = b1 + b2;
+        if total > 0 {
+            let secs = start.elapsed().as_secs_f64().max(0.08);
+            let mbps = (total as f64 * 8.0) / (secs * 1_000_000.0);
+            return Some((mbps * 10.0).round() / 10.0);
+        }
     }
-    upload_once(client, "https://httpbin.org/post").await
+    None
 }
 
 async fn check_http_service(
@@ -392,9 +413,9 @@ async fn check_telegram_service(client: &reqwest::Client, mode: PulseProbeMode) 
 
 async fn check_all_services(client: &reqwest::Client, mode: PulseProbeMode) -> Vec<ServiceCheck> {
     let (r1, r2, r3, g1, g2, g3, g4) = tokio::join!(
-        check_http_service(client, "gosuslugi", "Госуслуги", "ru", "https://www.gosuslugi.ru/"),
-        check_http_service(client, "sber", "Сбербанк", "ru", "https://www.sberbank.ru/"),
+        check_http_service(client, "gosuslugi", "Госуслуги", "ru", "https://esia.gosuslugi.ru/"),
         check_http_service(client, "yandex", "Яндекс", "ru", "https://ya.ru/generate_204"),
+        check_http_service(client, "vk", "VK", "ru", "https://vk.com/"),
         check_http_service(client, "youtube", "YouTube", "global", "https://www.youtube.com/generate_204"),
         check_http_service(client, "discord", "Discord", "global", "https://discord.com/api/v10/gateway"),
         check_http_service(client, "github", "GitHub", "global", "https://api.github.com/"),
@@ -624,7 +645,7 @@ pub fn compute_pulse_verdict(
 
     if ru_in_ru {
         if ru_direct_ok {
-            findings.push("Сервисы РФ (банки и госсервисы) отвечают напрямую без задержек.".to_string());
+            findings.push("Сервисы РФ (Госуслуги, Яндекс, VK) отвечают напрямую без задержек.".to_string());
         } else {
             findings.push("Замечена деградация доступа к сервисам РФ — проверьте «Умный обход (Без РФ)».".to_string());
         }
@@ -790,8 +811,8 @@ mod tests {
             upload_mbps: Some(down * 0.6),
             services: vec![
                 mk_service("gosuslugi", "Госуслуги", "ru", ru_ok, ru_ok.then_some(25)),
-                mk_service("sber", "Сбербанк", "ru", ru_ok, ru_ok.then_some(22)),
                 mk_service("yandex", "Яндекс", "ru", ru_ok, ru_ok.then_some(18)),
+                mk_service("vk", "VK", "ru", ru_ok, ru_ok.then_some(22)),
                 mk_service("youtube", "YouTube", "global", global_ok, global_ok.then_some(48)),
                 mk_service("discord", "Discord", "global", global_ok, global_ok.then_some(52)),
                 mk_service("github", "GitHub", "global", global_ok, global_ok.then_some(55)),
@@ -809,6 +830,7 @@ mod tests {
         assert_eq!(verdict.grade, "Отлично");
         assert!(verdict.ru_direct_ok);
         assert_eq!(verdict.unlocked_services.len(), 4);
+        assert!(!active.services.iter().any(|s| s.id == "sber"));
         assert!(!verdict.hints.iter().any(|h| h.action_kind == "switch_node"));
     }
 
