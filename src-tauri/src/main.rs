@@ -1,9 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -22,6 +23,7 @@ struct AppState {
     core: Arc<CoreHandle>,
     quitting: Arc<AtomicBool>,
     sleeping: Arc<AtomicBool>,
+    sleep_gen: Arc<AtomicU64>,
 }
 
 #[derive(Serialize)]
@@ -136,16 +138,39 @@ fn win_toggle_maximize(window: WebviewWindow) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn suspend_webview(window: &WebviewWindow) {
+fn suspend_webview(
+    window: &WebviewWindow,
+    sleeping: Arc<AtomicBool>,
+    sleep_gen: Arc<AtomicU64>,
+    expected_gen: u64,
+) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
     use webview2_com::TrySuspendCompletedHandler;
     use windows_core::Interface;
 
-    let _ = window.with_webview(|wv| unsafe {
+    if !sleeping.load(Ordering::SeqCst) || sleep_gen.load(Ordering::SeqCst) != expected_gen {
+        return;
+    }
+
+    let _ = window.with_webview(move |wv| unsafe {
+        if !sleeping.load(Ordering::SeqCst) || sleep_gen.load(Ordering::SeqCst) != expected_gen {
+            return;
+        }
         let controller = wv.controller();
         if let Ok(core) = controller.CoreWebView2() {
             if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
-                let handler = TrySuspendCompletedHandler::create(Box::new(|_res, _suspended| Ok(())));
+                let core3_cb = core3.clone();
+                let sleeping_cb = Arc::clone(&sleeping);
+                let gen_cb = Arc::clone(&sleep_gen);
+                let handler = TrySuspendCompletedHandler::create(Box::new(move |_res, suspended| {
+                    if suspended
+                        && (!sleeping_cb.load(Ordering::SeqCst)
+                            || gen_cb.load(Ordering::SeqCst) != expected_gen)
+                    {
+                        let _ = core3_cb.Resume();
+                    }
+                    Ok(())
+                }));
                 let _ = core3.TrySuspend(&handler);
             }
         }
@@ -153,7 +178,13 @@ fn suspend_webview(window: &WebviewWindow) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn suspend_webview(_window: &WebviewWindow) {}
+fn suspend_webview(
+    _window: &WebviewWindow,
+    _sleeping: Arc<AtomicBool>,
+    _sleep_gen: Arc<AtomicU64>,
+    _expected_gen: u64,
+) {
+}
 
 #[cfg(target_os = "windows")]
 fn resume_webview(window: &WebviewWindow) {
@@ -175,14 +206,50 @@ fn resume_webview(_window: &WebviewWindow) {}
 
 #[cfg(target_os = "windows")]
 fn attach_process_failed_handler(window: &WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PROCESS_FAILED_KIND,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+    };
     use webview2_com::ProcessFailedEventHandler;
 
-    let _ = window.with_webview(|wv| unsafe {
+    let reload_history = Arc::new(Mutex::new(VecDeque::<Instant>::new()));
+    let _ = window.with_webview(move |wv| unsafe {
         let controller = wv.controller();
         if let Ok(core) = controller.CoreWebView2() {
-            let handler = ProcessFailedEventHandler::create(Box::new(|webview, _args| {
-                if let Some(wv) = webview {
-                    let _ = wv.Reload();
+            let history = Arc::clone(&reload_history);
+            let handler = ProcessFailedEventHandler::create(Box::new(move |webview, args| {
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+                if let Some(a) = args.as_ref() {
+                    let _ = a.ProcessFailedKind(&mut kind);
+                }
+                let is_render_failure = kind
+                    == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                    || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
+                    || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE;
+                if is_render_failure {
+                    let should_reload = {
+                        let mut guard = history.lock();
+                        let now = Instant::now();
+                        while guard
+                            .front()
+                            .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60))
+                        {
+                            guard.pop_front();
+                        }
+                        if guard.len() < 3 {
+                            guard.push_back(now);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_reload {
+                        if let Some(wv) = webview {
+                            let _ = wv.Reload();
+                        }
+                    }
                 }
                 Ok(())
             }));
@@ -196,14 +263,15 @@ fn attach_process_failed_handler(window: &WebviewWindow) {
 fn attach_process_failed_handler(_window: &WebviewWindow) {}
 
 fn suspend_render_and_webview(app: &AppHandle, window: &WebviewWindow) {
-    let sleeping_flag = if let Some(state) = app.try_state::<AppState>() {
+    let Some((sleeping_flag, sleep_gen, expected_gen)) = app.try_state::<AppState>().and_then(|state| {
         if state.sleeping.swap(true, Ordering::SeqCst) {
-            return;
+            return None;
         }
+        let gen = state.sleep_gen.fetch_add(1, Ordering::SeqCst) + 1;
         state.core.send(UiAction::SetUiSleeping(true));
-        Some(Arc::clone(&state.sleeping))
-    } else {
-        None
+        Some((Arc::clone(&state.sleeping), Arc::clone(&state.sleep_gen), gen))
+    }) else {
+        return;
     };
 
     let _ = window.emit("app://tray-sleep", true);
@@ -213,15 +281,20 @@ fn suspend_render_and_webview(app: &AppHandle, window: &WebviewWindow) {
         .name("astat-webview-sleep".into())
         .spawn(move || {
             std::thread::sleep(Duration::from_millis(220));
-            if let Some(ref flag) = sleeping_flag {
-                if !flag.load(Ordering::SeqCst) {
-                    return;
-                }
+            if !sleeping_flag.load(Ordering::SeqCst)
+                || sleep_gen.load(Ordering::SeqCst) != expected_gen
+            {
+                return;
             }
             let app_ui = app_clone.clone();
             let _ = app_clone.run_on_main_thread(move || {
+                if !sleeping_flag.load(Ordering::SeqCst)
+                    || sleep_gen.load(Ordering::SeqCst) != expected_gen
+                {
+                    return;
+                }
                 if let Some(win) = app_ui.get_webview_window("main") {
-                    suspend_webview(&win);
+                    suspend_webview(&win, sleeping_flag, sleep_gen, expected_gen);
                 }
             });
         })
@@ -232,6 +305,7 @@ fn wake_from_sleep(app: &AppHandle, window: &WebviewWindow) {
     let was_sleeping = app
         .try_state::<AppState>()
         .map(|state| {
+            state.sleep_gen.fetch_add(1, Ordering::SeqCst);
             let prev = state.sleeping.swap(false, Ordering::SeqCst);
             if prev {
                 state.core.send(UiAction::SetUiSleeping(false));
@@ -335,26 +409,28 @@ fn apply_window_effect(window: &WebviewWindow, _dark: bool) {
 
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        resume_webview(&window);
-        let _ = window.show();
         let _ = window.unminimize();
+        let _ = window.show();
         let _ = window.set_focus();
         wake_from_sleep(app, &window);
     }
 }
 
 fn graceful_quit(app: &AppHandle) {
+    let should_spawn = app
+        .try_state::<AppState>()
+        .map(|state| !state.quitting.swap(true, Ordering::SeqCst))
+        .unwrap_or(false);
+    if !should_spawn {
+        return;
+    }
     let app = app.clone();
     std::thread::spawn(move || {
-        let (core, quitting) = {
-            let state = app.state::<AppState>();
-            (Arc::clone(&state.core), Arc::clone(&state.quitting))
-        };
-        quitting.store(true, Ordering::SeqCst);
+        let core = Arc::clone(&app.state::<AppState>().core);
         core.send(UiAction::Shutdown);
         let start = Instant::now();
         while !core.shutdown_done.load(Ordering::SeqCst)
-            && start.elapsed() < Duration::from_millis(2200)
+            && start.elapsed() < Duration::from_millis(3500)
         {
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -372,6 +448,7 @@ fn main() {
         Some(guard) => guard,
         None => return,
     };
+    rc_core::win_sys::install_shutdown_handler();
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -408,11 +485,13 @@ fn main() {
 
             let quitting = Arc::new(AtomicBool::new(false));
             let sleeping = Arc::new(AtomicBool::new(false));
+            let sleep_gen = Arc::new(AtomicU64::new(0));
             let toggle_item_slot: Arc<Mutex<Option<MenuItem<Wry>>>> = Arc::new(Mutex::new(None));
             app.manage(AppState {
                 core: Arc::clone(&core),
                 quitting: Arc::clone(&quitting),
                 sleeping: Arc::clone(&sleeping),
+                sleep_gen: Arc::clone(&sleep_gen),
             });
 
             let handle = app.handle().clone();

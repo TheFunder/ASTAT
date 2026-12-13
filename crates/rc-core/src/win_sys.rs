@@ -7,7 +7,7 @@ static PROXY_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Synchronous TCP emergency teardown of Citrus TUN (`PATCH /configs` -> `tun.enable: false`
 /// and `DELETE /connections`) safe to run inside panic hooks, console control handlers, and exit paths.
 fn emergency_sync_disable_tun() {
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
 
@@ -22,26 +22,36 @@ fn emergency_sync_disable_tun() {
     );
     if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(180)) {
         let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
+        let _ = s.set_read_timeout(Some(Duration::from_millis(450)));
         let _ = s.write_all(req1.as_bytes());
         let _ = s.flush();
+        let mut ack = [0u8; 256];
+        let _ = s.read(&mut ack);
     }
     let req2 = format!(
         "DELETE /connections HTTP/1.1\r\nHost: {CLASH_API_ADDR}\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n\r\n"
     );
     if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) {
         let _ = s.set_write_timeout(Some(Duration::from_millis(150)));
+        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
         let _ = s.write_all(req2.as_bytes());
         let _ = s.flush();
+        let mut ack = [0u8; 128];
+        let _ = s.read(&mut ack);
     }
 }
 
-fn terminate_pid_if_alive(pid: u32) {
+fn terminate_pid_if_alive(pid: u32, expected_exe: &str) {
     if pid == 0 {
         return;
     }
     #[cfg(windows)]
     {
-        imp::terminate_pid(pid);
+        imp::terminate_pid(pid, expected_exe);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = expected_exe;
     }
 }
 
@@ -58,8 +68,8 @@ pub fn emergency_cleanup() {
     let zapret_pid = ZAPRET_PID.swap(0, Ordering::SeqCst);
     if citrus_pid != 0 || zapret_pid != 0 {
         std::thread::sleep(std::time::Duration::from_millis(100));
-        terminate_pid_if_alive(citrus_pid);
-        terminate_pid_if_alive(zapret_pid);
+        terminate_pid_if_alive(citrus_pid, "citrus.exe");
+        terminate_pid_if_alive(zapret_pid, "winws2.exe");
     }
 }
 
@@ -134,17 +144,21 @@ pub fn launch_update_installer(installer_path: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        use std::process::Command;
-        Command::new(&canon_file)
-            .args([
-                "/SP-",
-                "/SILENT",
-                "/CLOSEAPPLICATIONS",
-                "/RESTARTAPPLICATIONS",
-            ])
-            .spawn()
-            .map_err(|e| format!("Не удалось запустить установщик обновления: {e}"))?;
-        Ok(())
+        if is_elevated() {
+            use std::process::Command;
+            Command::new(&canon_file)
+                .args([
+                    "/SP-",
+                    "/SILENT",
+                    "/CLOSEAPPLICATIONS",
+                    "/RESTARTAPPLICATIONS",
+                ])
+                .spawn()
+                .map_err(|e| format!("Не удалось запустить установщик обновления: {e}"))?;
+            Ok(())
+        } else {
+            imp::launch_elevated_installer(&canon_file)
+        }
     }
     #[cfg(not(windows))]
     {
@@ -228,6 +242,22 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     }
 }
 
+/// Releases the held single-instance mutex so an elevated child process can acquire it cleanly.
+pub fn release_single_instance() {
+    #[cfg(windows)]
+    {
+        imp::release_single_instance();
+    }
+}
+
+/// Re-acquires the single-instance mutex if an elevated relaunch failed or was cancelled.
+pub fn reacquire_single_instance() {
+    #[cfg(windows)]
+    {
+        let _ = imp::acquire_single_instance(APP_DISPLAY_NAME);
+    }
+}
+
 /// Restores and brings the main window to foreground (e.g. from system tray).
 pub fn show_main_window() {
     #[cfg(windows)]
@@ -263,13 +293,8 @@ pub struct SingleInstanceGuard {
 #[cfg(windows)]
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        if self._raw != 0 {
-            unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(
-                    self._raw as windows_sys::Win32::Foundation::HANDLE,
-                );
-            }
-        }
+        release_single_instance();
+        self._raw = 0;
     }
 }
 
@@ -331,8 +356,12 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
 
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE,
+        LPARAM, LRESULT, WPARAM,
     };
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
@@ -344,6 +373,7 @@ mod imp {
         AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
@@ -351,12 +381,14 @@ mod imp {
     };
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
-        PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-        SetProcessWorkingSetSize, TerminateProcess,
+        PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW, SetProcessWorkingSetSize, TerminateProcess,
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, MSG,
+        RegisterClassW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, TranslateMessage,
+        WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
     };
 
     use super::SingleInstanceGuard;
@@ -550,6 +582,26 @@ mod imp {
         Ok(())
     }
 
+    pub fn launch_elevated_installer(path: &std::path::Path) -> Result<(), String> {
+        let verb = wide("runas");
+        let file = wide(&path.to_string_lossy());
+        let args = wide("/SP- /SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS");
+        let rc = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                args.as_ptr(),
+                null(),
+                SW_SHOW,
+            )
+        };
+        if (rc as isize) <= 32 {
+            return Err("Запуск установщика от имени администратора отклонён".to_string());
+        }
+        Ok(())
+    }
+
     pub fn focus_window_by_title(window_title: &str) {
         unsafe {
             let title = wide(window_title);
@@ -592,7 +644,10 @@ mod imp {
         }
     }
 
+    static SINGLE_INSTANCE_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
     pub fn acquire_single_instance(window_title: &str) -> Option<SingleInstanceGuard> {
+        release_single_instance();
         unsafe {
             let name = wide("Local\\RemontyashRelay_SingleInstance_v2");
             let handle = CreateMutexW(null(), 1, name.as_ptr());
@@ -604,9 +659,19 @@ mod imp {
                 focus_window_by_title(window_title);
                 return None;
             }
+            SINGLE_INSTANCE_HANDLE.store(handle as usize, Ordering::SeqCst);
             Some(SingleInstanceGuard {
                 _raw: handle as usize,
             })
+        }
+    }
+
+    pub fn release_single_instance() {
+        let raw = SINGLE_INSTANCE_HANDLE.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                CloseHandle(raw as HANDLE);
+            }
         }
     }
 
@@ -645,14 +710,23 @@ mod imp {
     const LEGACY_AUTOSTART_TASK_NAME: &str = "RemontyashRelayAutostart";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    pub fn terminate_pid(pid: u32) {
+    pub fn terminate_pid(pid: u32, expected_exe: &str) {
         if pid == 0 {
             return;
         }
+        let expected_suffix = format!("\\{}", expected_exe.to_ascii_lowercase());
         unsafe {
-            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if !h.is_null() {
-                let _ = TerminateProcess(h, 1);
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+                if ok != 0 {
+                    let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+                    if path.ends_with(&expected_suffix) {
+                        let _ = TerminateProcess(h, 1);
+                    }
+                }
                 CloseHandle(h);
             }
         }
@@ -714,10 +788,78 @@ mod imp {
         0
     }
 
+    unsafe extern "system" fn session_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_QUERYENDSESSION => {
+                super::emergency_cleanup();
+                1
+            }
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    super::emergency_cleanup();
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    static SESSION_WATCH_ONCE: Once = Once::new();
+
     pub fn install_console_ctrl_handler() {
         unsafe {
             let _ = SetConsoleCtrlHandler(Some(console_ctrl_cb), 1);
         }
+        SESSION_WATCH_ONCE.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("astat-session-watch".into())
+                .spawn(|| unsafe {
+                    let hinst = GetModuleHandleW(null());
+                    let cls = wide("ASTATSessionWatchClass");
+                    let wc = WNDCLASSW {
+                        style: 0,
+                        lpfnWndProc: Some(session_wnd_proc),
+                        cbClsExtra: 0,
+                        cbWndExtra: 0,
+                        hInstance: hinst,
+                        hIcon: null_mut(),
+                        hCursor: null_mut(),
+                        hbrBackground: null_mut(),
+                        lpszMenuName: null(),
+                        lpszClassName: cls.as_ptr(),
+                    };
+                    if RegisterClassW(&wc) == 0 {
+                        return;
+                    }
+                    let hwnd = CreateWindowExW(
+                        0,
+                        cls.as_ptr(),
+                        cls.as_ptr(),
+                        WS_OVERLAPPED,
+                        0,
+                        0,
+                        0,
+                        0,
+                        null_mut(),
+                        null_mut(),
+                        hinst,
+                        null(),
+                    );
+                    if hwnd.is_null() {
+                        return;
+                    }
+                    let mut msg: MSG = zeroed();
+                    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                });
+        });
     }
 
     pub fn is_autostart_enabled() -> bool {

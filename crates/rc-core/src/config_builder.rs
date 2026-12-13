@@ -18,7 +18,18 @@ pub fn build_citrus_config(
 ) -> (Value, HashMap<String, String>) {
     let mut proxies_json = Vec::new();
     let mut proxy_names = Vec::new();
-    let mut used_names = HashSet::new();
+    let mut used_names_lower: HashSet<String> = [
+        "proxy",
+        "direct",
+        "reject",
+        "reject-drop",
+        "pass",
+        "compatible",
+        "global",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     let mut id_to_name = HashMap::new();
 
     // Selected node first, followed by remaining nodes so PROXY select group has the full list.
@@ -48,7 +59,7 @@ pub fn build_citrus_config(
         };
         let mut candidate = base_name.clone();
         let mut suffix = 2usize;
-        while !used_names.insert(candidate.clone()) {
+        while !used_names_lower.insert(candidate.to_ascii_lowercase()) {
             candidate = format!("{base_name} #{suffix}");
             suffix += 1;
         }
@@ -81,6 +92,16 @@ pub fn build_citrus_config(
             rules.push(Value::String("GEOIP,RU,PROXY".to_string()));
             rules.push(Value::String("MATCH,DIRECT".to_string()));
         }
+    }
+
+    let mut nameserver_policy = Map::new();
+    nameserver_policy.insert("*.lan".to_string(), json!("system"));
+    nameserver_policy.insert("*.local".to_string(), json!("system"));
+    if routing == RoutingMode::AllExceptRu {
+        nameserver_policy.insert(
+            "geosite:category-ru".to_string(),
+            json!(["77.88.8.8", "77.88.8.1"]),
+        );
     }
 
     let cfg = json!({
@@ -126,28 +147,27 @@ pub fn build_citrus_config(
                 "ntp.*.com"
             ],
             "proxy-server-nameserver": [
-                "77.88.8.8",
-                "1.1.1.1"
+                "https://1.1.1.1/dns-query",
+                "https://9.9.9.9/dns-query",
+                "tls://1.1.1.1:853"
             ],
             "default-nameserver": [
-                "77.88.8.8",
-                "1.1.1.1"
+                "1.1.1.1",
+                "9.9.9.9"
             ],
             "nameserver": [
                 "https://dns.quad9.net/dns-query",
                 "https://1.1.1.1/dns-query"
             ],
-            "nameserver-policy": {
-                "geosite:category-ru": [
-                    "77.88.8.8",
-                    "77.88.8.1"
-                ]
-            }
+            "nameserver-policy": nameserver_policy
         },
         "tun": {
             "enable": tun_enable,
             "device": "ASTAT",
             "stack": "gvisor",
+            "inet6-address": [
+                "fdfe:dcba:9876::1/126"
+            ],
             "auto-route": true,
             "auto-detect-interface": true,
             "strict-route": true,
@@ -170,15 +190,88 @@ pub fn build_citrus_config(
     (cfg, id_to_name)
 }
 
+fn is_allowed_raw_proxy_key(key: &str) -> bool {
+    matches!(
+        key,
+        "type"
+            | "server"
+            | "port"
+            | "udp"
+            | "uuid"
+            | "password"
+            | "cipher"
+            | "flow"
+            | "network"
+            | "tls"
+            | "servername"
+            | "sni"
+            | "alpn"
+            | "client-fingerprint"
+            | "skip-cert-verify"
+            | "fingerprint"
+            | "packet-encoding"
+            | "reality-opts"
+            | "ws-opts"
+            | "grpc-opts"
+            | "h2-opts"
+            | "http-opts"
+            | "xhttp-opts"
+            | "ports"
+            | "mport"
+            | "up"
+            | "down"
+            | "obfs"
+            | "obfs-password"
+            | "obfs-min-packet-size"
+            | "obfs-max-packet-size"
+            | "auth-str"
+            | "hop-interval"
+            | "congestion-controller"
+            | "udp-relay-mode"
+            | "reduce-rtt"
+            | "disable-sni"
+            | "heartbeat-interval"
+            | "request-timeout"
+            | "max-udp-relay-packet-size"
+            | "fast-open"
+            | "ip"
+            | "ipv6"
+            | "private-key"
+            | "public-key"
+            | "pre-shared-key"
+            | "reserved"
+            | "mtu"
+            | "peers"
+            | "remote-dns-resolve"
+            | "dns"
+            | "username"
+            | "idle-session-check-interval"
+            | "idle-session-timeout"
+            | "min-idle-session"
+            | "udp-over-tcp"
+            | "udp-over-tcp-version"
+            | "encryption"
+            | "header"
+            | "headers"
+            | "path"
+            | "host"
+            | "mode"
+    )
+}
+
 pub fn node_to_citrus_proxy(node: &ServerNode) -> Value {
     node_to_citrus_proxy_named(node, &node.name)
 }
 
 pub fn node_to_citrus_proxy_named(node: &ServerNode, unique_name: &str) -> Value {
     if let Some(Value::Object(raw_map)) = &node.raw_proxy_config {
-        let mut cloned = raw_map.clone();
+        let mut cloned = Map::new();
+        for (k, v) in raw_map {
+            if is_allowed_raw_proxy_key(k) {
+                cloned.insert(k.clone(), v.clone());
+            }
+        }
         cloned.insert("name".into(), json!(unique_name));
-        cloned.remove("tag");
         if !cloned.contains_key("udp") {
             cloned.insert("udp".into(), json!(true));
         }
@@ -421,7 +514,7 @@ pub fn node_to_citrus_proxy_named(node: &ServerNode, unique_name: &str) -> Value
 
     if let Some(extra) = &node.extra_params {
         for (k, v) in extra {
-            if k != "name" && k != "tag" && !m.contains_key(k) {
+            if is_allowed_raw_proxy_key(k) && !m.contains_key(k) {
                 m.insert(k.clone(), v.clone());
             }
         }
@@ -505,12 +598,43 @@ mod tests {
             "obfs": "gecko",
             "obfs-password": "gp",
             "obfs-min-packet-size": 120,
-            "custom-mikan-opt": "preserved"
+            "dialer-proxy": "DIRECT",
+            "interface-name": "Ethernet",
+            "routing-mark": 123,
+            "plugin": "evil",
+            "ca-str": "-----BEGIN CERT-----"
         }));
         let (cfg, id_map) = build_citrus_config(&node, std::slice::from_ref(&node), ConnectionMode::VpnTun, RoutingMode::AllExceptRu);
-        assert_eq!(cfg["proxies"][0]["custom-mikan-opt"], "preserved");
+        assert_eq!(cfg["proxies"][0]["obfs"], "gecko");
         assert_eq!(cfg["proxies"][0]["obfs-min-packet-size"], 120);
+        assert!(cfg["proxies"][0].get("dialer-proxy").is_none());
+        assert!(cfg["proxies"][0].get("interface-name").is_none());
+        assert!(cfg["proxies"][0].get("routing-mark").is_none());
+        assert!(cfg["proxies"][0].get("plugin").is_none());
+        assert!(cfg["proxies"][0].get("ca-str").is_none());
         assert_eq!(cfg["proxies"][0]["udp"], true);
+        assert_eq!(cfg["tun"]["inet6-address"], json!(["fdfe:dcba:9876::1/126"]));
         assert_eq!(id_map.get(&node.id).map(String::as_str), Some("Gecko"));
+    }
+
+    #[test]
+    fn renames_reserved_proxy_names_and_scopes_dns_policy() {
+        let mut p1 = parse_uri("ss://aes-256-gcm:pw@1.1.1.1:8388#PROXY", "G").unwrap();
+        p1.name = "PROXY".to_string();
+        let mut p2 = parse_uri("ss://aes-256-gcm:pw@2.2.2.2:8388#direct", "G").unwrap();
+        p2.name = "direct".to_string();
+
+        let (cfg_global, ids_global) = build_citrus_config(&p1, &[p1.clone(), p2.clone()], ConnectionMode::VpnTun, RoutingMode::Global);
+        assert_eq!(ids_global.get(&p1.id).map(String::as_str), Some("PROXY #2"));
+        assert_eq!(ids_global.get(&p2.id).map(String::as_str), Some("direct #2"));
+        assert!(cfg_global["dns"]["nameserver-policy"].get("geosite:category-ru").is_none());
+        assert_eq!(cfg_global["dns"]["nameserver-policy"]["*.lan"], "system");
+        assert_eq!(cfg_global["dns"]["nameserver-policy"]["*.local"], "system");
+
+        let (cfg_all, _) = build_citrus_config(&p1, &[p1.clone()], ConnectionMode::VpnTun, RoutingMode::AllExceptRu);
+        assert!(cfg_all["dns"]["nameserver-policy"].get("geosite:category-ru").is_some());
+
+        let (cfg_ru, _) = build_citrus_config(&p1, std::slice::from_ref(&p1), ConnectionMode::VpnTun, RoutingMode::OnlyRu);
+        assert!(cfg_ru["dns"]["nameserver-policy"].get("geosite:category-ru").is_none());
     }
 }

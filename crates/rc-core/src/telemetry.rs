@@ -289,6 +289,18 @@ pub async fn select_citrus_proxy(
     Ok(())
 }
 
+/// Closes all active connections in Citrus (`DELETE /connections`) so long-lived streams
+/// immediately rebind after a proxy switch or failover.
+pub async fn close_citrus_connections(client: &reqwest::Client, api_addr: &str) {
+    let conn_url = format!("http://{api_addr}/connections");
+    let _ = client
+        .delete(&conn_url)
+        .bearer_auth(crate::clash_api_secret())
+        .timeout(Duration::from_millis(600))
+        .send()
+        .await;
+}
+
 /// Gracefully disables TUN via `PATCH /configs` and closes active connections
 /// before stopping `citrus.exe`, preventing orphan Wintun adapters on Windows.
 pub async fn graceful_disable_tun(client: &reqwest::Client, api_addr: &str) {
@@ -300,13 +312,12 @@ pub async fn graceful_disable_tun(client: &reqwest::Client, api_addr: &str) {
         .timeout(Duration::from_millis(1200))
         .send()
         .await;
-    let conn_url = format!("http://{api_addr}/connections");
-    let _ = client
-        .delete(&conn_url)
-        .bearer_auth(crate::clash_api_secret())
-        .timeout(Duration::from_millis(600))
-        .send()
-        .await;
+    close_citrus_connections(client, api_addr).await;
+}
+
+fn is_allowed_release_asset_url(url: &str) -> bool {
+    let prefix = format!("https://github.com/{GITHUB_REPO}/releases/download/");
+    url.starts_with(&prefix) && !url.contains("..")
 }
 
 #[derive(Deserialize)]
@@ -372,7 +383,10 @@ pub async fn check_github_updates(client: &reqwest::Client) -> Result<UpdateInfo
     let asset_url = rel
         .assets
         .into_iter()
-        .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        .find(|a| {
+            a.name.to_ascii_lowercase().ends_with(".exe")
+                && is_allowed_release_asset_url(&a.browser_download_url)
+        })
         .map(|a| a.browser_download_url);
 
     Ok(UpdateInfo {
@@ -412,6 +426,10 @@ pub async fn download_update_installer<F>(
 where
     F: FnMut(u64, u64),
 {
+    if !is_allowed_release_asset_url(url) {
+        return Err("Недопустимый источник загрузки установщика обновления.".to_string());
+    }
+
     let updates_dir = paths::runtime_dir().join("updates");
     tokio::fs::create_dir_all(&updates_dir)
         .await
@@ -427,8 +445,10 @@ where
     // Reuse cached verified download if already downloaded for this tag
     if let Ok(meta) = tokio::fs::metadata(&final_path).await {
         if meta.len() > 1_000_000 {
-            if let Ok(hdr) = tokio::fs::read(&final_path).await {
-                if hdr.starts_with(b"MZ") {
+            if let Ok(mut f) = tokio::fs::File::open(&final_path).await {
+                use tokio::io::AsyncReadExt;
+                let mut hdr = [0u8; 2];
+                if f.read_exact(&mut hdr).await.is_ok() && &hdr == b"MZ" {
                     on_progress(meta.len(), meta.len());
                     return Ok(final_path);
                 }
@@ -459,17 +479,24 @@ where
     let mut last_emit = Instant::now();
     let mut header_ok = false;
 
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|_| "Обрыв загрузки установщика обновления.".to_string())?
-    {
+    loop {
+        let chunk = match resp.chunk().await {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(_) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err("Обрыв загрузки установщика обновления.".to_string());
+            }
+        };
         if downloaded == 0 {
             header_ok = chunk.len() >= 2 && &chunk[..2] == b"MZ";
         }
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| format!("Ошибка записи установщика: {e}"))?;
+        if let Err(e) = file.write_all(&chunk).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(format!("Ошибка записи установщика: {e}"));
+        }
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if last_emit.elapsed() >= Duration::from_millis(120) {
             on_progress(downloaded, total.max(downloaded));
@@ -477,12 +504,14 @@ where
         }
     }
 
-    file.flush()
-        .await
-        .map_err(|e| format!("Ошибка сохранения установщика: {e}"))?;
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(format!("Ошибка сохранения установщика: {e}"));
+    }
     drop(file);
 
-    if !header_ok || downloaded < 1_000_000 {
+    if !header_ok || downloaded < 1_000_000 || (total > 0 && downloaded != total) {
         let _ = tokio::fs::remove_file(&part_path).await;
         return Err("Скачанный файл обновления повреждён или неполный.".to_string());
     }
@@ -554,19 +583,23 @@ mod tests {
     }
 
     #[test]
-    fn parses_semver_and_matches_old_and_new_release_assets() {
-        assert!(parse_semver("v2.1.2") > parse_semver("2.1.1"));
+    fn parses_semver_and_validates_release_asset_urls() {
+        assert!(parse_semver("v3.0.3") > parse_semver("3.0.2"));
         assert_eq!(parse_semver("v2.1.2-hotfix"), (2, 1, 2));
-        let assets = [GhAsset {
-                name: "RemontyashRelay-2.1.1-Setup-windows-x64.exe".into(),
-                browser_download_url: "https://example.invalid/old.exe".into(),
-            },
-            GhAsset {
-                name: "ASTAT-2.1.2-Setup-windows-x64.exe".into(),
-                browser_download_url: "https://example.invalid/new.exe".into(),
-            }];
-        assert!(assets
-            .iter()
-            .all(|a| a.name.to_ascii_lowercase().ends_with(".exe")));
+        assert!(is_allowed_release_asset_url(
+            "https://github.com/TheFunder/Remontyash-Relay/releases/download/v3.0.3/ASTAT-3.0.3-Setup-windows-x64.exe"
+        ));
+        assert!(!is_allowed_release_asset_url(
+            "http://github.com/TheFunder/Remontyash-Relay/releases/download/v3.0.3/setup.exe"
+        ));
+        assert!(!is_allowed_release_asset_url(
+            "https://github.com/Evil/Repo/releases/download/v3.0.3/setup.exe"
+        ));
+        assert!(!is_allowed_release_asset_url(
+            "https://attacker.invalid/setup.exe"
+        ));
+        assert!(!is_allowed_release_asset_url(
+            "https://github.com/TheFunder/Remontyash-Relay/releases/download/../evil.exe"
+        ));
     }
 }

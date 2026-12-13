@@ -261,6 +261,7 @@ impl ProcessRunner {
                 Ok(None) => return true,
                 Ok(Some(_)) | Err(_) => {
                     self.citrus = None;
+                    crate::win_sys::set_tracked_citrus_pid(0);
                 }
             }
         }
@@ -273,6 +274,7 @@ impl ProcessRunner {
                 Ok(None) => return true,
                 Ok(Some(_)) | Err(_) => {
                     self.zapret = None;
+                    crate::win_sys::set_tracked_zapret_pid(0);
                 }
             }
         }

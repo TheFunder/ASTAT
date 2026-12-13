@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { CONNECTION_MODES } from "../types";
 import type { AppTrafficRow } from "../types";
 import type { PageProps } from "./types";
@@ -15,35 +15,40 @@ import {
 
 const MAX_RATE = 20 * 1024 * 1024;
 
-function useSmoothNumber(target: number, rate = 9.5): number {
+function useSmoothNumber(target: number, rate = 9.5, paused = false): number {
   const [value, setValue] = useState(target);
   const valueRef = useRef(target);
-  const targetRef = useRef(target);
-  targetRef.current = target;
 
   useEffect(() => {
-    let raf = 0;
+    if (paused) {
+      valueRef.current = target;
+      setValue(target);
+      return;
+    }
+    if (Math.abs(target - valueRef.current) <= 0.5) {
+      if (valueRef.current !== target) {
+        valueRef.current = target;
+        setValue(target);
+      }
+      return;
+    }
     let last = performance.now();
-    const loop = (now: number) => {
-      const dt = Math.min((now - last) / 1000, 0.05);
+    const id = window.setInterval(() => {
+      const now = performance.now();
+      const dt = Math.min((now - last) / 1000, 0.15);
       last = now;
-      if (document.documentElement.classList.contains("tray-sleeping")) return;
-      const goal = targetRef.current;
-      const diff = goal - valueRef.current;
-      if (Math.abs(diff) > 0.5) {
+      const diff = target - valueRef.current;
+      if (Math.abs(diff) <= 0.5) {
+        valueRef.current = target;
+        setValue(target);
+        window.clearInterval(id);
+      } else {
         valueRef.current += diff * (1 - Math.exp(-dt * rate));
         setValue(valueRef.current);
-        raf = requestAnimationFrame(loop);
-      } else if (valueRef.current !== goal) {
-        valueRef.current = goal;
-        setValue(goal);
       }
-    };
-    if (!document.documentElement.classList.contains("tray-sleeping")) {
-      raf = requestAnimationFrame(loop);
-    }
-    return () => cancelAnimationFrame(raf);
-  }, [target, rate]);
+    }, 90);
+    return () => window.clearInterval(id);
+  }, [target, rate, paused]);
 
   return value;
 }
@@ -89,7 +94,6 @@ function RateStat({
 
 function TrafficRow({ row, maxBytes }: { row: AppTrafficRow; maxBytes: number }) {
   const total = row.down_bytes + row.up_bytes;
-  const smoothTotal = useSmoothNumber(total, 10);
   const name = displayProcessName(row.process_name);
 
   return (
@@ -111,7 +115,7 @@ function TrafficRow({ row, maxBytes }: { row: AppTrafficRow; maxBytes: number })
           className="ml-auto shrink-0 font-mono text-[12.5px] tabular-nums"
           style={{ color: "var(--text-2)" }}
         >
-          {formatBytes(smoothTotal)}
+          {formatBytes(total)}
         </span>
       </div>
       <div className="mt-2">
@@ -124,10 +128,10 @@ function TrafficRow({ row, maxBytes }: { row: AppTrafficRow; maxBytes: number })
 export function TrafficPage({ snapshot, act, navigate, paused = false }: PageProps & { paused?: boolean }) {
   const now = useTicker(1000, !paused && snapshot.connection === "Connected");
   const settings = snapshot.settings;
-  const down = useSmoothNumber(snapshot.download_bps);
-  const up = useSmoothNumber(snapshot.upload_bps);
+  const down = useSmoothNumber(snapshot.download_bps, 9.5, paused);
+  const up = useSmoothNumber(snapshot.upload_bps, 9.5, paused);
   const sessionTotal = snapshot.session_down + snapshot.session_up;
-  const sessionSmooth = useSmoothNumber(sessionTotal);
+  const sessionSmooth = useSmoothNumber(sessionTotal, 9.5, paused);
 
   const connected = snapshot.connection === "Connected";
   const connecting = snapshot.connection === "Connecting";
@@ -149,11 +153,15 @@ export function TrafficPage({ snapshot, act, navigate, paused = false }: PagePro
     CONNECTION_MODES.find((mode) => mode.id === settings.connection_mode)?.label ??
     settings.connection_mode;
 
-  const rows = [...snapshot.app_traffic].sort(
-    (a, b) =>
-      b.down_bytes + b.up_bytes - (a.down_bytes + a.up_bytes) ||
-      b.active_connections - a.active_connections ||
-      a.process_name.localeCompare(b.process_name),
+  const rows = useMemo(
+    () =>
+      [...snapshot.app_traffic].sort(
+        (a, b) =>
+          b.down_bytes + b.up_bytes - (a.down_bytes + a.up_bytes) ||
+          b.active_connections - a.active_connections ||
+          a.process_name.localeCompare(b.process_name),
+      ),
+    [snapshot.app_traffic],
   );
 
   const topBytes = rows.reduce(

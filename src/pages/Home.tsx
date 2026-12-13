@@ -19,32 +19,40 @@ function connectionLabel(connection: UiSnapshot["connection"], mode: AppSettings
   return connection.Error;
 }
 
-function useSmoothNumber(target: number, rate = 8.5): number {
+function useSmoothNumber(target: number, rate = 8.5, paused = false): number {
   const [value, setValue] = useState(target);
   const valueRef = useRef(target);
 
   useEffect(() => {
-    let raf = 0;
-    let last = performance.now();
-    const loop = (now: number) => {
-      if (document.documentElement.classList.contains("tray-sleeping")) return;
-      const dt = Math.min((now - last) / 1000, 0.05);
-      last = now;
-      const goal = target;
-      if (Math.abs(goal - valueRef.current) > 0.5) {
-        valueRef.current += (goal - valueRef.current) * (1 - Math.exp(-dt * rate));
-        setValue(valueRef.current);
-        raf = requestAnimationFrame(loop);
-      } else if (valueRef.current !== goal) {
-        valueRef.current = goal;
-        setValue(goal);
-      }
-    };
-    if (!document.documentElement.classList.contains("tray-sleeping")) {
-      raf = requestAnimationFrame(loop);
+    if (paused) {
+      valueRef.current = target;
+      setValue(target);
+      return;
     }
-    return () => cancelAnimationFrame(raf);
-  }, [target, rate]);
+    if (Math.abs(target - valueRef.current) <= 0.5) {
+      if (valueRef.current !== target) {
+        valueRef.current = target;
+        setValue(target);
+      }
+      return;
+    }
+    let last = performance.now();
+    const id = window.setInterval(() => {
+      const now = performance.now();
+      const dt = Math.min((now - last) / 1000, 0.15);
+      last = now;
+      const diff = target - valueRef.current;
+      if (Math.abs(diff) <= 0.5) {
+        valueRef.current = target;
+        setValue(target);
+        window.clearInterval(id);
+      } else {
+        valueRef.current += diff * (1 - Math.exp(-dt * rate));
+        setValue(valueRef.current);
+      }
+    }, 90);
+    return () => window.clearInterval(id);
+  }, [target, rate, paused]);
 
   return value;
 }
@@ -83,9 +91,9 @@ export function HomePage({
   const selected = activeNode;
   const delay = selected?.delay_ms ?? null;
 
-  const down = useSmoothNumber(snapshot.download_bps);
-  const up = useSmoothNumber(snapshot.upload_bps);
-  const ping = useSmoothNumber(delay ?? 0, 14);
+  const down = useSmoothNumber(snapshot.download_bps, 8.5, paused);
+  const up = useSmoothNumber(snapshot.upload_bps, 8.5, paused);
+  const ping = useSmoothNumber(delay ?? 0, 14, paused);
 
   const tunOn = settings.connection_mode === "VpnTun";
   const smartOn = settings.routing_mode === "AllExceptRu";

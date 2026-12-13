@@ -191,50 +191,47 @@ pub async fn fetch_subscription_nodes(
         return Err("URL подписки пуст".to_string());
     }
 
-    let body = if url.starts_with("http://") || url.starts_with("https://") {
-        // The selected mask is always tried first. Generic fallbacks are only used by the Native
-        // preset; an explicit mask is never silently replaced by another identity.
-        let native = user_agent == crate::ua::UA_PRESETS[0].user_agent;
-        let mikan_hdrs = native || user_agent.to_ascii_lowercase().starts_with("kabosu/");
-        let mut attempts: Vec<(&str, bool)> = vec![(user_agent, mikan_hdrs)];
-        if native {
-            attempts.push(("clash-verge/v2.2.3", false));
-            attempts.push(("v2rayN/6.45", false));
-        }
-        let mut last_err: Option<String> = None;
-        for (ua, mikan_hdrs) in attempts.iter().copied() {
-            match fetch_url_with_ua(client, url, ua, mikan_hdrs).await {
-                Ok((headers, text)) => {
-                    if let Some(res) = build_fetch_result(&headers, &text, &sub.name) {
-                        return Ok(res);
-                    }
-                    last_err = Some("Подписка загружена, но валидные узлы не найдены".to_string());
+    let is_http = url
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if !is_http {
+        return Err("Ссылка подписки должна начинаться с http:// или https://".to_string());
+    }
+
+    // The selected mask is always tried first. Generic fallbacks are only used by the Native
+    // preset; an explicit mask is never silently replaced by another identity.
+    let native = user_agent == crate::ua::UA_PRESETS[0].user_agent;
+    let mikan_hdrs = native || user_agent.to_ascii_lowercase().starts_with("kabosu/");
+    let mut attempts: Vec<(&str, bool)> = vec![(user_agent, mikan_hdrs)];
+    if native {
+        attempts.push(("clash-verge/v2.2.3", false));
+        attempts.push(("v2rayN/6.45", false));
+    }
+    let mut last_err: Option<String> = None;
+    for (ua, mikan_hdrs) in attempts.iter().copied() {
+        match fetch_url_with_ua(client, url, ua, mikan_hdrs).await {
+            Ok((headers, text)) => {
+                if let Some(res) = build_fetch_result(&headers, &text, &sub.name) {
+                    return Ok(res);
                 }
-                Err(e) => {
-                    last_err = Some(e);
-                    // Only retry alternate User-Agents on HTTP rejection/empty payload, not DNS/TCP timeouts.
-                    if last_err
-                        .as_deref()
-                        .is_some_and(|m| m.contains("тайм-аут") || m.contains("DNS") || m.contains("TLS"))
-                    {
-                        break;
-                    }
+                last_err = Some("Подписка загружена, но валидные узлы не найдены".to_string());
+            }
+            Err(e) => {
+                last_err = Some(e);
+                // Only retry alternate User-Agents on HTTP rejection/empty payload, not DNS/TCP timeouts.
+                if last_err
+                    .as_deref()
+                    .is_some_and(|m| m.contains("тайм-аут") || m.contains("DNS") || m.contains("TLS"))
+                {
+                    break;
                 }
             }
         }
-        return Err(last_err.unwrap_or_else(|| "Не удалось загрузить подписку".to_string()));
-    } else {
-        fs::read_to_string(url).map_err(|_| "Локальный файл подписки не найден".to_string())?
-    };
-
-    let parsed = parse_subscription_payload(&body, &sub.name);
-    if parsed.is_empty() {
-        return Err("Подписка загружена, но валидные узлы не найдены".to_string());
     }
-    Ok(SubscriptionFetchResult {
-        nodes: parsed,
-        ..Default::default()
-    })
+    Err(last_err.unwrap_or_else(|| "Не удалось загрузить подписку".to_string()))
 }
 
 fn parse_subscription_userinfo(raw: &str) -> (Option<u64>, Option<u64>, Option<i64>) {
@@ -538,15 +535,21 @@ fn flush_yaml_item(
     }
 }
 
+const MAX_YAML_SCALAR_DEPTH: usize = 8;
+
 fn parse_yaml_scalar(raw: &str) -> Value {
+    parse_yaml_scalar_depth(raw, 0)
+}
+
+fn parse_yaml_scalar_depth(raw: &str, depth: usize) -> Value {
     let clean = raw.trim();
-    if clean.starts_with('[') && clean.ends_with(']') && clean.len() >= 2 {
+    if depth < MAX_YAML_SCALAR_DEPTH && clean.starts_with('[') && clean.ends_with(']') && clean.len() >= 2 {
         let inner = &clean[1..clean.len() - 1];
         let items: Vec<Value> = inner
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(parse_yaml_scalar)
+            .map(|s| parse_yaml_scalar_depth(s, depth + 1))
             .collect();
         return Value::Array(items);
     }
@@ -1459,6 +1462,9 @@ fn parse_tuic_uri(raw: &str, group: &str) -> Option<ServerNode> {
     let url = Url::parse(raw).ok()?;
     let server = url.host_str()?.trim_matches(['[', ']']).to_string();
     let port = url.port().unwrap_or(443);
+    if !is_valid_server_host(&server) || port == 0 {
+        return None;
+    }
     let uuid = percent_decode_str(url.username());
     if uuid.is_empty() {
         return None;
@@ -1533,6 +1539,9 @@ fn parse_wireguard_uri(raw: &str, group: &str) -> Option<ServerNode> {
     let url = Url::parse(&normalized).ok()?;
     let server = url.host_str()?.trim_matches(['[', ']']).to_string();
     let port = url.port().unwrap_or(51820);
+    if !is_valid_server_host(&server) || port == 0 {
+        return None;
+    }
     let priv_k = percent_decode_str(url.username());
     if priv_k.is_empty() {
         return None;
@@ -1610,6 +1619,9 @@ fn parse_anytls_uri(raw: &str, group: &str) -> Option<ServerNode> {
     let url = Url::parse(raw).ok()?;
     let server = url.host_str()?.trim_matches(['[', ']']).to_string();
     let port = url.port().unwrap_or(443);
+    if !is_valid_server_host(&server) || port == 0 {
+        return None;
+    }
     let password = percent_decode_str(url.username());
     if password.is_empty() {
         return None;
@@ -1664,6 +1676,9 @@ fn parse_socks_uri(raw: &str, group: &str) -> Option<ServerNode> {
     let url = Url::parse(raw).ok()?;
     let server = url.host_str()?.trim_matches(['[', ']']).to_string();
     let port = url.port().unwrap_or(1080);
+    if !is_valid_server_host(&server) || port == 0 {
+        return None;
+    }
     let username = (!url.username().is_empty()).then(|| percent_decode_str(url.username()));
     let password = url.password().map(percent_decode_str).unwrap_or_default();
     let raw_name = decode_fragment(&url).unwrap_or_else(|| format!("{server}:{port}"));
@@ -1710,6 +1725,9 @@ fn parse_http_proxy_uri(raw: &str, group: &str) -> Option<ServerNode> {
     let server = url.host_str()?.trim_matches(['[', ']']).to_string();
     let is_https = url.scheme().eq_ignore_ascii_case("https");
     let port = url.port().unwrap_or(if is_https { 443 } else { 8080 });
+    if !is_valid_server_host(&server) || port == 0 {
+        return None;
+    }
     let username = (!url.username().is_empty()).then(|| percent_decode_str(url.username()));
     let password = url.password().map(percent_decode_str).unwrap_or_default();
     let raw_name = decode_fragment(&url).unwrap_or_else(|| format!("{server}:{port}"));
@@ -2136,5 +2154,47 @@ proxy-groups:
         assert_eq!(parsed.settings.seen_announcement_id.as_deref(), Some("v2.1.2"));
         assert!(parsed.settings.rgb_accent_enabled);
         assert!(parsed.settings.telegram_dpi_enabled);
+    }
+
+    #[tokio::test]
+    async fn rejects_yaml_bracket_recursion_bomb_and_local_unc_paths() {
+        let bomb = format!(
+            "proxies:\n  - name: test\n    server: ex.com\n    port: 443\n    type: vless\n    uuid: 11111111-2222-3333-4444-555555555555\n    alpn: {}h2{}",
+            "[".repeat(2000),
+            "]".repeat(2000)
+        );
+        let _ = parse_subscription_payload(&bomb, "Bomb");
+
+        let client = reqwest::Client::new();
+        let unc = Subscription {
+            id: "s-unc".into(),
+            name: "UNC".into(),
+            url: r"\\evil-host\share\sub.txt".into(),
+            updated_at: None,
+            node_count: 0,
+            last_error: None,
+            is_mikan_panel: false,
+            mikan_conn: None,
+            update_interval_hours: None,
+            used_bytes: None,
+            total_bytes: None,
+            expire_ts: None,
+            web_page_url: None,
+            ua_preset: None,
+            ua_custom: None,
+        };
+        assert!(fetch_subscription_nodes(&client, &unc, "Native").await.is_err());
+
+        let local = Subscription {
+            url: r"C:\Windows\win.ini".into(),
+            ..unc
+        };
+        assert!(fetch_subscription_nodes(&client, &local, "Native").await.is_err());
+
+        assert!(parse_uri("tuic://11111111-2222-3333-4444-555555555555:pw@ex.com:0#Bad", "G").is_none());
+        assert!(parse_uri("wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@ex.com:0#Bad", "G").is_none());
+        assert!(parse_uri("anytls://pw@ex.com:0#Bad", "G").is_none());
+        assert!(parse_uri("socks5://user:pw@ex.com:0#Bad", "G").is_none());
+        assert!(parse_uri("http://user:pw@ex.com:0#Bad", "G").is_none());
     }
 }

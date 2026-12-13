@@ -1,5 +1,16 @@
 # Changelog — ASTAT (Windows)
 
+## [3.0.3] — 2026-12-13 • Element 85 `[At]`
+
+### Сетевое ядро, TUN и завершение сессии
+- Закрыта утечка IPv6/IPv6 DNS в `TUN Mode`: добавлен `tun.inet6-address: ["fdfe:dcba:9876::1/126"]` вместе с `IP-CIDR6,::/0,REJECT,no-resolve`; убран открытый `77.88.8.8` с первой позиции `default-nameserver`/`proxy-server-nameserver`; `nameserver-policy` для `geosite:category-ru` применяется строго в режиме «Умный обход (Без РФ)», добавлен локальный резолв `*.lan`/`*.local`.
+- Безопасный жизненный цикл процессов и откат: сброс `CITRUS_PID`/`ZAPRET_PID` при выходе процесса, проверка имени образа (`QueryFullProcessImageNameW`) перед `TerminateProcess` в `emergency_cleanup()`, чтение ответа в `emergency_sync_disable_tun()`, гарантированный `stop_connection()` на каждом error-path `start_connection()`, вызов `DELETE /connections` при смене сервера и auto-failover.
+- Обработка `WM_QUERYENDSESSION`/`WM_ENDSESSION` для очистки прокси и TUN при выключении ПК и исправлена гонка мьютекса в `RelaunchElevated`.
+
+### WebView2, производительность, парсеры и автообновление
+- Устранена гонка `TrySuspend`/`Resume` через поколение `sleep_gen: AtomicU64`, `ProcessFailedEventHandler` перезагружает только падения рендера (не `GPU_PROCESS_EXITED`, до 3 раз за 60с), синхронизирован `--max-old-space-size=128`, исправлена потеря/утечка WebGL2-контекста в `Backdrop.tsx` (`WEBGL_lose_context`, `low-power`) и убран 60fps React-шторм `useSmoothNumber`.
+- Усилена безопасность: строгий CSP в `tauri.conf.json`, лимит глубины рекурсии `[...]` в YAML (`MAX_YAML_SCALAR_DEPTH = 8`), allowlist полей для `raw_proxy_config`, переименование зарезервированных имён (`PROXY`, `DIRECT` и др.), удаление чтения локальных/UNC-путей из подписок, валидация `downloaded == content_length`, домена релиза и UAC-повышение через `ShellExecuteW("runas")` в автообновлении.
+
 ## [3.0.2] — 2026-12-13 • Element 85 `[At]`
 
 ### Обновление фирменных иконок и логотипа

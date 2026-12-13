@@ -20,13 +20,13 @@ use crate::subs::{
     parse_subscription_payload, save_config, stable_id,
 };
 use crate::telemetry::{
-    TelemetryState, check_github_updates, download_update_installer, graceful_disable_tun,
-    measure_citrus_proxy_delay, measure_tcp_delay, select_citrus_proxy,
+    TelemetryState, check_github_updates, close_citrus_connections, download_update_installer,
+    graceful_disable_tun, measure_citrus_proxy_delay, measure_tcp_delay, select_citrus_proxy,
 };
 use crate::win_sys::{
     ProcessJob, cleanup_stale_proxy_on_startup, disable_system_proxy, enable_system_proxy,
     install_shutdown_handler, is_autostart_enabled, is_elevated, launch_update_installer,
-    relaunch_elevated, set_autostart,
+    reacquire_single_instance, relaunch_elevated, release_single_instance, set_autostart,
 };
 use crate::{
     CLASH_API_ADDR, ConnectionMode, ConnectionState, LogLevel, ServerNode, StoredConfig,
@@ -584,6 +584,7 @@ async fn run_backend_loop(
                                         .await
                                         .is_ok()
                                     {
+                                        close_citrus_connections(&http, CLASH_API_ADDR).await;
                                         new_node.delay_ms = Some(ms);
                                         if let Some(n) = cfg.nodes.iter_mut().find(|n| n.id == new_id) {
                                             n.delay_ms = Some(ms);
@@ -899,6 +900,7 @@ async fn run_backend_loop(
                             ) {
                                 match select_citrus_proxy(&http, CLASH_API_ADDR, "PROXY", &proxy_name).await {
                                     Ok(()) => {
+                                        close_citrus_connections(&http, CLASH_API_ADDR).await;
                                         connected_server = Some(node.clone());
                                         consecutive_ping_failures = 0;
                                         ping_in_flight = true;
@@ -1474,16 +1476,25 @@ async fn run_backend_loop(
                         }
                     }
                     UiAction::RelaunchElevated => {
+                        if cfg.settings.connection_mode == ConnectionMode::VpnTun
+                            && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting)
+                        {
+                            graceful_disable_tun(&http, CLASH_API_ADDR).await;
+                        }
+                        stop_connection(
+                            &mut runner,
+                            &mut telemetry,
+                            &mut conn_state,
+                            &mut connected_since,
+                            &mut connected_server,
+                            &mut active_proxy_map,
+                        );
+                        runner.stop_zapret();
+                        release_single_instance();
                         if let Err(e) = relaunch_elevated() {
+                            reacquire_single_instance();
                             push_log(&logs, "sys", LogLevel::Error, e);
                         } else {
-                            if cfg.settings.connection_mode == ConnectionMode::VpnTun
-                                && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting)
-                            {
-                                graceful_disable_tun(&http, CLASH_API_ADDR).await;
-                            }
-                            stop_connection(&mut runner, &mut telemetry, &mut conn_state, &mut connected_since, &mut connected_server, &mut active_proxy_map);
-                            runner.stop_zapret();
                             shutdown_done.store(true, Ordering::SeqCst);
                             std::process::exit(0);
                         }
@@ -1569,6 +1580,14 @@ fn start_connection(
 ) -> Result<(), String> {
     if cfg.settings.connection_mode == ConnectionMode::VpnTun && !is_elevated() {
         let msg = "Для режима TUN Mode требуются права администратора".to_string();
+        stop_connection(
+            runner,
+            telemetry,
+            conn_state,
+            connected_since,
+            connected_server,
+            active_proxy_map,
+        );
         *conn_state = ConnectionState::Error(msg.clone());
         push_log(logs, "sys", LogLevel::Error, &msg);
         return Err(msg);
@@ -1577,6 +1596,14 @@ fn start_connection(
     let rdir = paths::runtime_dir();
     if let Err(e) = fs::create_dir_all(&rdir) {
         let msg = format!("Ошибка создания runtime: {e}");
+        stop_connection(
+            runner,
+            telemetry,
+            conn_state,
+            connected_since,
+            connected_server,
+            active_proxy_map,
+        );
         *conn_state = ConnectionState::Error(msg.clone());
         push_log(logs, "core", LogLevel::Error, &msg);
         return Err(msg);
@@ -1591,12 +1618,28 @@ fn start_connection(
     let pretty = serde_json::to_string_pretty(&cfg_json).unwrap_or_default();
     if let Err(e) = fs::write(&runtime_cfg_path, pretty) {
         let msg = format!("Не удалось записать citrus.json: {e}");
+        stop_connection(
+            runner,
+            telemetry,
+            conn_state,
+            connected_since,
+            connected_server,
+            active_proxy_map,
+        );
         *conn_state = ConnectionState::Error(msg.clone());
         push_log(logs, "core", LogLevel::Error, &msg);
         return Err(msg);
     }
 
     if let Err(e) = runner.start_citrus(&runtime_cfg_path) {
+        stop_connection(
+            runner,
+            telemetry,
+            conn_state,
+            connected_since,
+            connected_server,
+            active_proxy_map,
+        );
         *conn_state = ConnectionState::Error(e.clone());
         push_log(logs, "core", LogLevel::Error, &e);
         return Err(e);

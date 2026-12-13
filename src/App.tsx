@@ -83,6 +83,7 @@ function useRenderPause(): boolean {
   useEffect(() => {
     let alive = true;
     let traySleeping = false;
+    let reqSeq = 0;
     let unlistenTray: (() => void) | null = null;
 
     const applySleep = (sleeping: boolean) => {
@@ -91,6 +92,7 @@ function useRenderPause(): boolean {
     };
 
     const update = async () => {
+      const seq = ++reqSeq;
       if (traySleeping || document.hidden) {
         applySleep(true);
         return;
@@ -99,10 +101,14 @@ function useRenderPause(): boolean {
         windowIsVisible().catch(() => true),
         windowIsMinimized().catch(() => false),
       ]);
+      if (!alive || seq !== reqSeq || traySleeping || document.hidden) {
+        return;
+      }
       applySleep(!visible || minimized);
     };
 
     const onVisibility = () => {
+      reqSeq += 1;
       if (document.hidden) {
         applySleep(true);
       } else {
@@ -118,6 +124,7 @@ function useRenderPause(): boolean {
       import("@tauri-apps/api/event")
         .then(({ listen }) =>
           listen<boolean>("app://tray-sleep", (event) => {
+            reqSeq += 1;
             traySleeping = Boolean(event.payload);
             applySleep(traySleeping || document.hidden);
           }),

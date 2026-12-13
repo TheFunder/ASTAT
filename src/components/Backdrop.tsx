@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { BackdropPreset, ConnectionState } from "../types";
 
 interface BackdropProps {
@@ -200,6 +200,7 @@ export function Backdrop({ dark, preset, intensity, animated, connection, paused
   const prevConnRef = useRef<ConnectionState>(connection);
   const flashElapsedRef = useRef(0);
   const wakeRef = useRef<() => void>(() => {});
+  const [ctxEpoch, setCtxEpoch] = useState(0);
 
   pauseRef.current = paused;
   stateRef.current = { dark, preset, intensity, animated, connection };
@@ -212,7 +213,7 @@ export function Backdrop({ dark, preset, intensity, animated, connection, paused
       antialias: false,
       depth: false,
       stencil: false,
-      powerPreference: "high-performance",
+      powerPreference: "low-power",
       preserveDrawingBuffer: false,
     });
     if (!gl) {
@@ -226,15 +227,19 @@ export function Backdrop({ dark, preset, intensity, animated, connection, paused
       gl.shaderSource(shader, source);
       gl.compileShader(shader);
       if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-        throw new Error(gl.getShaderInfoLog(shader) ?? "shader compile failed");
+        const msg = gl.getShaderInfoLog(shader) ?? "shader compile failed";
+        gl.deleteShader(shader);
+        throw new Error(msg);
       }
       return shader;
     };
 
     let program: WebGLProgram | null = null;
+    let vs: WebGLShader | null = null;
+    let fs: WebGLShader | null = null;
     try {
-      const vs = compile(gl.VERTEX_SHADER, VERTEX);
-      const fs = compile(gl.FRAGMENT_SHADER, FRAGMENT);
+      vs = compile(gl.VERTEX_SHADER, VERTEX);
+      fs = compile(gl.FRAGMENT_SHADER, FRAGMENT);
       program = gl.createProgram();
       if (!program) throw new Error("program alloc failed");
       gl.attachShader(program, vs);
@@ -245,7 +250,12 @@ export function Backdrop({ dark, preset, intensity, animated, connection, paused
       }
       gl.deleteShader(vs);
       gl.deleteShader(fs);
+      vs = null;
+      fs = null;
     } catch (err) {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      if (program) gl.deleteProgram(program);
       console.error("Backdrop shader error", err);
       canvas.style.display = "none";
       return;
@@ -364,18 +374,34 @@ export function Backdrop({ dark, preset, intensity, animated, connection, paused
       if (!raf) raf = requestAnimationFrame(draw);
     };
 
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      cancelAnimationFrame(raf);
+      raf = 0;
+    };
+    const onContextRestored = () => {
+      setCtxEpoch((n) => n + 1);
+    };
+    canvas.addEventListener("webglcontextlost", onContextLost);
+    canvas.addEventListener("webglcontextrestored", onContextRestored);
+
     raf = requestAnimationFrame(draw);
 
     return () => {
       disposed = true;
       cancelAnimationFrame(raf);
       observer.disconnect();
+      canvas.removeEventListener("webglcontextlost", onContextLost);
+      canvas.removeEventListener("webglcontextrestored", onContextRestored);
       gl.deleteVertexArray(vao);
       gl.deleteProgram(program);
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+      canvas.width = 0;
+      canvas.height = 0;
       initializedPalette.current = false;
       wakeRef.current = () => {};
     };
-  }, []);
+  }, [ctxEpoch]);
 
   // Trigger 1.8s connect light wave on transition to Connected
   useEffect(() => {
