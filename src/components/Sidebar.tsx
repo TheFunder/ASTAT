@@ -38,14 +38,12 @@ export function Sidebar({
           onClick={() => onNavigate("home")}
           aria-label="ASTAT"
         >
-          <div className="flex flex-col items-center justify-center leading-none">
-            <span className="font-mono text-[9px] font-bold tracking-wider" style={{ color: "var(--text-2)" }}>
-              85
-            </span>
-            <span className="font-display text-[14px] font-bold" style={{ color: "var(--accent)" }}>
-              At
-            </span>
-          </div>
+          <img
+            src="/astat-logo.png"
+            alt="ASTAT"
+            className="w-6 h-6 object-contain select-none"
+            draggable={false}
+          />
         </button>
       </Tooltip>
 
