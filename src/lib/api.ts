@@ -18,7 +18,7 @@ export const DEFAULT_META: AppMeta = {
   dataDir: "%APPDATA%\\RemontyashConnect",
   mixedProxyPort: 17890,
   clashApiAddr: "127.0.0.1:19090",
-  githubRepo: "TheFunder/Remontyash-Relay",
+  githubRepo: "TheFunder/ASTAT",
 };
 
 const DEMO_NODES: ServerNode[] = [

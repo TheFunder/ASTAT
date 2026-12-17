@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 pub const APP_DISPLAY_NAME: &str = "ASTAT";
 pub const APP_PACKAGE_NAME: &str = "RemontyashConnect";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const GITHUB_REPO: &str = "TheFunder/Remontyash-Relay";
+pub const GITHUB_REPO: &str = "TheFunder/ASTAT";
+pub const LEGACY_GITHUB_REPO: &str = "TheFunder/Remontyash-Relay";
 pub const MIXED_PROXY_PORT: u16 = 17890;
 pub const CLASH_API_ADDR: &str = "127.0.0.1:19090";
 /// Per-process random secret for the local Clash/Citrus controller API (never a constant).

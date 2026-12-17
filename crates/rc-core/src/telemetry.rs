@@ -6,7 +6,7 @@ use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-use crate::{APP_VERSION, AppTrafficRow, GITHUB_REPO, UpdateInfo, paths};
+use crate::{APP_VERSION, AppTrafficRow, GITHUB_REPO, LEGACY_GITHUB_REPO, UpdateInfo, paths};
 
 #[derive(Debug, Deserialize)]
 struct ClashConnectionsResp {
@@ -316,8 +316,41 @@ pub async fn graceful_disable_tun(client: &reqwest::Client, api_addr: &str) {
 }
 
 fn is_allowed_release_asset_url(url: &str) -> bool {
-    let prefix = format!("https://github.com/{GITHUB_REPO}/releases/download/");
-    url.starts_with(&prefix) && !url.contains("..")
+    if url.contains("..") {
+        return false;
+    }
+    [GITHUB_REPO, LEGACY_GITHUB_REPO]
+        .iter()
+        .any(|repo| url.starts_with(&format!("https://github.com/{repo}/releases/download/")))
+}
+
+fn select_release_installer_asset(assets: &[GhAsset]) -> Option<String> {
+    let exe_assets: Vec<&GhAsset> = assets
+        .iter()
+        .filter(|a| {
+            a.name.to_ascii_lowercase().ends_with(".exe")
+                && is_allowed_release_asset_url(&a.browser_download_url)
+        })
+        .collect();
+
+    exe_assets
+        .iter()
+        .find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            lower.starts_with("astat-") && lower.contains("setup")
+        })
+        .or_else(|| {
+            exe_assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().starts_with("astat-"))
+        })
+        .or_else(|| {
+            exe_assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().contains("setup"))
+        })
+        .or_else(|| exe_assets.first())
+        .map(|a| a.browser_download_url.clone())
 }
 
 #[derive(Deserialize)]
@@ -380,14 +413,7 @@ pub async fn check_github_updates(client: &reqwest::Client) -> Result<UpdateInfo
     let latest_ver = parse_semver(&rel.tag_name);
     let cur_ver = parse_semver(APP_VERSION);
     let has_update = latest_ver > cur_ver;
-    let asset_url = rel
-        .assets
-        .into_iter()
-        .find(|a| {
-            a.name.to_ascii_lowercase().ends_with(".exe")
-                && is_allowed_release_asset_url(&a.browser_download_url)
-        })
-        .map(|a| a.browser_download_url);
+    let asset_url = select_release_installer_asset(&rel.assets);
 
     Ok(UpdateInfo {
         tag: rel.tag_name,
@@ -587,19 +613,46 @@ mod tests {
         assert!(parse_semver("v3.0.3") > parse_semver("3.0.2"));
         assert_eq!(parse_semver("v2.1.2-hotfix"), (2, 1, 2));
         assert!(is_allowed_release_asset_url(
+            "https://github.com/TheFunder/ASTAT/releases/download/v3.3.2/ASTAT-3.3.2-Setup-windows-x64.exe"
+        ));
+        assert!(is_allowed_release_asset_url(
             "https://github.com/TheFunder/Remontyash-Relay/releases/download/v3.0.3/ASTAT-3.0.3-Setup-windows-x64.exe"
         ));
         assert!(!is_allowed_release_asset_url(
-            "http://github.com/TheFunder/Remontyash-Relay/releases/download/v3.0.3/setup.exe"
+            "http://github.com/TheFunder/ASTAT/releases/download/v3.3.2/setup.exe"
         ));
         assert!(!is_allowed_release_asset_url(
-            "https://github.com/Evil/Repo/releases/download/v3.0.3/setup.exe"
+            "https://github.com/Evil/Repo/releases/download/v3.3.2/setup.exe"
         ));
         assert!(!is_allowed_release_asset_url(
             "https://attacker.invalid/setup.exe"
         ));
         assert!(!is_allowed_release_asset_url(
-            "https://github.com/TheFunder/Remontyash-Relay/releases/download/../evil.exe"
+            "https://github.com/TheFunder/ASTAT/releases/download/../evil.exe"
         ));
+
+        let assets = vec![
+            GhAsset {
+                name: "RemontyashRelay-3.1.0-Setup.exe".to_string(),
+                browser_download_url: "https://github.com/TheFunder/Remontyash-Relay/releases/download/v3.3.2/RemontyashRelay-3.1.0-Setup.exe".to_string(),
+            },
+            GhAsset {
+                name: "ASTAT-3.3.2-Setup-windows-x64.exe".to_string(),
+                browser_download_url: "https://github.com/TheFunder/ASTAT/releases/download/v3.3.2/ASTAT-3.3.2-Setup-windows-x64.exe".to_string(),
+            },
+        ];
+        assert_eq!(
+            select_release_installer_asset(&assets).as_deref(),
+            Some("https://github.com/TheFunder/ASTAT/releases/download/v3.3.2/ASTAT-3.3.2-Setup-windows-x64.exe")
+        );
+
+        let legacy_only = vec![GhAsset {
+            name: "RemontyashRelay-Setup.exe".to_string(),
+            browser_download_url: "https://github.com/TheFunder/Remontyash-Relay/releases/download/v3.0.3/RemontyashRelay-Setup.exe".to_string(),
+        }];
+        assert_eq!(
+            select_release_installer_asset(&legacy_only).as_deref(),
+            Some("https://github.com/TheFunder/Remontyash-Relay/releases/download/v3.0.3/RemontyashRelay-Setup.exe")
+        );
     }
 }
