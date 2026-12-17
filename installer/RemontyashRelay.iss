@@ -1,5 +1,5 @@
 #define MyAppName "ASTAT"
-#define MyAppVersion "3.3.1"
+#define MyAppVersion "3.3.2"
 #define MyAppPublisher "TheFunder"
 #define MyAppURL "https://github.com/TheFunder/Remontyash-Relay"
 #define MyAppExeName "RemontyashConnect.exe"
@@ -19,14 +19,14 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 OutputDir=..\dist
-OutputBaseFilename=ASTAT-3.3.1-Setup-windows-x64
+OutputBaseFilename=ASTAT-3.3.2-Setup-windows-x64
 SetupIconFile=..\assets\app_icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=force
-VersionInfoVersion=3.3.1.0
+VersionInfoVersion=3.3.2.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoProductName={#MyAppName}
 

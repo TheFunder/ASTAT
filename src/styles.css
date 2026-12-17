@@ -845,10 +845,10 @@ p {
 @keyframes connect-bloom {
   0% {
     transform: translate(-50%, -50%) scale(0.95);
-    opacity: 0.72;
+    opacity: 0.46;
   }
   100% {
-    transform: translate(-50%, -50%) scale(3.15);
+    transform: translate(-50%, -50%) scale(2.85);
     opacity: 0;
   }
 }

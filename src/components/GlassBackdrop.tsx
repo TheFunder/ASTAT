@@ -63,27 +63,27 @@ void main() {
   float minDim = max(min(res.x, res.y), 1.0);
   vec2 aspectScale = res / minDim;
 
-  // Livelier organic drift; subtly faster when connected
-  float t = u_time * (1.05 + 0.35 * u_connected);
+  // Constant-phase time progression (connected speed boost integrated differentially in JS)
+  float t = u_time;
 
-  // Soft radial velvet bloom from Power button center
+  // Soft velvet radial bloom from Power button center
   float wave = 0.0;
   vec2 waveDir = vec2(0.0, 1.0);
   if (u_ripple_time >= 0.0 && u_ripple_time < 1.85) {
     float prog = clamp(u_ripple_time / 1.85, 0.0, 1.0);
-    float maxRadius = length(aspectScale) * 1.12;
+    float maxRadius = length(aspectScale) * 1.05;
     float radius = pow(max(prog, 0.0001), 0.78) * maxRadius;
     vec2 diff = (uv - u_ripple_origin) * aspectScale;
     float dist = length(diff);
     waveDir = dist > 0.0001 ? diff / dist : vec2(0.0, 1.0);
-    float fade = (1.0 - smoothstep(0.35, 1.0, prog)) * smoothstep(0.0, 0.08, prog);
-    float sigma = mix(0.075, 0.165, prog);
+    float fade = (1.0 - smoothstep(0.28, 1.0, prog)) * smoothstep(0.0, 0.14, prog);
+    float sigma = mix(0.11, 0.22, prog);
     wave = exp(-((dist - radius) * (dist - radius)) / (2.0 * sigma * sigma)) * fade;
   }
 
   // Smooth C-infinity coordinate space with multi-harmonic organic contour warp
   vec2 p = (uv - vec2(0.50, 0.46)) * aspectScale;
-  p -= waveDir * (wave * 0.018);
+  p -= waveDir * (wave * 0.007);
   vec2 warp = vec2(
     0.082 * sin(p.y * 2.1 + t * 0.67 + u_shape_seed) + 0.044 * cos(p.x * 1.4 - t * 0.431 + u_shape_seed * 1.7),
     0.076 * cos(p.x * 1.9 - t * 0.583 + u_shape_seed * 1.2) + 0.040 * sin(p.y * 1.5 + t * 0.379 - u_shape_seed * 0.9)
@@ -112,9 +112,9 @@ void main() {
     0.24 * aspectScale.y + 0.16 * cos(t * 0.347 - u_shape_seed * 1.2) + 0.07 * sin(t * 0.761)
   );
 
-  float breatheMain = 1.0 + 0.11 * sin(t * 0.61 + u_shape_seed) + 0.055 * u_connected;
-  float breatheAlt = 1.0 + 0.12 * cos(t * 0.53 - u_shape_seed * 1.4) + 0.04 * u_connected;
-  float breatheCrown = 1.0 + 0.13 * sin(t * 0.73 + u_shape_seed * 0.5) + 0.06 * u_connected;
+  float breatheMain = 1.0 + 0.11 * sin(t * 0.61 + u_shape_seed) + 0.025 * u_connected;
+  float breatheAlt = 1.0 + 0.12 * cos(t * 0.53 - u_shape_seed * 1.4) + 0.02 * u_connected;
+  float breatheCrown = 1.0 + 0.13 * sin(t * 0.73 + u_shape_seed * 0.5) + 0.03 * u_connected;
 
   float gOuter = gauss(q, bloomPos, 0.94 * breatheAlt);
   float gCounter = gauss(q, counterPos, 0.76 * breatheMain);
@@ -132,17 +132,17 @@ void main() {
   float orbGain = strength * lightTrim;
 
   // Smooth layered gradient volume (zero hard edges, zero cone pinches)
-  col = mix(col, mix(u_mid, u_crown, 0.50), clamp(gOuter * (0.42 + 0.14 * u_connected) * orbGain, 0.0, 0.68));
+  col = mix(col, mix(u_mid, u_crown, 0.50), clamp(gOuter * (0.42 + 0.05 * u_connected) * orbGain, 0.0, 0.66));
   col = mix(col, mix(u_core, u_mid, 0.45), clamp(gCounter * 0.32 * orbGain, 0.0, 0.48));
   col = mix(col, u_core, clamp(gCore * (u_dark > 0.5 ? 0.82 : 0.70) * orbGain, 0.0, 0.86));
-  col = mix(col, u_mid, clamp(gMid * (0.80 + 0.10 * u_connected) * orbGain, 0.0, 0.86));
-  col = mix(col, u_crown, clamp(gCrown * (0.76 + 0.14 * u_connected) * orbGain, 0.0, 0.84));
-  col += u_bloom * pow(clamp(gCrown, 0.0, 1.0), 1.75) * (u_dark > 0.5 ? 0.24 : 0.18) * strength;
+  col = mix(col, u_mid, clamp(gMid * (0.80 + 0.04 * u_connected) * orbGain, 0.0, 0.86));
+  col = mix(col, u_crown, clamp(gCrown * (0.76 + 0.05 * u_connected) * orbGain, 0.0, 0.84));
+  col += u_bloom * pow(clamp(gCrown, 0.0, 1.0), 1.75) * (u_dark > 0.5 ? 0.22 : 0.16) * strength;
 
-  // Soft velvet connect glow
+  // Soft velvet connect glow (non-additive mix, zero flash)
   if (wave > 0.001) {
-    vec3 waveCol = mix(u_crown, u_bloom, 0.65);
-    col += waveCol * wave * (u_dark > 0.5 ? 0.19 : 0.10);
+    vec3 waveCol = mix(u_crown, u_bloom, 0.55);
+    col = mix(col, waveCol, clamp(wave * (u_dark > 0.5 ? 0.10 : 0.06), 0.0, 0.12));
   }
 
   // 2-sample triangular dithering eliminates 8-bit gradient banding
@@ -402,15 +402,16 @@ export function GlassBackdrop({
       } else {
         a.speedBlend = targetSpeed;
       }
-      if (a.speedBlend > 0.001) {
-        a.floatTime = (a.floatTime + dt * a.speedBlend) % 100000;
-      }
+      const connFactor = 1 - Math.exp(-dt * 2.8);
       const connDiff = (isConn ? 1 : 0) - a.connectedBlend;
       if (Math.abs(connDiff) > 0.002) {
-        a.connectedBlend += connDiff * factor;
+        a.connectedBlend += connDiff * connFactor;
         transitioning = true;
       } else {
         a.connectedBlend = isConn ? 1 : 0;
+      }
+      if (a.speedBlend > 0.001) {
+        a.floatTime = (a.floatTime + dt * a.speedBlend * (1.0 + 0.12 * a.connectedBlend)) % 100000;
       }
 
       const darkDiff = (isDark ? 1 : 0) - a.darkBlend;
