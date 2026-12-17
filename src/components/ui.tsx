@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
+import { Icon, type IconName } from "./Icons";
 
 export function GlassCard({
   children,
@@ -143,9 +144,65 @@ export function ProgressBar({ value, color }: { value: number; color?: string })
 
 export function PageTitle({ children, right }: { children: ReactNode; right?: ReactNode }) {
   return (
-    <div className="flex items-center justify-between gap-3 shrink-0">
-      <h1 className="page-title truncate">{children}</h1>
-      {right}
+    <div className="flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+      <h1 className="page-title min-w-0">{children}</h1>
+      {right ? <div className="flex flex-wrap items-center gap-2">{right}</div> : null}
+    </div>
+  );
+}
+
+export function StateCard({
+  icon = "alert-circle",
+  tone = "neutral",
+  title,
+  description,
+  actions,
+  compact = false,
+  className = "",
+}: {
+  icon?: IconName;
+  tone?: "neutral" | "warn" | "danger" | "accent";
+  title: string;
+  description: string;
+  actions?: ReactNode;
+  compact?: boolean;
+  className?: string;
+}) {
+  const toneColor =
+    tone === "danger"
+      ? "var(--danger)"
+      : tone === "warn"
+        ? "var(--warn)"
+        : tone === "accent"
+          ? "var(--accent)"
+          : "var(--text-2)";
+  const iconBg =
+    tone === "danger"
+      ? "rgba(239, 68, 68, 0.14)"
+      : tone === "warn"
+        ? "rgba(245, 158, 11, 0.14)"
+        : tone === "accent"
+          ? "var(--accent-soft)"
+          : "var(--item)";
+
+  return (
+    <div className={`state-card ${compact ? "compact" : ""} ${className}`} data-no-drag="true">
+      <div className="state-card-icon" style={{ background: iconBg, color: toneColor }}>
+        <Icon name={icon} size={compact ? 18 : 21} />
+      </div>
+      <div className={`min-w-0 ${compact ? "flex-1" : "max-w-[440px]"}`}>
+        <div className="text-[13.5px] font-semibold leading-snug" style={{ color: "var(--text-1)" }}>
+          {title}
+        </div>
+        <div className="text-[12px] leading-relaxed mt-0.5" style={{ color: "var(--text-2)" }}>
+          {description}
+        </div>
+      </div>
+      {actions ? (
+        <div className={`flex flex-wrap items-center gap-2 ${compact ? "shrink-0" : "justify-center mt-1"}`}>
+          {actions}
+        </div>
+      ) : null}
     </div>
   );
 }

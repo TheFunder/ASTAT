@@ -276,6 +276,120 @@ function GeneralSection({
             );
           })}
         </div>
+
+        <div className="divider my-3" />
+
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div>
+              <div className="text-[12.5px] font-semibold" style={{ color: "var(--text-1)" }}>
+                Тонкая настройка атмосферы
+              </div>
+              <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Насыщенность и оттенок автоматически берегут читаемость светлой темы
+              </div>
+            </div>
+            {(settings.backdrop_intensity !== 90 ||
+              (settings.backdrop_saturation ?? 105) !== 105 ||
+              (settings.backdrop_hue_shift ?? 0) !== 0 ||
+              (settings.backdrop_speed ?? 100) !== 100) ? (
+              <button
+                type="button"
+                className="btn btn-glass h-[28px] px-2.5 text-[11px]"
+                onClick={() => {
+                  act({ SetBackdropIntensity: 90 });
+                  act({ SetBackdropSaturation: 105 });
+                  act({ SetBackdropHueShift: 0 });
+                  act({ SetBackdropSpeed: 100 });
+                }}
+              >
+                Сбросить тон
+              </button>
+            ) : null}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="flex flex-col gap-1.5 min-w-0">
+              <div className="flex items-center justify-between text-[11.5px]">
+                <span style={{ color: "var(--text-2)" }}>Выразительность</span>
+                <span className="font-mono tabular-nums" style={{ color: "var(--text-muted)" }}>
+                  {settings.backdrop_intensity}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={25}
+                max={100}
+                step={1}
+                value={settings.backdrop_intensity}
+                onChange={(e) => act({ SetBackdropIntensity: Number(e.target.value) })}
+                className="range-slider w-full"
+                aria-label="Выразительность фона"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1.5 min-w-0">
+              <div className="flex items-center justify-between text-[11.5px]">
+                <span style={{ color: "var(--text-2)" }}>Насыщенность</span>
+                <span className="font-mono tabular-nums" style={{ color: "var(--text-muted)" }}>
+                  {settings.backdrop_saturation ?? 105}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={60}
+                max={145}
+                step={1}
+                value={settings.backdrop_saturation ?? 105}
+                onChange={(e) => act({ SetBackdropSaturation: Number(e.target.value) })}
+                className="range-slider w-full"
+                aria-label="Насыщенность фона"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1.5 min-w-0">
+              <div className="flex items-center justify-between text-[11.5px]">
+                <span style={{ color: "var(--text-2)" }}>Сдвиг оттенка</span>
+                <span className="font-mono tabular-nums" style={{ color: "var(--text-muted)" }}>
+                  {(settings.backdrop_hue_shift ?? 0) > 0
+                    ? `+${settings.backdrop_hue_shift}°`
+                    : `${settings.backdrop_hue_shift ?? 0}°`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={-180}
+                max={180}
+                step={2}
+                value={settings.backdrop_hue_shift ?? 0}
+                onChange={(e) => act({ SetBackdropHueShift: Number(e.target.value) })}
+                className="range-slider w-full"
+                aria-label="Сдвиг оттенка фона"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1.5 min-w-0">
+              <div className="flex items-center justify-between text-[11.5px]">
+                <span style={{ color: "var(--text-2)" }}>Скорость анимации</span>
+                <span className="font-mono tabular-nums" style={{ color: "var(--text-muted)" }}>
+                  {(settings.backdrop_speed ?? 100) === 0
+                    ? "Пауза"
+                    : `${settings.backdrop_speed ?? 100}%`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={250}
+                step={5}
+                value={settings.backdrop_speed ?? 100}
+                onChange={(e) => act({ SetBackdropSpeed: Number(e.target.value) })}
+                className="range-slider w-full"
+                aria-label="Скорость анимации фона"
+              />
+            </label>
+          </div>
+        </div>
       </div>
 
       <SwitchRow

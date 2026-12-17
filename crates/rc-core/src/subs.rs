@@ -217,7 +217,7 @@ pub async fn fetch_subscription_nodes(
                 if let Some(res) = build_fetch_result(&headers, &text, &sub.name) {
                     return Ok(res);
                 }
-                last_err = Some("Подписка загружена, но валидные узлы не найдены".to_string());
+                last_err = Some("Подписка загружена, но валидные серверы не найдены".to_string());
             }
             Err(e) => {
                 last_err = Some(e);
@@ -497,9 +497,13 @@ fn extract_yaml_like_proxies(
                     }
                 }
             } else if let Some((k, v)) = body.split_once(':') {
+                let key = k.trim().to_string();
                 let val_str = v.trim();
-                if !val_str.is_empty() {
-                    current.insert(k.trim().to_string(), parse_yaml_scalar(val_str));
+                if val_str.is_empty() {
+                    let key_indent = raw_line.trim_end().len().saturating_sub(body.len());
+                    sub_key = Some((key_indent, key));
+                } else {
+                    current.insert(key, parse_yaml_scalar(val_str));
                 }
             }
         } else if let Some((k, v)) = trimmed.split_once(':') {
@@ -2225,5 +2229,29 @@ proxy-groups:
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].country_code.as_deref(), Some("TH"));
         assert_eq!(nodes[0].server, "bkk.example.com");
+    }
+
+    #[test]
+    fn extract_yaml_like_proxies_preserves_first_line_block_list() {
+        let yaml = concat!(
+            "proxies:\n",
+            "  - alpn:\n",
+            "      - h3\n",
+            "    name: \"SE-Gecko\"\n",
+            "    obfs: gecko\n",
+            "    obfs-password: gpass\n",
+            "    password: pw\n",
+            "    port: 443\n",
+            "    server: vpn.example.com\n",
+            "    sni: vpn.example.com\n",
+            "    type: hysteria2\n",
+        );
+        let nodes = parse_subscription_payload(yaml, "Mikan");
+        assert_eq!(nodes.len(), 1);
+        let n = &nodes[0];
+        assert_eq!(n.protocol, Protocol::Hysteria2);
+        let raw = n.raw_proxy_config.as_ref().expect("raw_proxy_config");
+        assert_eq!(raw["alpn"], serde_json::json!(["h3"]));
+        assert_eq!(raw["obfs"], serde_json::json!("gecko"));
     }
 }

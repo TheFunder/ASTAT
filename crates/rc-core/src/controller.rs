@@ -26,7 +26,8 @@ use crate::telemetry::{
 use crate::win_sys::{
     ProcessJob, cleanup_stale_proxy_on_startup, disable_system_proxy, enable_system_proxy,
     install_shutdown_handler, is_autostart_enabled, is_elevated, launch_update_installer,
-    reacquire_single_instance, relaunch_elevated, release_single_instance, set_autostart,
+    reacquire_single_instance, register_power_callback, relaunch_elevated, release_single_instance,
+    set_autostart,
 };
 use crate::{
     CLASH_API_ADDR, ConnectionMode, ConnectionState, LogLevel, ServerNode, StoredConfig,
@@ -81,6 +82,15 @@ impl CoreHandle {
 
         let snapshot = Arc::new(RwLock::new(initial_snap));
         let (std_tx, std_rx) = mpsc::channel::<UiAction>();
+        let power_tx = std_tx.clone();
+        register_power_callback(Arc::new(move |resumed| {
+            let act = if resumed {
+                UiAction::SystemPowerResume
+            } else {
+                UiAction::SystemPowerSuspend
+            };
+            let _ = power_tx.send(act);
+        }));
         let (tokio_tx, tokio_rx) = tokio::sync::mpsc::unbounded_channel::<UiAction>();
         forward_channel(std_rx, tokio_tx.clone());
 
@@ -257,6 +267,7 @@ async fn run_backend_loop(
     let mut next_ping_at = tokio::time::Instant::now() + Duration::from_secs(12);
     let mut next_update_at = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut pulse_job: Option<tokio::task::JoinHandle<()>> = None;
+    let mut recovery = RecoveryTracker::new(Local::now().timestamp());
 
     // Auto-start Zapret or Relay if enabled in settings
     if cfg.settings.zapret_enabled {
@@ -275,7 +286,10 @@ async fn run_backend_loop(
                 cfg.settings.game_filter,
                 cfg.settings.telegram_dpi_enabled,
             ) {
-                Ok(()) => active_zapret = Some(cfg.settings.selected_zapret_preset.clone()),
+                Ok(()) => {
+                    active_zapret = Some(cfg.settings.selected_zapret_preset.clone());
+                    recovery.desired_zapret = true;
+                }
                 Err(e) => {
                     cfg.settings.zapret_enabled = false;
                     let _ = save_config(&cfg);
@@ -286,7 +300,9 @@ async fn run_backend_loop(
     }
     if cfg.settings.auto_connect_on_start {
         if let Some(node) = select_node_for_connect(&cfg) {
-            let _ = start_connection(
+            let now_mono = tokio::time::Instant::now();
+            recovery.on_user_connect(Some(node.id.clone()), now_mono);
+            match start_connection(
                 &node,
                 &cfg,
                 &mut runner,
@@ -296,7 +312,23 @@ async fn run_backend_loop(
                 &mut connected_server,
                 &mut active_proxy_map,
                 &logs,
-            );
+            ) {
+                Ok(()) => recovery.on_connecting_started(now_mono),
+                Err(err) => {
+                    recovery.connecting_since = None;
+                    if let Some(delay_s) = recovery.schedule_retry(now_mono, &err) {
+                        push_log(
+                            &logs,
+                            "core",
+                            LogLevel::Warn,
+                            format!(
+                                "Автоподключение: сбой ({err}), повтор через {delay_s} сек ({}/4)",
+                                recovery.attempts
+                            ),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -317,6 +349,18 @@ async fn run_backend_loop(
         tokio::select! {
             _ = tick.tick() => {
                 let now = tokio::time::Instant::now();
+                let wall_now = Local::now().timestamp();
+                if recovery.detect_wall_jump(wall_now) && !recovery.suspended {
+                    recovery.on_resume(now);
+                    if recovery.desired_connected || recovery.desired_zapret {
+                        push_log(
+                            &logs,
+                            "core",
+                            LogLevel::Info,
+                            "Обнаружен выход системы из сна — проверка соединения через 2.5 сек",
+                        );
+                    }
+                }
 
                 // Scheduled startup + periodic 4-hour background update check
                 if now >= next_update_at {
@@ -324,7 +368,41 @@ async fn run_backend_loop(
                     spawn_update_check(&http, &ev_tx, &snapshot);
                 }
 
-                // Detect unexpected core or zapret exit.
+                // Timeout stuck Connecting attempts after 18s and schedule bounded recovery
+                if conn_state == ConnectionState::Connecting
+                    && recovery
+                        .connecting_since
+                        .is_some_and(|started| now.saturating_duration_since(started) >= Duration::from_secs(18))
+                {
+                    let reason = "Тайм-аут запуска ядра (18 сек)".to_string();
+                    graceful_disable_tun_if_needed(
+                        &http,
+                        cfg.settings.connection_mode == ConnectionMode::VpnTun,
+                        &conn_state,
+                    )
+                    .await;
+                    stop_connection(
+                        &mut runner,
+                        &mut telemetry,
+                        &mut conn_state,
+                        &mut connected_since,
+                        &mut connected_server,
+                        &mut active_proxy_map,
+                    );
+                    conn_state = ConnectionState::Error(reason.clone());
+                    push_log(&logs, "core", LogLevel::Warn, &reason);
+                    recovery.connecting_since = None;
+                    if let Some(delay_s) = recovery.schedule_retry(now, &reason) {
+                        push_log(
+                            &logs,
+                            "core",
+                            LogLevel::Info,
+                            format!("Автовосстановление через {delay_s} сек ({}/4)", recovery.attempts),
+                        );
+                    }
+                }
+
+                // Detect unexpected core exit.
                 if matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) && !runner.is_citrus_running() {
                     let reason = logs
                         .lock()
@@ -334,20 +412,31 @@ async fn run_backend_loop(
                         .map(|e| format!("Ядро остановлено: {}", e.message))
                         .unwrap_or_else(|| "Процесс ядра завершился неожиданно".to_string());
                     conn_state = ConnectionState::Error(reason.clone());
-                    push_log(&logs, "core", LogLevel::Error, reason);
+                    push_log(&logs, "core", LogLevel::Error, &reason);
                     connected_since = None;
                     connected_server = None;
                     ping_in_flight = false;
                     failover_in_flight = false;
                     consecutive_ping_failures = 0;
+                    recovery.connecting_since = None;
+                    recovery.connected_since_mono = None;
                     let _ = disable_system_proxy();
                     telemetry.reset();
+                    if let Some(delay_s) = recovery.schedule_retry(now, &reason) {
+                        push_log(
+                            &logs,
+                            "core",
+                            LogLevel::Warn,
+                            format!("Автовосстановление после сбоя ядра через {delay_s} сек ({}/4)", recovery.attempts),
+                        );
+                    }
                 } else if conn_state == ConnectionState::Connecting && runner.is_citrus_running() {
                     // Transition to Connected once Clash API answers, then immediately measure active node latency.
                     if let Some(sample) = telemetry.poll(&http, CLASH_API_ADDR).await {
                         conn_state = ConnectionState::Connected;
                         connected_since = Some(Local::now().timestamp());
                         consecutive_ping_failures = 0;
+                        recovery.on_connected(now);
                         if let Some(ref node) = connected_server {
                             ping_in_flight = true;
                             next_ping_at = now + Duration::from_secs(12);
@@ -367,6 +456,110 @@ async fn run_backend_loop(
                         );
                         wake();
                         continue;
+                    }
+                }
+
+                if conn_state == ConnectionState::Connected {
+                    recovery.check_stable_reset(now);
+                }
+
+                // Post-wake / crash auto-recovery tick
+                if !recovery.suspended && recovery.next_retry_at.is_some_and(|t| now >= t) {
+                    recovery.next_retry_at = None;
+                    if recovery.desired_zapret && !runner.is_zapret_running() && is_elevated() {
+                        match runner.start_zapret(
+                            &cfg.settings.selected_zapret_preset,
+                            cfg.settings.game_filter,
+                            cfg.settings.telegram_dpi_enabled,
+                        ) {
+                            Ok(()) => {
+                                active_zapret = Some(cfg.settings.selected_zapret_preset.clone());
+                                push_log(&logs, "zapret", LogLevel::Info, "Zapret автоматически восстановлен после сна");
+                            }
+                            Err(e) => push_log(&logs, "zapret", LogLevel::Warn, e),
+                        }
+                    }
+                    recovery.zapret_wake_check = false;
+
+                    if recovery.desired_connected {
+                        let healthy_running = conn_state == ConnectionState::Connected
+                            && runner.is_citrus_running()
+                            && telemetry.poll(&http, CLASH_API_ADDR).await.is_some();
+
+                        if healthy_running {
+                            recovery.attempts = 0;
+                            next_ping_at = now;
+                        } else {
+                            let target_node = recovery
+                                .desired_server_id
+                                .as_deref()
+                                .and_then(|id| cfg.nodes.iter().find(|n| n.id == id).cloned())
+                                .or_else(|| select_node_for_connect(&cfg));
+
+                            if let Some(node) = target_node {
+                                let attempt_num = recovery.attempts + 1;
+                                push_log(
+                                    &logs,
+                                    "core",
+                                    LogLevel::Info,
+                                    format!("Автовосстановление соединения (попытка {attempt_num}/4)..."),
+                                );
+                                graceful_disable_tun_if_needed(
+                                    &http,
+                                    cfg.settings.connection_mode == ConnectionMode::VpnTun,
+                                    &conn_state,
+                                )
+                                .await;
+                                stop_connection(
+                                    &mut runner,
+                                    &mut telemetry,
+                                    &mut conn_state,
+                                    &mut connected_since,
+                                    &mut connected_server,
+                                    &mut active_proxy_map,
+                                );
+                                match start_connection(
+                                    &node,
+                                    &cfg,
+                                    &mut runner,
+                                    &mut telemetry,
+                                    &mut conn_state,
+                                    &mut connected_since,
+                                    &mut connected_server,
+                                    &mut active_proxy_map,
+                                    &logs,
+                                ) {
+                                    Ok(()) => recovery.on_connecting_started(now),
+                                    Err(err) => {
+                                        recovery.connecting_since = None;
+                                        if let Some(delay_s) = recovery.schedule_retry(now, &err) {
+                                            push_log(
+                                                &logs,
+                                                "core",
+                                                LogLevel::Warn,
+                                                format!(
+                                                    "Не удалось восстановить соединение ({err}), повтор через {delay_s} сек"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            } else {
+                                recovery.desired_connected = false;
+                            }
+                        }
+                    }
+                } else if !recovery.suspended && recovery.zapret_wake_check && !recovery.desired_connected {
+                    recovery.zapret_wake_check = false;
+                    if recovery.desired_zapret && !runner.is_zapret_running() && is_elevated() {
+                        if let Ok(()) = runner.start_zapret(
+                            &cfg.settings.selected_zapret_preset,
+                            cfg.settings.game_filter,
+                            cfg.settings.telegram_dpi_enabled,
+                        ) {
+                            active_zapret = Some(cfg.settings.selected_zapret_preset.clone());
+                            push_log(&logs, "zapret", LogLevel::Info, "Zapret автоматически восстановлен после сна");
+                        }
                     }
                 }
 
@@ -520,7 +713,7 @@ async fn run_backend_loop(
                                         &logs,
                                         "ping",
                                         LogLevel::Warn,
-                                        "Узел не ответил, повторная проверка через 3 сек...",
+                                        "Сервер не ответил, повторная проверка через 3 сек...",
                                     );
                                     next_ping_at =
                                         tokio::time::Instant::now() + Duration::from_secs(3);
@@ -530,7 +723,7 @@ async fn run_backend_loop(
                                         &logs,
                                         "core",
                                         LogLevel::Warn,
-                                        "Связь с текущим узлом потеряна — поиск живого узла...",
+                                        "Связь с текущим сервером потеряна — поиск живого сервера...",
                                     );
                                     let active_grp = connected_server
                                         .as_ref()
@@ -596,7 +789,7 @@ async fn run_backend_loop(
                                             "core",
                                             LogLevel::Info,
                                             format!(
-                                                "Автопереключение на живой узел «{}» ({ms} ms)",
+                                                "Автопереключение на живой сервер «{}» ({ms} ms)",
                                                 new_node.name
                                             ),
                                         );
@@ -631,14 +824,16 @@ async fn run_backend_loop(
                                     &mut active_proxy_map,
                                 );
                                 consecutive_ping_failures = 0;
+                                recovery.connecting_since = None;
+                                recovery.connected_since_mono = None;
                                 conn_state = ConnectionState::Error(
-                                    "Обрыв связи: узел не отвечает, переподключитесь".to_string(),
+                                    "Обрыв связи: сервер не отвечает, переподключитесь".to_string(),
                                 );
                                 push_log(
                                     &logs,
                                     "core",
                                     LogLevel::Error,
-                                    "Соединение разорвано: активный и резервные узлы не отвечают",
+                                    "Соединение разорвано: активный и резервные серверы не отвечают",
                                 );
                             }
                         }
@@ -841,13 +1036,15 @@ async fn run_backend_loop(
                 match act {
                     UiAction::ConnectSelected => {
                         if let Some(node) = select_node_for_connect(&cfg) {
+                            let now_mono = tokio::time::Instant::now();
+                            recovery.on_user_connect(Some(node.id.clone()), now_mono);
                             graceful_disable_tun_if_needed(
                                 &http,
                                 cfg.settings.connection_mode == ConnectionMode::VpnTun,
                                 &conn_state,
                             )
                             .await;
-                            let _ = start_connection(
+                            match start_connection(
                                 &node,
                                 &cfg,
                                 &mut runner,
@@ -857,13 +1054,21 @@ async fn run_backend_loop(
                                 &mut connected_server,
                                 &mut active_proxy_map,
                                 &logs,
-                            );
+                            ) {
+                                Ok(()) => recovery.on_connecting_started(now_mono),
+                                Err(err) => {
+                                    recovery.connecting_since = None;
+                                    let _ = recovery.schedule_retry(now_mono, &err);
+                                }
+                            }
                         } else {
+                            recovery.on_user_disconnect();
                             conn_state = ConnectionState::Error("Сначала добавьте сервер или подписку".to_string());
                         }
                     }
                     UiAction::QuickConnect => {
                         if matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
+                            recovery.on_user_disconnect();
                             graceful_disable_tun_if_needed(
                                 &http,
                                 cfg.settings.connection_mode == ConnectionMode::VpnTun,
@@ -872,9 +1077,11 @@ async fn run_backend_loop(
                             .await;
                             stop_connection(&mut runner, &mut telemetry, &mut conn_state, &mut connected_since, &mut connected_server, &mut active_proxy_map);
                         } else if let Some(node) = pick_fastest_or_selected(&cfg) {
+                            let now_mono = tokio::time::Instant::now();
+                            recovery.on_user_connect(Some(node.id.clone()), now_mono);
                             cfg.settings.selected_server_id = Some(node.id.clone());
                             let _ = save_config(&cfg);
-                            let _ = start_connection(
+                            match start_connection(
                                 &node,
                                 &cfg,
                                 &mut runner,
@@ -884,12 +1091,20 @@ async fn run_backend_loop(
                                 &mut connected_server,
                                 &mut active_proxy_map,
                                 &logs,
-                            );
+                            ) {
+                                Ok(()) => recovery.on_connecting_started(now_mono),
+                                Err(err) => {
+                                    recovery.connecting_since = None;
+                                    let _ = recovery.schedule_retry(now_mono, &err);
+                                }
+                            }
                         } else {
+                            recovery.on_user_disconnect();
                             conn_state = ConnectionState::Error("Нет доступных серверов".to_string());
                         }
                     }
                     UiAction::Disconnect => {
+                        recovery.on_user_disconnect();
                         graceful_disable_tun_if_needed(
                             &http,
                             cfg.settings.connection_mode == ConnectionMode::VpnTun,
@@ -900,6 +1115,9 @@ async fn run_backend_loop(
                     }
                     UiAction::SelectServer(id) => {
                         cfg.settings.selected_server_id = Some(id.clone());
+                        if recovery.desired_connected {
+                            recovery.desired_server_id = Some(id.clone());
+                        }
                         let _ = save_config(&cfg);
                         if conn_state == ConnectionState::Connected {
                             if let (Some(node), Some(proxy_name)) = (
@@ -918,7 +1136,7 @@ async fn run_backend_loop(
                                             &logs,
                                             "core",
                                             LogLevel::Info,
-                                            format!("Узел переключён без перезапуска: {}", node.name),
+                                            format!("Сервер переключён без перезапуска: {}", node.name),
                                         );
                                     }
                                     Err(e) => {
@@ -947,13 +1165,15 @@ async fn run_backend_loop(
                     UiAction::RestartCore => {
                         let node_opt = connected_server.clone().or_else(|| select_node_for_connect(&cfg));
                         if let Some(node) = node_opt {
+                            let now_mono = tokio::time::Instant::now();
+                            recovery.on_user_connect(Some(node.id.clone()), now_mono);
                             graceful_disable_tun_if_needed(
                                 &http,
                                 cfg.settings.connection_mode == ConnectionMode::VpnTun,
                                 &conn_state,
                             )
                             .await;
-                            if start_connection(
+                            match start_connection(
                                 &node,
                                 &cfg,
                                 &mut runner,
@@ -963,12 +1183,18 @@ async fn run_backend_loop(
                                 &mut connected_server,
                                 &mut active_proxy_map,
                                 &logs,
-                            )
-                            .is_ok()
-                            {
-                                push_log(&logs, "core", LogLevel::Info, "Запуск/перезапуск ядра выполнен");
+                            ) {
+                                Ok(()) => {
+                                    recovery.on_connecting_started(now_mono);
+                                    push_log(&logs, "core", LogLevel::Info, "Запуск/перезапуск ядра выполнен");
+                                }
+                                Err(err) => {
+                                    recovery.connecting_since = None;
+                                    let _ = recovery.schedule_retry(now_mono, &err);
+                                }
                             }
                         } else {
+                            recovery.on_user_disconnect();
                             let msg = "Невозможно запустить ядро: сначала добавьте сервер или подписку".to_string();
                             conn_state = ConnectionState::Error(msg.clone());
                             push_log(&logs, "core", LogLevel::Error, msg);
@@ -1060,7 +1286,7 @@ async fn run_backend_loop(
                         } else {
                             let mut s = snapshot.write();
                             s.pulse.stage = PulseStage::Error(
-                                "Подключите узел или включите Local DPI для контрольного замера".to_string(),
+                                "Подключите сервер или включите Local DPI для контрольного замера".to_string(),
                             );
                             s.pulse.progress_pct = 0;
                             s.pulse.current_step.clear();
@@ -1110,7 +1336,7 @@ async fn run_backend_loop(
                             let parsed = parse_subscription_payload(trimmed, "Импорт");
                             let count = parsed.len();
                             if count == 0 {
-                                push_log(&logs, "subs", LogLevel::Warn, "Не удалось распознать ссылки узлов");
+                                push_log(&logs, "subs", LogLevel::Warn, "Не удалось распознать ссылки серверов");
                             } else {
                                 for n in parsed {
                                     if !cfg.nodes.iter().any(|ex| ex.id == n.id) {
@@ -1342,6 +1568,18 @@ async fn run_backend_loop(
                         cfg.settings.backdrop_intensity = val.min(100);
                         let _ = save_config(&cfg);
                     }
+                    UiAction::SetBackdropHueShift(val) => {
+                        cfg.settings.backdrop_hue_shift = val.clamp(-180, 180);
+                        let _ = save_config(&cfg);
+                    }
+                    UiAction::SetBackdropSaturation(val) => {
+                        cfg.settings.backdrop_saturation = val.clamp(60, 145);
+                        let _ = save_config(&cfg);
+                    }
+                    UiAction::SetBackdropSpeed(val) => {
+                        cfg.settings.backdrop_speed = val.min(250);
+                        let _ = save_config(&cfg);
+                    }
                     UiAction::SetBackdropAnimated(v) => {
                         cfg.settings.backdrop_animated = v;
                         let _ = save_config(&cfg);
@@ -1397,14 +1635,20 @@ async fn run_backend_loop(
                                 cfg.settings.game_filter,
                                 cfg.settings.telegram_dpi_enabled,
                             ) {
-                                Ok(()) => active_zapret = Some(cfg.settings.selected_zapret_preset.clone()),
+                                Ok(()) => {
+                                    active_zapret = Some(cfg.settings.selected_zapret_preset.clone());
+                                    recovery.desired_zapret = true;
+                                }
                                 Err(e) => {
                                     cfg.settings.zapret_enabled = false;
+                                    recovery.desired_zapret = false;
                                     let _ = save_config(&cfg);
                                     push_log(&logs, "zapret", LogLevel::Error, e);
                                 }
                             }
                         } else {
+                            recovery.desired_zapret = false;
+                            recovery.zapret_wake_check = false;
                             runner.stop_zapret();
                             active_zapret = None;
                         }
@@ -1487,6 +1731,7 @@ async fn run_backend_loop(
                         }
                     }
                     UiAction::RelaunchElevated => {
+                        recovery.on_user_disconnect();
                         graceful_disable_tun_if_needed(
                             &http,
                             cfg.settings.connection_mode == ConnectionMode::VpnTun,
@@ -1530,7 +1775,30 @@ async fn run_backend_loop(
                             continue;
                         }
                     }
+                    UiAction::SystemPowerSuspend => {
+                        recovery.on_suspend();
+                        push_log(
+                            &logs,
+                            "core",
+                            LogLevel::Info,
+                            "Система переходит в сон — ожидание пробуждения",
+                        );
+                    }
+                    UiAction::SystemPowerResume => {
+                        let now_mono = tokio::time::Instant::now();
+                        recovery.last_wall_epoch = Local::now().timestamp();
+                        recovery.on_resume(now_mono);
+                        if recovery.desired_connected || recovery.desired_zapret {
+                            push_log(
+                                &logs,
+                                "core",
+                                LogLevel::Info,
+                                "Выход из сна — проверка и восстановление соединения через 2.5 сек",
+                            );
+                        }
+                    }
                     UiAction::Shutdown => {
+                        recovery.on_user_disconnect();
                         graceful_disable_tun_if_needed(
                             &http,
                             cfg.settings.connection_mode == ConnectionMode::VpnTun,
@@ -1790,4 +2058,195 @@ fn spawn_pulse_probe(
         };
         let _ = etx.send(ev);
     })
+}
+
+const RECOVERY_MAX_ATTEMPTS: u32 = 4;
+const RECOVERY_BACKOFF_SECS: [u64; 4] = [2, 4, 8, 15];
+
+/// Returns true when the error is a permanent setup/permission issue that cannot resolve itself on retry.
+fn is_permanent_config_error(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    lower.contains("права администратора")
+        || lower.contains("нет доступных серверов")
+        || lower.contains("добавьте сервер")
+        || lower.contains("не найден")
+        || lower.contains("не удалось найти")
+}
+
+/// Bounded auto-recovery state machine for startup transient errors and OS sleep/wake transitions.
+#[derive(Debug, Clone)]
+struct RecoveryTracker {
+    desired_connected: bool,
+    desired_server_id: Option<String>,
+    desired_zapret: bool,
+    zapret_wake_check: bool,
+    attempts: u32,
+    next_retry_at: Option<tokio::time::Instant>,
+    connecting_since: Option<tokio::time::Instant>,
+    connected_since_mono: Option<tokio::time::Instant>,
+    suspended: bool,
+    last_wall_epoch: i64,
+}
+
+impl RecoveryTracker {
+    fn new(wall_epoch: i64) -> Self {
+        Self {
+            desired_connected: false,
+            desired_server_id: None,
+            desired_zapret: false,
+            zapret_wake_check: false,
+            attempts: 0,
+            next_retry_at: None,
+            connecting_since: None,
+            connected_since_mono: None,
+            suspended: false,
+            last_wall_epoch: wall_epoch,
+        }
+    }
+
+    fn on_user_connect(&mut self, server_id: Option<String>, _now: tokio::time::Instant) {
+        self.desired_connected = true;
+        self.desired_server_id = server_id;
+        self.attempts = 0;
+        self.next_retry_at = None;
+        self.connecting_since = None;
+        self.connected_since_mono = None;
+    }
+
+    fn on_connecting_started(&mut self, now: tokio::time::Instant) {
+        self.connecting_since = Some(now);
+        self.connected_since_mono = None;
+    }
+
+    fn on_user_disconnect(&mut self) {
+        self.desired_connected = false;
+        self.attempts = 0;
+        self.next_retry_at = None;
+        self.connecting_since = None;
+        self.connected_since_mono = None;
+    }
+
+    fn on_connected(&mut self, now: tokio::time::Instant) {
+        self.connecting_since = None;
+        self.next_retry_at = None;
+        self.connected_since_mono = Some(now);
+    }
+
+    fn check_stable_reset(&mut self, now: tokio::time::Instant) {
+        if self.attempts > 0
+            && self
+                .connected_since_mono
+                .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(30))
+        {
+            self.attempts = 0;
+        }
+    }
+
+    fn on_suspend(&mut self) {
+        self.suspended = true;
+        self.next_retry_at = None;
+    }
+
+    fn on_resume(&mut self, now: tokio::time::Instant) {
+        self.suspended = false;
+        self.attempts = 0;
+        self.connecting_since = None;
+        if self.desired_connected {
+            self.next_retry_at = Some(now + Duration::from_millis(2500));
+        }
+        if self.desired_zapret {
+            self.zapret_wake_check = true;
+        }
+    }
+
+    /// Fallback wake detector for Modern Standby (S0ix) when wall-clock jumps forward > 15s between ticks.
+    fn detect_wall_jump(&mut self, wall_now: i64) -> bool {
+        let jumped = wall_now - self.last_wall_epoch > 15;
+        self.last_wall_epoch = wall_now;
+        jumped
+    }
+
+    /// Schedules bounded backoff recovery if enabled, not suspended, and error is transient.
+    fn schedule_retry(&mut self, now: tokio::time::Instant, reason: &str) -> Option<u64> {
+        if !self.desired_connected || self.suspended || is_permanent_config_error(reason) {
+            return None;
+        }
+        if self.attempts >= RECOVERY_MAX_ATTEMPTS {
+            return None;
+        }
+        let delay_s = RECOVERY_BACKOFF_SECS[self.attempts as usize];
+        self.attempts += 1;
+        self.next_retry_at = Some(now + Duration::from_secs(delay_s));
+        Some(delay_s)
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn backoff_schedule_caps_at_four_attempts() {
+        let t0 = tokio::time::Instant::now();
+        let mut tracker = RecoveryTracker::new(1_000);
+        tracker.on_user_connect(Some("srv-1".into()), t0);
+
+        let delays: Vec<Option<u64>> = (0..5)
+            .map(|i| tracker.schedule_retry(t0 + Duration::from_secs(i), "Ядро завершилось с кодом 1"))
+            .collect();
+        assert_eq!(delays, vec![Some(2), Some(4), Some(8), Some(15), None]);
+    }
+
+    #[test]
+    fn permanent_errors_do_not_schedule_retry() {
+        let t0 = tokio::time::Instant::now();
+        let mut tracker = RecoveryTracker::new(1_000);
+        tracker.on_user_connect(Some("srv-1".into()), t0);
+
+        assert_eq!(
+            tracker.schedule_retry(t0, "Для режима TUN Mode требуются права администратора"),
+            None
+        );
+        assert_eq!(tracker.schedule_retry(t0, "Бинарник ядра не найден"), None);
+        assert_eq!(tracker.schedule_retry(t0, "Нет доступных серверов"), None);
+    }
+
+    #[test]
+    fn stable_connection_resets_attempts_after_30s() {
+        let t0 = tokio::time::Instant::now();
+        let mut tracker = RecoveryTracker::new(1_000);
+        tracker.on_user_connect(Some("srv-1".into()), t0);
+        assert_eq!(tracker.schedule_retry(t0, "transient"), Some(2));
+        assert_eq!(tracker.attempts, 1);
+
+        tracker.on_connected(t0 + Duration::from_secs(3));
+        tracker.check_stable_reset(t0 + Duration::from_secs(20));
+        assert_eq!(tracker.attempts, 1);
+
+        tracker.check_stable_reset(t0 + Duration::from_secs(33));
+        assert_eq!(tracker.attempts, 0);
+    }
+
+    #[test]
+    fn suspend_and_resume_reset_attempts_and_schedule_settle_check() {
+        let t0 = tokio::time::Instant::now();
+        let mut tracker = RecoveryTracker::new(1_000);
+        tracker.on_user_connect(Some("srv-1".into()), t0);
+        tracker.desired_zapret = true;
+        tracker.schedule_retry(t0, "transient");
+        tracker.schedule_retry(t0, "transient");
+        assert_eq!(tracker.attempts, 2);
+
+        tracker.on_suspend();
+        assert!(tracker.suspended);
+        assert!(tracker.next_retry_at.is_none());
+        assert_eq!(tracker.schedule_retry(t0, "transient"), None);
+
+        let t1 = t0 + Duration::from_secs(120);
+        tracker.on_resume(t1);
+        assert!(!tracker.suspended);
+        assert_eq!(tracker.attempts, 0);
+        assert!(tracker.next_retry_at.is_some());
+        assert!(tracker.zapret_wake_check);
+    }
 }

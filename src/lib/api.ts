@@ -14,7 +14,7 @@ export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in
 
 export const DEFAULT_META: AppMeta = {
   displayName: "ASTAT",
-  version: "3.2.2",
+  version: "3.3.1",
   dataDir: "%APPDATA%\\RemontyashConnect",
   mixedProxyPort: 17890,
   clashApiAddr: "127.0.0.1:19090",
@@ -81,7 +81,10 @@ function demoNode(
 const DEFAULT_SETTINGS: AppSettings = {
   dark_mode: true,
   backdrop_preset: "SpotifyWrapped",
-  backdrop_intensity: 85,
+  backdrop_intensity: 90,
+  backdrop_hue_shift: 0,
+  backdrop_saturation: 105,
+  backdrop_speed: 100,
   backdrop_animated: true,
   connection_mode: "SystemProxy",
   routing_mode: "AllExceptRu",
@@ -157,7 +160,7 @@ let demoSnapshot: UiSnapshot = {
   app_traffic: [],
   logs: [
     { timestamp: "14:02:11", source: "core", level: "Info", message: "Citrus core v1.0.0-beta.4 готов к запуску" },
-    { timestamp: "14:02:12", source: "subs", level: "Info", message: "Подписки синхронизированы: 2 шт., 6 узлов" },
+    { timestamp: "14:02:12", source: "subs", level: "Info", message: "Подписки синхронизированы: 2 шт., 6 серверов" },
     { timestamp: "14:02:13", source: "ui", level: "Info", message: "Интерфейс ASTAT инициализирован" },
   ],
   update_state: "Idle",
@@ -309,7 +312,7 @@ function applyDemoAction(action: Action) {
       case "CheckUpdates":
         demoSnapshot = { ...demoSnapshot, update_state: "Checking" };
         window.setTimeout(() => {
-          demoSnapshot = { ...demoSnapshot, update_state: { UpToDate: { version: "3.2.2" } } };
+          demoSnapshot = { ...demoSnapshot, update_state: { UpToDate: { version: "3.3.1" } } };
         }, 900);
         break;
       default:
@@ -340,6 +343,12 @@ function applyDemoAction(action: Action) {
     setDemoSetting("backdrop_preset", action.SetBackdropPreset);
   } else if ("SetBackdropIntensity" in action) {
     setDemoSetting("backdrop_intensity", action.SetBackdropIntensity);
+  } else if ("SetBackdropHueShift" in action) {
+    setDemoSetting("backdrop_hue_shift", action.SetBackdropHueShift);
+  } else if ("SetBackdropSaturation" in action) {
+    setDemoSetting("backdrop_saturation", action.SetBackdropSaturation);
+  } else if ("SetBackdropSpeed" in action) {
+    setDemoSetting("backdrop_speed", action.SetBackdropSpeed);
   } else if ("SetBackdropAnimated" in action) {
     setDemoSetting("backdrop_animated", action.SetBackdropAnimated);
   } else if ("SetShowMascot" in action) {
@@ -414,7 +423,7 @@ function applyDemoAction(action: Action) {
       ...demoSnapshot,
       logs: [
         ...demoSnapshot.logs,
-        { timestamp: "сейчас", source: "import", level: "Info", message: `Импортирован узел: ${action.ImportTextOrUri.slice(0, 28)}…` },
+        { timestamp: "сейчас", source: "import", level: "Info", message: `Импортирован сервер: ${action.ImportTextOrUri.slice(0, 28)}…` },
       ],
     };
   }

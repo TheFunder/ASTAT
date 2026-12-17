@@ -1,20 +1,22 @@
+import { useEffect } from "react";
 import type { UpdateState } from "../types";
 import { formatBytes } from "../lib/format";
+import { Icon } from "./Icons";
 import { ProgressBar } from "./ui";
 
 export const ANNOUNCEMENT = {
-  id: "v3.2.1",
-  eyebrow: "GLASSMORPHISM • V3.2.1",
-  title: "ASTAT 3.2.1",
+  id: "v3.3.0",
+  eyebrow: "ОБНОВЛЕНИЕ • V3.3.0",
+  title: "ASTAT 3.3.0",
   description:
-    "Полная перестройка интерфейса на базе гласморфизма: матовые полупрозрачные панели с рассеянным размытием фона, тонкая световая кромка, плавающая объёмная фигура под выбранную тему и волна подключения.",
+    "Большое обновление визуальной эстетики и надёжности: воздушная светлая тема, мягкие контуры карточек, автовосстановление соединения после сна и свободное перетаскивание окна.",
   items: [
-    "Плавающий 3D-объём на WebGL2 без резких полос, сеток и шума — мягко переливается и подстраивается под любую из 7 палитр и светлую/тёмную тему в настройках.",
-    "Матовые стеклянные панели с реальным размытием фона сквозь карточку, микро-зерном и острой световой гранью по краю.",
-    "Световая волна (ripple) при подключении расходится от кнопки питания через весь фон и мягко искажает объёмную фигуру.",
-    "Полная выгрузка WebGL2-контекста и пауза анимаций при сворачивании окна или уходе в трей.",
+    "Автовосстановление после запуска и выхода из сна: ядро аккуратно перезапускает соединение без лишних кликов и без бесконечных циклов при ошибках конфигурации.",
+    "Чистая светлая тема и спокойные границы карточек: убраны лишние блики, тёмная виньетка по краям и грязные тени.",
+    "12 выразительных цветовых палитр и гибкая настройка фона (выразительность, насыщенность, сдвиг оттенка) с мягким перетеканием при смене темы.",
+    "Перетаскивание окна за пустое пространство и верхнюю панель, стабильная панель уведомлений и дружелюбные карточки ошибок.",
   ],
-  footer: "ASTAT · RELEASE 3.2.1",
+  footer: "ASTAT · RELEASE 3.3.0",
 };
 
 export function AnnouncementModal({
@@ -24,12 +26,38 @@ export function AnnouncementModal({
   onClose: () => void;
   onLaunchPulse?: () => void;
 }) {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
   return (
-    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Что нового в ASTAT 3.2.1">
-      <div className="modal-card w-[600px] max-w-full">
+    <div
+      className="modal-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Что нового в ASTAT 3.3.0"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="modal-card w-[600px] max-w-full" onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-body" style={{ padding: "22px 24px 20px" }}>
-          <div className="text-[10.5px] font-mono uppercase tracking-[0.16em]" style={{ color: "var(--text-muted)" }}>
-            {ANNOUNCEMENT.eyebrow}
+          <div className="flex items-start justify-between gap-3">
+            <div className="text-[10.5px] font-mono uppercase tracking-[0.16em]" style={{ color: "var(--text-muted)" }}>
+              {ANNOUNCEMENT.eyebrow}
+            </div>
+            <button
+              type="button"
+              className="gear-btn"
+              onClick={onClose}
+              aria-label="Закрыть"
+            >
+              <Icon name="close" size={14} />
+            </button>
           </div>
           <h2 className="font-display font-bold text-[24px] leading-tight mt-2" style={{ color: "var(--text-1)" }}>
             {ANNOUNCEMENT.title}

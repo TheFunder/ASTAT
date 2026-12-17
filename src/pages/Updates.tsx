@@ -1,6 +1,6 @@
 import type { UpdateState } from "../types";
 import type { PageProps } from "./types";
-import { formatBytes, stripVersion } from "../lib/format";
+import { formatBytes, humanizeError, stripVersion } from "../lib/format";
 import { Icon } from "../components/Icons";
 import {
   GlassCard,
@@ -8,6 +8,7 @@ import {
   PageTitle,
   ProgressBar,
   SectionLabel,
+  StateCard,
 } from "../components/ui";
 
 function channelOf(version: string): string {
@@ -156,22 +157,20 @@ function UpdateStateView({
   }
 
   if ("Failed" in state) {
+    const info = humanizeError(state.Failed);
     return (
-      <div>
-        <div className="flex items-start gap-2.5">
-          <StatusDot color="var(--danger)" />
-          <span className="text-[13px] leading-relaxed" style={{ color: "var(--danger)" }}>
-            {state.Failed}
-          </span>
-        </div>
-        <button
-          type="button"
-          className="btn btn-glass h-[32px] px-3.5 mt-2.5"
-          onClick={onCheck}
-        >
-          Повторить проверку
-        </button>
-      </div>
+      <StateCard
+        compact
+        tone="danger"
+        icon={info.kind === "offline" ? "wifi-off" : "alert-circle"}
+        title={info.title}
+        description={info.description}
+        actions={
+          <button type="button" className="btn btn-glass min-h-[32px] px-3.5" onClick={onCheck}>
+            Повторить проверку
+          </button>
+        }
+      />
     );
   }
 

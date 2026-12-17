@@ -75,6 +75,24 @@ pub fn emergency_cleanup() {
 
 static CITRUS_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static ZAPRET_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static POWER_CB: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+/// Registers a callback invoked on Windows suspend (`false`) and wake/resume (`true`).
+pub fn register_power_callback(cb: std::sync::Arc<dyn Fn(bool) + Send + Sync>) {
+    if let Ok(mut guard) = POWER_CB.lock() {
+        *guard = Some(cb);
+    }
+}
+
+#[cfg(windows)]
+fn notify_power_event(resumed: bool) {
+    if let Ok(guard) = POWER_CB.lock() {
+        if let Some(cb) = guard.as_ref() {
+            cb(resumed);
+        }
+    }
+}
 
 pub fn set_tracked_citrus_pid(pid: u32) {
     CITRUS_PID.store(pid, Ordering::SeqCst);
@@ -371,8 +389,9 @@ mod imp {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, MSG,
-        RegisterClassW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, TranslateMessage,
-        WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
+        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, RegisterClassW, SW_RESTORE,
+        SW_SHOW, SetForegroundWindow, ShowWindow, TranslateMessage, WM_ENDSESSION,
+        WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
     };
 
     use super::SingleInstanceGuard;
@@ -737,6 +756,15 @@ mod imp {
                     super::emergency_cleanup();
                 }
                 0
+            }
+            WM_POWERBROADCAST => {
+                let event = wparam as u32;
+                if event == PBT_APMSUSPEND {
+                    super::notify_power_event(false);
+                } else if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
+                    super::notify_power_event(true);
+                }
+                1
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }

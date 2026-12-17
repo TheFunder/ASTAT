@@ -9,9 +9,17 @@ import {
   PillSwitch,
   ProgressBar,
   SectionLabel,
+  StateCard,
   Tooltip,
 } from "../components/ui";
-import { cleanNodeName, formatBytes, protoBadge, protocolChip, brandLabel } from "../lib/format";
+import {
+  cleanNodeName,
+  formatBytes,
+  humanizeError,
+  protoBadge,
+  protocolChip,
+  brandLabel,
+} from "../lib/format";
 import type { ServerNode } from "../types";
 import type { PageProps } from "./types";
 
@@ -21,11 +29,11 @@ function pingColor(ms: number): string {
   return "var(--danger)";
 }
 
-const headerBtnStyle: CSSProperties = { height: 32, padding: "0 12px", fontSize: 11.5 };
-const actionBtnStyle: CSSProperties = { height: 30, padding: "0 12px", fontSize: 11.5 };
-const resetBtnStyle: CSSProperties = { height: 28, padding: "0 12px", fontSize: 11 };
-const rowChipStyle: CSSProperties = { height: 18, padding: "0 6px", fontSize: 9.5, lineHeight: 1 };
-const smallChipStyle: CSSProperties = { height: 17, padding: "0 6px", fontSize: 9, lineHeight: 1 };
+const headerBtnStyle: CSSProperties = { minHeight: 32, padding: "4px 12px", fontSize: 11.5 };
+const actionBtnStyle: CSSProperties = { minHeight: 30, padding: "4px 12px", fontSize: 11.5 };
+const resetBtnStyle: CSSProperties = { minHeight: 28, padding: "4px 12px", fontSize: 11 };
+const rowChipStyle: CSSProperties = { minHeight: 18, padding: "2px 6px", fontSize: 9.5, lineHeight: 1.2 };
+const smallChipStyle: CSSProperties = { minHeight: 17, padding: "2px 6px", fontSize: 9, lineHeight: 1.2 };
 
 export function ServersPage({ snapshot, act }: PageProps) {
   const [subName, setSubName] = useState("");
@@ -187,7 +195,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
       <PageTitle
         right={
           <div className="hide-narrow flex items-center gap-1.5 tabular-nums">
-            <span className="mini-chip">узлов: {snapshot.nodes.length}</span>
+            <span className="mini-chip">серверов: {snapshot.nodes.length}</span>
             <span className="mini-chip">подписок: {snapshot.subscriptions.length}</span>
           </div>
         }
@@ -217,7 +225,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
                     {snapshot.updating_subs ? "Обновление..." : "Обновить все"}
                   </button>
                 </Tooltip>
-                <Tooltip tip="Замерить задержку всех узлов">
+                <Tooltip tip="Замерить задержку всех серверов">
                   <button
                     type="button"
                     className="btn btn-glass"
@@ -350,10 +358,20 @@ export function ServersPage({ snapshot, act }: PageProps) {
                             style={{
                               color: sub.last_error ? "var(--danger)" : "var(--text-muted)",
                             }}
-                            title={meta}
+                            title={sub.last_error ? humanizeError(sub.last_error).description : meta}
                           >
-                            {meta}
+                            {sub.last_error ? humanizeError(sub.last_error).title : meta}
                           </div>
+                          {sub.last_error ? (
+                            <button
+                              type="button"
+                              className="text-[10.5px] font-semibold shrink-0 hover:underline"
+                              style={{ color: "var(--accent)" }}
+                              onClick={() => act({ RefreshSubscription: sub.id })}
+                            >
+                              Повторить
+                            </button>
+                          ) : null}
                           {ratio !== null ? (
                             <div className="w-[64px] shrink-0" title={trafficTitle}>
                               <ProgressBar
@@ -418,7 +436,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
             >
               <Icon name="link" size={14} />
               <span className="truncate">
-                Подписок пока нет — вставьте ссылку подписки или импортируйте узел.
+                Подписок пока нет — вставьте ссылку подписки или импортируйте сервер.
               </span>
             </div>
           )}
@@ -426,10 +444,10 @@ export function ServersPage({ snapshot, act }: PageProps) {
 
         {inspected ? (
           <GlassCard radius={24} className="shrink-0">
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <CountryFlag code={inspected.country_code} size={28} />
 
-              <div className="min-w-0 flex-1">
+              <div className="min-w-[160px] flex-1">
                 <div className="flex min-w-0 items-center gap-2">
                   <span
                     className="truncate text-[14px] font-semibold"
@@ -461,7 +479,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
                 </div>
               </div>
 
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex flex-wrap shrink-0 items-center gap-1.5">
                 <button
                   type="button"
                   className="btn btn-glass"
@@ -475,7 +493,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
                     type="button"
                     className="btn btn-glass"
                     style={actionBtnStyle}
-                    title="Копировать ссылку узла"
+                    title="Копировать ссылку сервера"
                     onClick={() => copyText(`node:${inspected.id}`, inspected.raw_uri ?? "")}
                   >
                     <Icon
@@ -525,7 +543,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
         >
           <div className="flex shrink-0 items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2.5">
-              <SectionLabel>Узлы ({snapshot.nodes.length})</SectionLabel>
+              <SectionLabel>Серверы ({snapshot.nodes.length})</SectionLabel>
               {snapshot.testing_delays ? (
                 <span
                   className="flex shrink-0 items-center gap-1.5 font-mono text-[10px]"
@@ -583,35 +601,39 @@ export function ServersPage({ snapshot, act }: PageProps) {
 
           <div className="scroll-thin mt-2 min-h-0 flex-1 overflow-y-auto pr-1">
             {filtered.length === 0 ? (
-              <div className="empty-card flex h-full min-h-[160px] flex-col items-center justify-center gap-2">
-                <div
-                  className="telemetry-icon"
-                  style={{ width: 38, height: 38, flex: "0 0 38px" }}
-                >
-                  <Icon name="servers" size={18} />
-                </div>
-                <div className="text-[13px]" style={{ color: "var(--text-2)" }}>
-                  Список серверов пуст.
-                </div>
-                <div
-                  className="max-w-[320px] text-[11.5px]"
-                  style={{ color: "var(--text-muted)" }}
-                >
-                  {snapshot.nodes.length === 0
-                    ? "Добавьте подписку или импортируйте ссылку в блоке выше."
-                    : "Измените поисковый запрос или выберите другую группу."}
-                </div>
-                {snapshot.nodes.length > 0 ? (
-                  <button
-                    type="button"
-                    className="btn btn-glass mt-1"
-                    style={resetBtnStyle}
-                    onClick={resetFilters}
-                  >
-                    Сбросить фильтры
-                  </button>
-                ) : null}
-              </div>
+              <StateCard
+                className="min-h-[168px] justify-center"
+                icon={snapshot.nodes.length === 0 ? "servers" : "search"}
+                tone={snapshot.nodes.length === 0 ? "accent" : "neutral"}
+                title={snapshot.nodes.length === 0 ? "Серверов пока нет" : "Ничего не найдено"}
+                description={
+                  snapshot.nodes.length === 0
+                    ? "Вставьте ссылку подписки или ключ доступа выше — список сразу появится здесь."
+                    : "По вашему фильтру или запросу серверы не найдены."
+                }
+                actions={
+                  snapshot.nodes.length > 0 ? (
+                    <button
+                      type="button"
+                      className="btn btn-glass"
+                      style={resetBtnStyle}
+                      onClick={resetFilters}
+                    >
+                      Сбросить фильтры
+                    </button>
+                  ) : snapshot.subscriptions.length > 0 ? (
+                    <button
+                      type="button"
+                      className="btn btn-glass"
+                      style={resetBtnStyle}
+                      disabled={snapshot.updating_subs}
+                      onClick={() => act("RefreshAllSubscriptions")}
+                    >
+                      Обновить подписки
+                    </button>
+                  ) : undefined
+                }
+              />
             ) : (
               <div className="space-y-1">
                 {filtered.map((node) => {
@@ -700,8 +722,8 @@ export function ServersPage({ snapshot, act }: PageProps) {
                         </button>
                         <button
                           type="button"
-                          title="Удалить узел"
-                          aria-label="Удалить узел"
+                          title="Удалить сервер"
+                          aria-label="Удалить сервер"
                           className="grid h-7 w-7 place-items-center rounded-[9px] transition-colors hover:bg-[var(--close-hover)]"
                           style={{ color: "var(--text-muted)" }}
                           onClick={(event) => {

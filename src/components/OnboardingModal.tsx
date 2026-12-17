@@ -153,7 +153,7 @@ export function OnboardingModal({
               Подключение или локальный режим
             </h2>
             <p className="text-[13px] leading-relaxed mt-1.5" style={{ color: "var(--text-2)" }}>
-              Вставьте ссылку подписки или ключ узла (<span className="font-mono text-[11.5px]">vless://</span>,{" "}
+              Вставьте ссылку подписки или ключ доступа (<span className="font-mono text-[11.5px]">vless://</span>,{" "}
               <span className="font-mono text-[11.5px]">hy2://</span>, <span className="font-mono text-[11.5px]">trojan://</span>),
               либо запустите бесплатный локальный DPI-обход без внешнего сервера.
             </p>

@@ -15,6 +15,7 @@ export function Titlebar({
   dark,
   subscriptions,
   unread,
+  announcementOpen = false,
   onToggleTheme,
   onOpenAnnouncement,
   onNavigate,
@@ -22,6 +23,7 @@ export function Titlebar({
   dark: boolean;
   subscriptions: Subscription[];
   unread: boolean;
+  announcementOpen?: boolean;
   onToggleTheme: () => void;
   onOpenAnnouncement: () => void;
   onNavigate: (tab: Tab) => void;
@@ -46,23 +48,35 @@ export function Titlebar({
 
   const rawProfile = subscriptions.find((s) => s.name.trim())?.name.trim() ?? "Профиль ASTAT";
   const profile = brandLabel(rawProfile);
-  const display = Array.from(profile).slice(0, 18).join("");
 
-  const beginDrag = (event: React.PointerEvent) => {
-    if (event.button !== 0) return;
+  const handleHeaderDrag = (event: React.PointerEvent<HTMLElement>) => {
+    if (event.button !== 0 || event.detail > 1) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("button, .profile-pill, .window-capsule")) return;
     event.preventDefault();
     void windowStartDrag();
   };
 
+  const handleHeaderDoubleClick = (event: React.MouseEvent<HTMLElement>) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("button, .profile-pill, .window-capsule")) return;
+    void windowToggleMaximize();
+  };
+
   return (
-    <header className="topbar shrink-0">
+    <header
+      className="topbar shrink-0"
+      onPointerDown={handleHeaderDrag}
+      onDoubleClick={handleHeaderDoubleClick}
+    >
       <button
         type="button"
         className="profile-pill"
         onClick={() => onNavigate("servers")}
         aria-label="Профиль и подписки"
+        title={profile}
       >
-        <span className="avatar">
+        <span className="avatar shrink-0">
           <img
             src="/astat-logo.png"
             alt=""
@@ -70,26 +84,22 @@ export function Titlebar({
             draggable={false}
           />
         </span>
-        <span className="truncate text-[12.5px] font-semibold" style={{ color: "var(--text-1)" }}>
-          {display}
+        <span className="truncate min-w-0 text-[12.5px] font-semibold" style={{ color: "var(--text-1)" }}>
+          {profile}
         </span>
         <Icon name="chevron-down" size={13} className="ml-auto shrink-0" />
       </button>
 
-      <div
-        className="topbar-drag"
-        onPointerDown={beginDrag}
-        onDoubleClick={() => void windowToggleMaximize()}
-        aria-hidden="true"
-      />
+      <div className="flex-1 min-w-4 h-full" aria-hidden="true" />
 
-      <div className="flex items-center gap-2 ml-auto relative z-10">
+      <div className="flex items-center gap-2 ml-auto relative z-10 shrink-0">
         <Tooltip tip="Уведомления" placement="bottom">
           <button
             type="button"
             className="icon-btn"
             onClick={onOpenAnnouncement}
             aria-label="Уведомления"
+            aria-expanded={announcementOpen}
           >
             <Icon name="bell" size={17} />
             {unread ? (

@@ -279,10 +279,10 @@ pub async fn select_citrus_proxy(
         .timeout(Duration::from_secs(4))
         .send()
         .await
-        .map_err(|e| format!("Ошибка переключения узла через Citrus API: {e}"))?;
+        .map_err(|e| format!("Ошибка переключения сервера через Citrus API: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!(
-            "Citrus API отклонил переключение узла (HTTP {})",
+            "Citrus API отклонил переключение сервера (HTTP {})",
             resp.status().as_u16()
         ));
     }

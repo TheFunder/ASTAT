@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Action, AppSettings, AppTrafficRow, ServerNode, UiSnapshot } from "../types";
 import type { PageProps } from "./types";
 import {
@@ -6,10 +6,11 @@ import {
   formatDuration,
   formatRate,
   cleanNodeName,
+  humanizeError,
   protocolChip,
 } from "../lib/format";
 import { CountryFlag, Icon } from "../components/Icons";
-import { Toggle, useTicker } from "../components/ui";
+import { StateCard, Toggle, useTicker } from "../components/ui";
 import type { RippleOrigin } from "../components/GlassBackdrop";
 
 export interface HomeProps extends PageProps {
@@ -189,21 +190,6 @@ export function HomePage({
             ? "Повышенная задержка"
             : "Высокий пинг";
 
-  const quickNodes = useMemo(() => {
-    const others = snapshot.nodes.filter((n) => n.id !== selected?.id);
-    const favSet = new Set(settings.favorite_server_ids);
-    return [...others]
-      .sort((a, b) => {
-        const fa = favSet.has(a.id) ? 0 : 1;
-        const fb = favSet.has(b.id) ? 0 : 1;
-        if (fa !== fb) return fa - fb;
-        const da = a.delay_ms ?? 99_999;
-        const db = b.delay_ms ?? 99_999;
-        return da - db;
-      })
-      .slice(0, 2);
-  }, [snapshot.nodes, selected?.id, settings.favorite_server_ids]);
-
   const handlePrimaryPower = () => {
     measurePowerOrigin();
     if (isActive) {
@@ -241,7 +227,7 @@ export function HomePage({
             </button>
           ) : (
             <span className="chip tabular-nums" style={{ color: "var(--text-2)" }}>
-              Узлов: {snapshot.nodes.length}
+              Серверов: {snapshot.nodes.length}
             </span>
           )}
         </div>
@@ -335,11 +321,7 @@ export function HomePage({
               <div className="flex items-center gap-2.5 shrink-0">
                 <div ref={powerWrapRef} className="power-wrap">
                   {!paused && rippleKey > 0 ? (
-                    <>
-                      <span key={`r1-${rippleKey}`} className="ripple-ring" style={{ animationDelay: "0ms" }} />
-                      <span key={`r2-${rippleKey}`} className="ripple-ring" style={{ animationDelay: "180ms" }} />
-                      <span key={`r3-${rippleKey}`} className="ripple-ring" style={{ animationDelay: "360ms" }} />
-                    </>
+                    <span key={`bloom-${rippleKey}`} className="power-bloom" />
                   ) : null}
                   {!paused && isConnected ? <span className="breath-ring" /> : null}
                   <button
@@ -358,14 +340,14 @@ export function HomePage({
                       isActive
                         ? "Отключить"
                         : snapshot.nodes.length === 0
-                          ? "Добавить узел"
+                          ? "Добавить сервер"
                           : "Подключить"
                     }
                     title={
                       isActive
                         ? "Отключить"
                         : snapshot.nodes.length === 0
-                          ? "Добавить узел"
+                          ? "Добавить сервер"
                           : "Подключить"
                     }
                   >
@@ -403,8 +385,8 @@ export function HomePage({
                 <Icon name="search" size={14} className="shrink-0" />
                 <span className="text-[12.5px] flex-1 truncate">
                   {snapshot.nodes.length > 0
-                    ? `Выбрать узел (${snapshot.nodes.length})...`
-                    : "Добавить подписку или узел..."}
+                    ? `Выбрать сервер (${snapshot.nodes.length})...`
+                    : "Добавить подписку или сервер..."}
                 </span>
                 <Icon name="chevron-right" size={14} className="shrink-0" />
               </button>
@@ -465,6 +447,48 @@ export function HomePage({
           </div>
         </div>
 
+        {isErrored && typeof snapshot.connection === "object" && "Error" in snapshot.connection ? (() => {
+          const info = humanizeError(snapshot.connection.Error);
+          return (
+            <StateCard
+              compact
+              tone="danger"
+              icon={info.kind === "offline" ? "wifi-off" : info.kind === "server" ? "cloud-off" : "alert-circle"}
+              title={info.title}
+              description={info.description}
+              actions={
+                <>
+                  {info.kind === "admin" ? (
+                    <button
+                      type="button"
+                      className="btn btn-accent min-h-[30px] px-3 text-[12px]"
+                      onClick={() => act("RelaunchElevated")}
+                    >
+                      Права (UAC)
+                    </button>
+                  ) : null}
+                  {snapshot.nodes.length > 0 ? (
+                    <button
+                      type="button"
+                      className="btn btn-accent min-h-[30px] px-3 text-[12px]"
+                      onClick={() => act("ConnectSelected")}
+                    >
+                      Повторить
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn btn-glass min-h-[30px] px-3 text-[12px]"
+                    onClick={() => navigate("servers")}
+                  >
+                    Серверы
+                  </button>
+                </>
+              }
+            />
+          );
+        })() : null}
+
         {/* Bottom Balanced Bento Row (Fills viewport height cleanly with no dead space) */}
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3 flex-1 min-h-[214px]">
           {/* Speed & Live Sparkline */}
@@ -524,7 +548,7 @@ export function HomePage({
             style={{ borderRadius: 24, padding: 16 }}
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="section-label">ЗАДЕРЖКА УЗЛА</span>
+              <span className="section-label">ЗАДЕРЖКА СЕРВЕРА</span>
               <button
                 type="button"
                 className="font-mono text-[11px] hover:underline disabled:opacity-50"
@@ -560,33 +584,9 @@ export function HomePage({
             </div>
 
             <div className="pt-2 border-t" style={{ borderColor: "var(--glass-border)" }}>
-              {quickNodes.length > 0 ? (
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span className="text-[10.5px] font-mono shrink-0" style={{ color: "var(--text-muted)" }}>
-                    Быстро:
-                  </span>
-                  {quickNodes.map((n) => (
-                    <button
-                      key={n.id}
-                      type="button"
-                      className="btn btn-glass h-[26px] px-2 text-[11px] flex-1 min-w-0 justify-between"
-                      onClick={() => act({ SelectServer: n.id })}
-                      title={n.name}
-                    >
-                      <span className="truncate">{cleanNodeName(n.name, n.country_code)}</span>
-                      {n.delay_ms !== null ? (
-                        <span className="font-mono text-[10px] shrink-0" style={{ color: "var(--ping-ok)" }}>
-                          {n.delay_ms}
-                        </span>
-                      ) : null}
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <div className="text-[11px] font-mono truncate" style={{ color: "var(--text-muted)" }}>
-                  Нажмите на шкалу для замера пинга узлов
-                </div>
-              )}
+              <div className="text-[11px] font-mono truncate" style={{ color: "var(--text-muted)" }}>
+                Нажмите на шкалу для обновления замера
+              </div>
             </div>
           </div>
 

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { BackdropPreset } from "../types";
-import { getGlassPalette, type RgbVec } from "../lib/themes";
+import { getGlassPalette, getTunedGlassColors, type RgbVec } from "../lib/themes";
 
 export interface RippleOrigin {
   x: number;
@@ -10,6 +10,10 @@ export interface RippleOrigin {
 interface GlassBackdropProps {
   dark: boolean;
   preset: BackdropPreset;
+  intensity: number;
+  hueShift: number;
+  saturation: number;
+  speed?: number;
   animated: boolean;
   connected: boolean;
   rippleOrigin: RippleOrigin;
@@ -30,6 +34,7 @@ uniform vec2 u_resolution;
 uniform float u_time;
 uniform float u_connected;
 uniform float u_dark;
+uniform float u_intensity;
 uniform float u_shape_seed;
 uniform vec2 u_ripple_origin;
 uniform float u_ripple_time;
@@ -58,75 +63,86 @@ void main() {
   float minDim = max(min(res.x, res.y), 1.0);
   vec2 aspectScale = res / minDim;
 
-  // Gentle organic drift; subtly livelier when connected
-  float t = u_time * (0.62 + 0.24 * u_connected);
+  // Livelier organic drift; subtly faster when connected
+  float t = u_time * (1.05 + 0.35 * u_connected);
 
-  // Connect wavefront propagation from Power button center
+  // Soft radial velvet bloom from Power button center
   float wave = 0.0;
-  float waveTrail = 0.0;
   vec2 waveDir = vec2(0.0, 1.0);
-  if (u_ripple_time >= 0.0 && u_ripple_time < 2.25) {
-    float prog = clamp(u_ripple_time / 2.25, 0.0, 1.0);
-    float maxRadius = length(aspectScale) * 1.18;
-    float radius = pow(max(prog, 0.0001), 0.72) * maxRadius;
+  if (u_ripple_time >= 0.0 && u_ripple_time < 1.85) {
+    float prog = clamp(u_ripple_time / 1.85, 0.0, 1.0);
+    float maxRadius = length(aspectScale) * 1.12;
+    float radius = pow(max(prog, 0.0001), 0.78) * maxRadius;
     vec2 diff = (uv - u_ripple_origin) * aspectScale;
     float dist = length(diff);
     waveDir = dist > 0.0001 ? diff / dist : vec2(0.0, 1.0);
-    float fade = (1.0 - smoothstep(0.58, 1.0, prog)) * smoothstep(0.0, 0.05, prog);
-    float sigma = mix(0.036, 0.090, prog);
-    float w1 = exp(-((dist - radius) * (dist - radius)) / (2.0 * sigma * sigma));
-    float r2 = max(radius - 0.10, 0.0);
-    float w2 = exp(-((dist - r2) * (dist - r2)) / (2.0 * (sigma * 0.88) * (sigma * 0.88))) * 0.42;
-    wave = w1 * fade;
-    waveTrail = w2 * fade;
+    float fade = (1.0 - smoothstep(0.35, 1.0, prog)) * smoothstep(0.0, 0.08, prog);
+    float sigma = mix(0.075, 0.165, prog);
+    wave = exp(-((dist - radius) * (dist - radius)) / (2.0 * sigma * sigma)) * fade;
   }
 
-  // Smooth C-infinity coordinate space with gentle organic contour warp (zero singularities/peaks)
-  vec2 p = (uv - vec2(0.52, 0.48)) * aspectScale;
-  p -= waveDir * (wave * 0.028 + waveTrail * 0.010);
+  // Smooth C-infinity coordinate space with multi-harmonic organic contour warp
+  vec2 p = (uv - vec2(0.50, 0.46)) * aspectScale;
+  p -= waveDir * (wave * 0.018);
   vec2 warp = vec2(
-    0.032 * sin(p.y * 2.1 + t * 0.34 + u_shape_seed),
-    0.028 * cos(p.x * 1.9 - t * 0.29 + u_shape_seed * 1.2)
+    0.082 * sin(p.y * 2.1 + t * 0.67 + u_shape_seed) + 0.044 * cos(p.x * 1.4 - t * 0.431 + u_shape_seed * 1.7),
+    0.076 * cos(p.x * 1.9 - t * 0.583 + u_shape_seed * 1.2) + 0.040 * sin(p.y * 1.5 + t * 0.379 - u_shape_seed * 0.9)
   );
   vec2 q = p + warp;
 
+  // Aperiodic non-repeating multi-harmonic trajectories across 5 lobes
   vec2 center = vec2(
-    0.060 * sin(t * 0.29 + u_shape_seed),
-    0.045 * cos(t * 0.23 + u_shape_seed * 1.3)
+    0.16 * sin(t * 0.53 + u_shape_seed) + 0.08 * cos(t * 0.857 - u_shape_seed * 0.7),
+    0.14 * cos(t * 0.413 + u_shape_seed * 1.3) + 0.07 * sin(t * 0.719)
   );
   vec2 corePos = center + vec2(
-    -0.16 + 0.035 * cos(t * 0.21 + u_shape_seed),
-    0.15 + 0.030 * sin(t * 0.26 - u_shape_seed)
+    -0.14 + 0.18 * cos(t * 0.371 + u_shape_seed * 1.1) + 0.09 * sin(t * 0.643),
+    0.15 + 0.16 * sin(t * 0.467 - u_shape_seed) + 0.08 * cos(t * 0.791)
   );
   vec2 crownPos = center + vec2(
-    0.19 + 0.040 * sin(t * 0.19 + u_shape_seed * 0.8),
-    -0.18 + 0.035 * cos(t * 0.24 + u_shape_seed)
+    0.16 + 0.20 * sin(t * 0.443 + u_shape_seed * 0.8) + 0.09 * cos(t * 0.733),
+    -0.15 + 0.18 * cos(t * 0.389 + u_shape_seed * 1.4) + 0.08 * sin(t * 0.691)
   );
-  vec2 bloomPos = center + vec2(0.24, -0.20);
+  vec2 bloomPos = center + vec2(
+    0.18 + 0.19 * cos(t * 0.317 - u_shape_seed * 1.5) + 0.08 * sin(t * 0.593),
+    -0.16 + 0.17 * sin(t * 0.491 + u_shape_seed * 0.6) + 0.07 * cos(t * 0.823)
+  );
+  vec2 counterPos = vec2(
+    -0.22 * aspectScale.x + 0.17 * sin(t * 0.409 + u_shape_seed * 2.1) + 0.08 * cos(t * 0.677),
+    0.24 * aspectScale.y + 0.16 * cos(t * 0.347 - u_shape_seed * 1.2) + 0.07 * sin(t * 0.761)
+  );
 
-  float breathe = 1.0 + 0.035 * sin(t * 0.38 + u_shape_seed) + 0.05 * u_connected;
+  float breatheMain = 1.0 + 0.11 * sin(t * 0.61 + u_shape_seed) + 0.055 * u_connected;
+  float breatheAlt = 1.0 + 0.12 * cos(t * 0.53 - u_shape_seed * 1.4) + 0.04 * u_connected;
+  float breatheCrown = 1.0 + 0.13 * sin(t * 0.73 + u_shape_seed * 0.5) + 0.06 * u_connected;
 
-  float gOuter = gauss(q, bloomPos, 0.88 * breathe);
-  float gMid = gauss(q, center, 0.56 * breathe);
-  float gCore = gauss(q, corePos, 0.50 * breathe);
-  float gCrown = gauss(q, crownPos, 0.46 * breathe);
+  float gOuter = gauss(q, bloomPos, 0.94 * breatheAlt);
+  float gCounter = gauss(q, counterPos, 0.76 * breatheMain);
+  float gMid = gauss(q, center, 0.60 * breatheMain);
+  float gCore = gauss(q, corePos, 0.54 * breatheAlt);
+  float gCrown = gauss(q, crownPos, 0.50 * breatheCrown);
 
-  // Clean studio canvas base with subtle radial depth
+  // Clean canvas base (zero edge darkening vignette in light mode)
   float vignette = dot(uv - vec2(0.5), uv - vec2(0.5));
-  vec3 col = u_base * (1.0 - vignette * (u_dark > 0.5 ? 0.18 : 0.07));
+  float vignetteDark = mix(0.0, vignette * 0.14, u_dark);
+  vec3 col = u_base * (1.0 - vignetteDark);
+
+  float strength = clamp(0.45 + u_intensity * 0.75, 0.38, 1.24);
+  float lightTrim = mix(0.76, 1.0, u_dark);
+  float orbGain = strength * lightTrim;
 
   // Smooth layered gradient volume (zero hard edges, zero cone pinches)
-  col = mix(col, mix(u_mid, u_crown, 0.48), clamp(gOuter * (0.36 + 0.12 * u_connected), 0.0, 0.58));
-  col = mix(col, u_core, clamp(gCore * (u_dark > 0.5 ? 0.82 : 0.68), 0.0, 0.86));
-  col = mix(col, u_mid, clamp(gMid * (0.76 + 0.08 * u_connected), 0.0, 0.84));
-  col = mix(col, u_crown, clamp(gCrown * (0.72 + 0.12 * u_connected), 0.0, 0.82));
-  col += u_bloom * pow(clamp(gCrown, 0.0, 1.0), 1.8) * (u_dark > 0.5 ? 0.22 : 0.16);
+  col = mix(col, mix(u_mid, u_crown, 0.50), clamp(gOuter * (0.42 + 0.14 * u_connected) * orbGain, 0.0, 0.68));
+  col = mix(col, mix(u_core, u_mid, 0.45), clamp(gCounter * 0.32 * orbGain, 0.0, 0.48));
+  col = mix(col, u_core, clamp(gCore * (u_dark > 0.5 ? 0.82 : 0.70) * orbGain, 0.0, 0.86));
+  col = mix(col, u_mid, clamp(gMid * (0.80 + 0.10 * u_connected) * orbGain, 0.0, 0.86));
+  col = mix(col, u_crown, clamp(gCrown * (0.76 + 0.14 * u_connected) * orbGain, 0.0, 0.84));
+  col += u_bloom * pow(clamp(gCrown, 0.0, 1.0), 1.75) * (u_dark > 0.5 ? 0.24 : 0.18) * strength;
 
-  // Connect luminous silk wavefront
-  if (wave + waveTrail > 0.001) {
-    vec3 waveCol = mix(u_crown, u_bloom, 0.55);
-    col += waveCol * (wave * 0.26 + waveTrail * 0.11) * (u_dark > 0.5 ? 1.0 : 0.65);
-    col += vec3(1.0) * wave * (u_dark > 0.5 ? 0.10 : 0.14);
+  // Soft velvet connect glow
+  if (wave > 0.001) {
+    vec3 waveCol = mix(u_crown, u_bloom, 0.65);
+    col += waveCol * wave * (u_dark > 0.5 ? 0.19 : 0.10);
   }
 
   // 2-sample triangular dithering eliminates 8-bit gradient banding
@@ -167,6 +183,10 @@ function lerpVec(cur: [number, number, number], target: RgbVec, factor: number):
 export function GlassBackdrop({
   dark,
   preset,
+  intensity,
+  hueShift,
+  saturation,
+  speed = 100,
   animated,
   connected,
   rippleOrigin,
@@ -175,24 +195,27 @@ export function GlassBackdrop({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [fallback, setFallback] = useState(false);
 
-  const propsRef = useRef({ dark, preset, animated, connected, rippleOrigin });
-  propsRef.current = { dark, preset, animated, connected, rippleOrigin };
+  const propsRef = useRef({ dark, preset, intensity, hueShift, saturation, speed, animated, connected, rippleOrigin });
+  propsRef.current = { dark, preset, intensity, hueShift, saturation, speed, animated, connected, rippleOrigin };
 
   const initialTheme = (() => {
     const p = getGlassPalette(preset);
-    return { colors: dark ? p.dark : p.light, seed: p.shapeSeed };
+    const colors = getTunedGlassColors(preset, dark, hueShift, saturation);
+    return { colors, seed: p.shapeSeed };
   })();
 
   const animRef = useRef({
     connectedBlend: connected ? 1 : 0,
     darkBlend: dark ? 1 : 0,
+    intensityBlend: Math.min(Math.max(intensity, 20), 100) / 100,
+    speedBlend: animated ? Math.min(Math.max(speed, 0), 250) / 100 : 0,
     shapeSeed: initialTheme.seed,
     base: [...initialTheme.colors.base] as [number, number, number],
     core: [...initialTheme.colors.core] as [number, number, number],
     mid: [...initialTheme.colors.mid] as [number, number, number],
     crown: [...initialTheme.colors.crown] as [number, number, number],
     bloom: [...initialTheme.colors.bloom] as [number, number, number],
-    floatTime: 0,
+    floatTime: Math.random() * 1000,
     rippleStartMs: -1,
     lastSeq: rippleSeq,
     dirty: true,
@@ -207,7 +230,7 @@ export function GlassBackdrop({
     }
     a.dirty = true;
     a.wake();
-  }, [dark, preset, animated, connected, rippleOrigin.x, rippleOrigin.y, rippleSeq]);
+  }, [dark, preset, intensity, hueShift, saturation, speed, animated, connected, rippleOrigin.x, rippleOrigin.y, rippleSeq]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -233,6 +256,7 @@ export function GlassBackdrop({
     let uTime: WebGLUniformLocation | null = null;
     let uConnected: WebGLUniformLocation | null = null;
     let uDark: WebGLUniformLocation | null = null;
+    let uIntensity: WebGLUniformLocation | null = null;
     let uShapeSeed: WebGLUniformLocation | null = null;
     let uRippleOrigin: WebGLUniformLocation | null = null;
     let uRippleTime: WebGLUniformLocation | null = null;
@@ -309,6 +333,7 @@ export function GlassBackdrop({
       uTime = gl.getUniformLocation(prog, "u_time");
       uConnected = gl.getUniformLocation(prog, "u_connected");
       uDark = gl.getUniformLocation(prog, "u_dark");
+      uIntensity = gl.getUniformLocation(prog, "u_intensity");
       uShapeSeed = gl.getUniformLocation(prog, "u_shape_seed");
       uRippleOrigin = gl.getUniformLocation(prog, "u_ripple_origin");
       uRippleTime = gl.getUniformLocation(prog, "u_ripple_time");
@@ -354,20 +379,32 @@ export function GlassBackdrop({
       const {
         dark: isDark,
         preset: activePreset,
+        intensity: rawIntensity,
+        hueShift: activeHue,
+        saturation: activeSat,
+        speed: activeSpeed,
         animated: isAnimated,
         connected: isConn,
         rippleOrigin: origin,
       } = propsRef.current;
       const a = animRef.current;
-      if (isAnimated) {
-        a.floatTime = (a.floatTime + dt) % 10000;
-      }
 
       const pal = getGlassPalette(activePreset);
-      const targetColors = isDark ? pal.dark : pal.light;
+      const targetColors = getTunedGlassColors(activePreset, isDark, activeHue, activeSat);
       const factor = 1 - Math.exp(-dt * 5.5);
 
       let transitioning = false;
+      const targetSpeed = isAnimated ? Math.min(Math.max(activeSpeed, 0), 250) / 100 : 0;
+      const speedDiff = targetSpeed - a.speedBlend;
+      if (Math.abs(speedDiff) > 0.002) {
+        a.speedBlend += speedDiff * factor;
+        transitioning = true;
+      } else {
+        a.speedBlend = targetSpeed;
+      }
+      if (a.speedBlend > 0.001) {
+        a.floatTime = (a.floatTime + dt * a.speedBlend) % 100000;
+      }
       const connDiff = (isConn ? 1 : 0) - a.connectedBlend;
       if (Math.abs(connDiff) > 0.002) {
         a.connectedBlend += connDiff * factor;
@@ -382,6 +419,15 @@ export function GlassBackdrop({
         transitioning = true;
       } else {
         a.darkBlend = isDark ? 1 : 0;
+      }
+
+      const targetInt = Math.min(Math.max(rawIntensity, 20), 100) / 100;
+      const intDiff = targetInt - a.intensityBlend;
+      if (Math.abs(intDiff) > 0.002) {
+        a.intensityBlend += intDiff * factor;
+        transitioning = true;
+      } else {
+        a.intensityBlend = targetInt;
       }
 
       const seedDiff = pal.shapeSeed - a.shapeSeed;
@@ -400,13 +446,14 @@ export function GlassBackdrop({
 
       const rippleElapsed =
         a.rippleStartMs >= 0 ? (now - a.rippleStartMs) / 1000 : -1;
-      const rippling = rippleElapsed >= 0 && rippleElapsed < 2.25;
+      const rippling = rippleElapsed >= 0 && rippleElapsed < 1.85;
       if (!rippling) {
         a.rippleStartMs = -1;
       }
 
+      const moving = a.speedBlend > 0.002;
       const needsHighRate = rippling || transitioning || a.dirty;
-      if (needsHighRate || (isAnimated && now - lastDrawMs >= 33)) {
+      if (needsHighRate || (moving && now - lastDrawMs >= 33)) {
         lastDrawMs = now;
         a.dirty = false;
 
@@ -416,6 +463,7 @@ export function GlassBackdrop({
         gl.uniform1f(uTime, a.floatTime);
         gl.uniform1f(uConnected, a.connectedBlend);
         gl.uniform1f(uDark, a.darkBlend);
+        gl.uniform1f(uIntensity, a.intensityBlend);
         gl.uniform1f(uShapeSeed, a.shapeSeed);
         gl.uniform2f(uRippleOrigin, origin.x, origin.y);
         gl.uniform1f(uRippleTime, rippling ? rippleElapsed : -1.0);
@@ -428,7 +476,7 @@ export function GlassBackdrop({
         gl.bindVertexArray(null);
       }
 
-      if (rippling || transitioning || isAnimated) {
+      if (rippling || transitioning || moving) {
         rafId = window.requestAnimationFrame(drawFrame);
       }
     };

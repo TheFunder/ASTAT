@@ -94,10 +94,15 @@ pub enum BackdropPreset {
     ThermalThrottling,
     CyberdeckCrt,
     SiliconFrost,
+    AuroraTeal,
+    VelvetSunset,
+    OceanAbyss,
+    MatchaMist,
+    ChampagneGold,
 }
 
 impl BackdropPreset {
-    pub const ALL: [BackdropPreset; 7] = [
+    pub const ALL: [BackdropPreset; 12] = [
         BackdropPreset::SpotifyWrapped,
         BackdropPreset::GraphiteCore,
         BackdropPreset::KernelMatrix,
@@ -105,6 +110,11 @@ impl BackdropPreset {
         BackdropPreset::ThermalThrottling,
         BackdropPreset::CyberdeckCrt,
         BackdropPreset::SiliconFrost,
+        BackdropPreset::AuroraTeal,
+        BackdropPreset::VelvetSunset,
+        BackdropPreset::OceanAbyss,
+        BackdropPreset::MatchaMist,
+        BackdropPreset::ChampagneGold,
     ];
 
     pub fn id(self) -> &'static str {
@@ -116,6 +126,11 @@ impl BackdropPreset {
             BackdropPreset::ThermalThrottling => "thermal",
             BackdropPreset::CyberdeckCrt => "cyberdeck",
             BackdropPreset::SiliconFrost => "silicon",
+            BackdropPreset::AuroraTeal => "aurora",
+            BackdropPreset::VelvetSunset => "sunset",
+            BackdropPreset::OceanAbyss => "ocean",
+            BackdropPreset::MatchaMist => "matcha",
+            BackdropPreset::ChampagneGold => "champagne",
         }
     }
 
@@ -128,6 +143,11 @@ impl BackdropPreset {
             BackdropPreset::ThermalThrottling => "Гранат и медь",
             BackdropPreset::CyberdeckCrt => "Аметист и роза",
             BackdropPreset::SiliconFrost => "Ледяной астат",
+            BackdropPreset::AuroraTeal => "Северное сияние",
+            BackdropPreset::VelvetSunset => "Бархатный закат",
+            BackdropPreset::OceanAbyss => "Глубокий океан",
+            BackdropPreset::MatchaMist => "Нефритовый туман",
+            BackdropPreset::ChampagneGold => "Тёплый шёлк",
         }
     }
 }
@@ -263,6 +283,12 @@ pub struct AppSettings {
     pub dark_mode: bool,
     pub backdrop_preset: BackdropPreset,
     pub backdrop_intensity: u8,
+    #[serde(default)]
+    pub backdrop_hue_shift: i16,
+    #[serde(default = "default_saturation")]
+    pub backdrop_saturation: u8,
+    #[serde(default = "default_speed")]
+    pub backdrop_speed: u8,
     #[serde(default = "default_true")]
     pub backdrop_animated: bool,
     pub connection_mode: ConnectionMode,
@@ -304,12 +330,23 @@ fn default_true() -> bool {
     true
 }
 
+fn default_saturation() -> u8 {
+    105
+}
+
+fn default_speed() -> u8 {
+    100
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             dark_mode: true,
             backdrop_preset: BackdropPreset::SpotifyWrapped,
-            backdrop_intensity: 85,
+            backdrop_intensity: 90,
+            backdrop_hue_shift: 0,
+            backdrop_saturation: 105,
+            backdrop_speed: 100,
             backdrop_animated: true,
             connection_mode: ConnectionMode::SystemProxy,
             routing_mode: RoutingMode::AllExceptRu,
@@ -466,6 +503,9 @@ pub enum UiAction {
     SetDarkMode(bool),
     SetBackdropPreset(BackdropPreset),
     SetBackdropIntensity(u8),
+    SetBackdropHueShift(i16),
+    SetBackdropSaturation(u8),
+    SetBackdropSpeed(u8),
     SetBackdropAnimated(bool),
     SetShowMascot(bool),
     SetSnowEnabled(bool),
@@ -492,6 +532,8 @@ pub enum UiAction {
     InstallDownloadedUpdate,
     RelaunchElevated,
     SetUiSleeping(bool),
+    SystemPowerSuspend,
+    SystemPowerResume,
     Shutdown,
 }
 

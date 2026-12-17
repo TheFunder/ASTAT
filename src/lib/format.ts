@@ -35,7 +35,7 @@ export function connectionLabel(
   settings: AppSettings,
 ): string {
   if (connection === "Disconnected") return "Отключено";
-  if (connection === "Connecting") return "Подключение к узлу...";
+  if (connection === "Connecting") return "Подключение к серверу...";
   if (connection === "Connected") {
     const label =
       settings.connection_mode === "VpnTun"
@@ -138,4 +138,78 @@ export function protocolChip(node: {
 
 export function stripVersion(tag: string): string {
   return tag.replace(/^v/i, "");
+}
+
+export type HumanErrorKind = "offline" | "timeout" | "auth" | "dns" | "server" | "admin" | "generic";
+
+export interface HumanizedError {
+  title: string;
+  description: string;
+  kind: HumanErrorKind;
+}
+
+export function humanizeError(raw: string | null | undefined): HumanizedError {
+  const src = (raw ?? "").trim();
+  const low = src.toLowerCase();
+  if (!src) {
+    return {
+      title: "Не удалось выполнить операцию",
+      description: "Попробуйте повторить действие через несколько секунд.",
+      kind: "generic",
+    };
+  }
+  if (low.includes("права администратора") || low.includes("uac") || low.includes("elevat")) {
+    return {
+      title: "Нужны права администратора",
+      description: "Перезапустите приложение от имени администратора для включения TUN-режима или фильтров.",
+      kind: "admin",
+    };
+  }
+  if (
+    low.includes("401") ||
+    low.includes("403") ||
+    low.includes("404") ||
+    low.includes("410") ||
+    low.includes("подписк") && (low.includes("истек") || low.includes("не найден") || low.includes("доступ"))
+  ) {
+    return {
+      title: "Проблема с подпиской",
+      description: "Ссылка подписки устарела, недоступна или отклонила запрос. Проверьте ссылку или обновите подписку.",
+      kind: "auth",
+    };
+  }
+  if (low.includes("500") || low.includes("502") || low.includes("503") || low.includes("504") || low.includes("bad gateway")) {
+    return {
+      title: "Сервер временно недоступен",
+      description: "Удалённый сервер сейчас не отвечает корректно. Попробуйте обновить чуть позже.",
+      kind: "server",
+    };
+  }
+  if (low.includes("timeout") || low.includes("timed out") || low.includes("тайм-аут") || low.includes("не отвечает")) {
+    return {
+      title: "Превышено время ожидания",
+      description: "Сервер не ответил вовремя. Проверьте интернет или выберите другой сервер.",
+      kind: "timeout",
+    };
+  }
+  if (
+    low.includes("dns") ||
+    low.includes("no such host") ||
+    low.includes("network") ||
+    low.includes("connect") ||
+    low.includes("connection refused") ||
+    low.includes("сети") ||
+    low.includes("интернет")
+  ) {
+    return {
+      title: "Нет подключения к сети",
+      description: "Проверьте интернет-соединение, системный прокси и доступность домена.",
+      kind: "offline",
+    };
+  }
+  return {
+    title: "Возникла ошибка",
+    description: src.length > 180 ? `${src.slice(0, 177)}...` : src,
+    kind: "generic",
+  };
 }

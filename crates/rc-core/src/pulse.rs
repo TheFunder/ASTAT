@@ -662,7 +662,7 @@ pub fn compute_pulse_verdict(
     {
         hints.push(PulseActionHint {
             id: "switch_node".to_string(),
-            label: "Сменить узел или протокол".to_string(),
+            label: "Сменить сервер или протокол".to_string(),
             action_kind: "switch_node".to_string(),
         });
     }

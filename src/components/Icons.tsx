@@ -39,7 +39,10 @@ export type IconName =
   | "bolt"
   | "folder"
   | "check"
-  | "sparkles";
+  | "sparkles"
+  | "wifi-off"
+  | "alert-circle"
+  | "cloud-off";
 
 interface IconProps {
   name: IconName;
@@ -242,6 +245,30 @@ const paths: Record<IconName, ReactNode> = {
     <>
       <path d="M12 3.5 13.7 9l5.5 1.7-5.5 1.7L12 18l-1.7-5.6L4.8 10.7 10.3 9 12 3.5Z" />
       <path d="M19 15.5l.7 2.3 2.3.7-2.3.7-.7 2.3-.7-2.3-2.3-.7 2.3-.7.7-2.3Z" />
+    </>
+  ),
+  "wifi-off": (
+    <>
+      <path d="M2 2 22 22" />
+      <path d="M8.5 16.5a5 5 0 0 1 7 0" />
+      <path d="M5 12.859a10 10 0 0 1 5.17-2.69" />
+      <path d="M16.71 11.49a10 10 0 0 1 2.29 1.369" />
+      <path d="M2 8.82a15 15 0 0 1 4.17-2.65" />
+      <path d="M10.66 5c4.01-.36 8.14.9 11.34 3.82" />
+      <path d="M12 20h.01" />
+    </>
+  ),
+  "alert-circle": (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 8v4.5M12 16h.01" />
+    </>
+  ),
+  "cloud-off": (
+    <>
+      <path d="M2 2 22 22" />
+      <path d="M20 16.2A4.5 4.5 0 0 0 17.5 8h-1.8A7 7 0 0 0 9.6 4.1" />
+      <path d="M6.2 6.2A7 7 0 0 0 4 11.5v.5A4.5 4.5 0 0 0 6.5 20H17" />
     </>
   ),
 };

@@ -9,6 +9,7 @@ import {
   sendAction,
   windowIsMinimized,
   windowIsVisible,
+  windowStartDrag,
   windowStartResize,
 } from "./lib/api";
 import { Sidebar } from "./components/Sidebar";
@@ -16,7 +17,7 @@ import { Titlebar } from "./components/Titlebar";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { PulseModal } from "./components/PulseModal";
 import { GlassBackdrop, type RippleOrigin } from "./components/GlassBackdrop";
-import { getGlassPalette } from "./lib/themes";
+import { computeThemeCssVars, getGlassPalette } from "./lib/themes";
 import {
   ANNOUNCEMENT,
   AnnouncementModal,
@@ -158,6 +159,8 @@ export default function App() {
   const paused = useRenderPause();
   const versionModalChecked = useRef(false);
   const prevConnectionRef = useRef<UiSnapshot["connection"] | null>(null);
+  const prevThemeKeyRef = useRef<string | null>(null);
+  const morphTimerRef = useRef<number | null>(null);
 
   const act = useCallback((action: Action) => {
     void sendAction(action).catch((err) => {
@@ -180,7 +183,7 @@ export default function App() {
           const seenVer = initial.settings.last_seen_version;
           if (seenVer === null) {
             setOnboardingOpen(true);
-          } else if (isVersionBefore(seenVer, "3.2.1")) {
+          } else if (isVersionBefore(seenVer, "3.3.0")) {
             setAnnouncementOpen(true);
           }
         }
@@ -204,21 +207,40 @@ export default function App() {
 
   useEffect(() => {
     if (!snapshot) return;
-    const dark = snapshot.settings.dark_mode;
-    const pal = getGlassPalette(snapshot.settings.backdrop_preset);
+    const { dark_mode: dark, backdrop_preset: preset } = snapshot.settings;
+    const hueShift = snapshot.settings.backdrop_hue_shift ?? 0;
+    const saturation = snapshot.settings.backdrop_saturation ?? 105;
+    const pal = getGlassPalette(preset);
+    const themeKey = `${dark ? "dark" : "light"}-${pal.id}`;
+
+    if (prevThemeKeyRef.current !== null && prevThemeKeyRef.current !== themeKey) {
+      document.documentElement.classList.add("theme-morphing");
+      if (morphTimerRef.current !== null) {
+        window.clearTimeout(morphTimerRef.current);
+      }
+      morphTimerRef.current = window.setTimeout(() => {
+        document.documentElement.classList.remove("theme-morphing");
+        morphTimerRef.current = null;
+      }, 460);
+    }
+    prevThemeKeyRef.current = themeKey;
+
     document.documentElement.dataset.theme = dark ? "dark" : "light";
     document.documentElement.dataset.palette = pal.id;
     document.documentElement.style.colorScheme = dark ? "dark" : "light";
+    const vars = computeThemeCssVars(preset, dark, hueShift, saturation);
+    for (const [key, val] of Object.entries(vars)) {
+      document.documentElement.style.setProperty(key, val);
+    }
   }, [snapshot]);
 
   useEffect(() => {
-    if (!snapshot) return;
-    const seen = snapshot.settings.last_seen_version;
-    if (seen && !isVersionBefore(seen, "3.2.1")) {
-      setOnboardingOpen(false);
-      setAnnouncementOpen(false);
-    }
-  }, [snapshot]);
+    return () => {
+      if (morphTimerRef.current !== null) {
+        window.clearTimeout(morphTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const conn = snapshot?.connection ?? null;
@@ -241,12 +263,12 @@ export default function App() {
 
   const closeAnnouncement = useCallback(() => {
     setAnnouncementOpen(false);
-    act({ MarkVersionSeen: "3.2.1" });
+    act({ MarkVersionSeen: "3.3.0" });
   }, [act]);
 
   const closeOnboarding = useCallback(() => {
     setOnboardingOpen(false);
-    act({ MarkVersionSeen: "3.2.1" });
+    act({ MarkVersionSeen: "3.3.0" });
   }, [act]);
 
   const startLocalModeFromOnboarding = useCallback(() => {
@@ -256,15 +278,45 @@ export default function App() {
 
   const launchPulseFromOnboarding = useCallback(() => {
     setOnboardingOpen(false);
-    act({ MarkVersionSeen: "3.2.1" });
+    act({ MarkVersionSeen: "3.3.0" });
     setPulseOpen(true);
   }, [act]);
 
   const unreadAnnouncement = snapshot
     ? snapshot.settings.last_seen_version === null ||
-      isVersionBefore(snapshot.settings.last_seen_version, "3.2.1") ||
+      isVersionBefore(snapshot.settings.last_seen_version, "3.3.0") ||
       snapshot.settings.seen_announcement_id !== ANNOUNCEMENT.id
     : false;
+
+  const handleRootPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || event.detail > 1) return;
+    const target = event.target as HTMLElement | null;
+    if (!target) return;
+    if (
+      target.closest(
+        'button, a, input, textarea, select, label, [role="button"], [role="switch"], [role="slider"], [role="tab"], [contenteditable="true"], .resize-handle, .modal-overlay, .modal-card, .select-text, .log-line, .server-row, .card-interactive, .segments, .segment, [data-no-drag="true"]',
+      )
+    ) {
+      return;
+    }
+    if (window.getComputedStyle(target).cursor === "pointer") {
+      return;
+    }
+    let node: HTMLElement | null = target;
+    while (node && node !== event.currentTarget) {
+      const rect = node.getBoundingClientRect();
+      if (node.scrollHeight > node.clientHeight && event.clientX >= rect.left + node.clientLeft + node.clientWidth) {
+        return;
+      }
+      if (node.scrollWidth > node.clientWidth && event.clientY >= rect.top + node.clientTop + node.clientHeight) {
+        return;
+      }
+      node = node.parentElement;
+    }
+    const sel = window.getSelection();
+    if (sel && sel.type === "Range" && sel.toString().length > 0) return;
+    void windowStartDrag();
+  }, []);
 
   const downloaded = useMemo(() => {
     if (!snapshot) return null;
@@ -345,11 +397,15 @@ export default function App() {
   })();
 
   return (
-    <div className="app-root">
+    <div className="app-root" onPointerDown={handleRootPointerDown}>
       {!paused ? (
         <GlassBackdrop
           dark={settings.dark_mode}
           preset={settings.backdrop_preset}
+          intensity={settings.backdrop_intensity}
+          hueShift={settings.backdrop_hue_shift ?? 0}
+          saturation={settings.backdrop_saturation ?? 105}
+          speed={settings.backdrop_speed ?? 100}
           animated={settings.backdrop_animated}
           connected={snapshot.connection === "Connected"}
           rippleOrigin={rippleOrigin}
@@ -365,9 +421,10 @@ export default function App() {
           <Titlebar
             subscriptions={snapshot.subscriptions}
             unread={unreadAnnouncement}
+            announcementOpen={announcementOpen}
             dark={settings.dark_mode}
             onToggleTheme={() => act({ SetDarkMode: !settings.dark_mode })}
-            onOpenAnnouncement={() => setAnnouncementOpen(true)}
+            onOpenAnnouncement={() => setAnnouncementOpen((prev) => !prev)}
             onNavigate={navigate}
           />
           <main className="page-shell" key={tabKey}>

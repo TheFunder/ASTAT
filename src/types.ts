@@ -13,7 +13,12 @@ export type BackdropPreset =
   | "BiosMidnight"
   | "ThermalThrottling"
   | "CyberdeckCrt"
-  | "SiliconFrost";
+  | "SiliconFrost"
+  | "AuroraTeal"
+  | "VelvetSunset"
+  | "OceanAbyss"
+  | "MatchaMist"
+  | "ChampagneGold";
 
 export type Protocol =
   | "Vless"
@@ -97,6 +102,9 @@ export interface AppSettings {
   dark_mode: boolean;
   backdrop_preset: BackdropPreset;
   backdrop_intensity: number;
+  backdrop_hue_shift: number;
+  backdrop_saturation: number;
+  backdrop_speed: number;
   backdrop_animated: boolean;
   connection_mode: ConnectionMode;
   routing_mode: RoutingMode;
@@ -264,6 +272,9 @@ export type Action =
   | { SetDarkMode: boolean }
   | { SetBackdropPreset: BackdropPreset }
   | { SetBackdropIntensity: number }
+  | { SetBackdropHueShift: number }
+  | { SetBackdropSaturation: number }
+  | { SetBackdropSpeed: number }
   | { SetBackdropAnimated: boolean }
   | { SetShowMascot: boolean }
   | { SetSnowEnabled: boolean }
@@ -313,6 +324,11 @@ export const BACKDROP_PRESETS: Array<{ id: BackdropPreset; label: string }> = [
   { id: "ThermalThrottling", label: "Гранат и медь" },
   { id: "CyberdeckCrt", label: "Аметист и роза" },
   { id: "GraphiteCore", label: "Титан и жемчуг" },
+  { id: "AuroraTeal", label: "Северное сияние" },
+  { id: "VelvetSunset", label: "Бархатный закат" },
+  { id: "OceanAbyss", label: "Глубокий океан" },
+  { id: "MatchaMist", label: "Нефритовый туман" },
+  { id: "ChampagneGold", label: "Тёплый шёлк" },
 ];
 
 export const CONNECTION_MODES: Array<{ id: ConnectionMode; label: string }> = [
