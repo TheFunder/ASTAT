@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -324,7 +325,41 @@ fn is_allowed_release_asset_url(url: &str) -> bool {
         .any(|repo| url.starts_with(&format!("https://github.com/{repo}/releases/download/")))
 }
 
-fn select_release_installer_asset(assets: &[GhAsset]) -> Option<String> {
+fn parse_sha256_digest(raw: Option<&str>) -> Option<String> {
+    let value = raw?.trim().to_ascii_lowercase();
+    let hex = value.strip_prefix("sha256:")?;
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_string())
+    } else {
+        None
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+async fn file_sha256_hex(path: &std::path::Path) -> Result<String, std::io::Error> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 128 * 1024];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(sha256_hex(&hasher.finalize()))
+}
+
+fn select_release_installer_asset(assets: &[GhAsset]) -> Option<(String, Option<String>)> {
     let exe_assets: Vec<&GhAsset> = assets
         .iter()
         .filter(|a| {
@@ -350,7 +385,7 @@ fn select_release_installer_asset(assets: &[GhAsset]) -> Option<String> {
                 .find(|a| a.name.to_ascii_lowercase().contains("setup"))
         })
         .or_else(|| exe_assets.first())
-        .map(|a| a.browser_download_url.clone())
+        .map(|a| (a.browser_download_url.clone(), parse_sha256_digest(a.digest.as_deref())))
 }
 
 #[derive(Deserialize)]
@@ -367,6 +402,8 @@ struct GhRelease {
 struct GhAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 /// Checks GitHub Releases (`TheFunder/RemontyashConnect`) for a newer version,
@@ -394,6 +431,7 @@ pub async fn check_github_updates(client: &reqwest::Client) -> Result<UpdateInfo
             has_update: false,
             release_url: format!("https://github.com/{GITHUB_REPO}/releases"),
             asset_url: None,
+            asset_sha256: None,
             notes: "Установлена актуальная версия.".to_string(),
         });
     }
@@ -413,7 +451,10 @@ pub async fn check_github_updates(client: &reqwest::Client) -> Result<UpdateInfo
     let latest_ver = parse_semver(&rel.tag_name);
     let cur_ver = parse_semver(APP_VERSION);
     let has_update = latest_ver > cur_ver;
-    let asset_url = select_release_installer_asset(&rel.assets);
+    let (asset_url, asset_sha256) = match select_release_installer_asset(&rel.assets) {
+        Some((url, sha)) => (Some(url), sha),
+        None => (None, None),
+    };
 
     Ok(UpdateInfo {
         tag: rel.tag_name,
@@ -421,6 +462,7 @@ pub async fn check_github_updates(client: &reqwest::Client) -> Result<UpdateInfo
         has_update,
         release_url: rel.html_url,
         asset_url,
+        asset_sha256,
         notes: rel.body,
     })
 }
@@ -442,11 +484,13 @@ fn parse_semver(tag: &str) -> (u32, u32, u32) {
 }
 
 /// Streams a release installer `.exe` to `%APPDATA%\RemontyashConnect\runtime\updates\`,
-/// reporting `(downloaded_bytes, total_bytes)` progress and validating the PE header (`MZ`).
+/// reporting `(downloaded_bytes, total_bytes)` progress, validating the PE header (`MZ`),
+/// and verifying SHA-256 `digest` when provided by GitHub Releases.
 pub async fn download_update_installer<F>(
     client: &reqwest::Client,
     tag: &str,
     url: &str,
+    expected_sha256: Option<&str>,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
 where
@@ -471,10 +515,20 @@ where
     // Reuse cached verified download if already downloaded for this tag
     if let Ok(meta) = tokio::fs::metadata(&final_path).await {
         if meta.len() > 1_000_000 {
+            let mut hdr_ok = false;
             if let Ok(mut f) = tokio::fs::File::open(&final_path).await {
                 use tokio::io::AsyncReadExt;
                 let mut hdr = [0u8; 2];
-                if f.read_exact(&mut hdr).await.is_ok() && &hdr == b"MZ" {
+                hdr_ok = f.read_exact(&mut hdr).await.is_ok() && &hdr == b"MZ";
+            }
+            if hdr_ok {
+                let sha_ok = match expected_sha256 {
+                    Some(exp) => file_sha256_hex(&final_path)
+                        .await
+                        .is_ok_and(|actual| actual.eq_ignore_ascii_case(exp)),
+                    None => true,
+                };
+                if sha_ok {
                     on_progress(meta.len(), meta.len());
                     return Ok(final_path);
                 }
@@ -504,6 +558,7 @@ where
     let mut downloaded: u64 = 0;
     let mut last_emit = Instant::now();
     let mut header_ok = false;
+    let mut hasher = Sha256::new();
 
     loop {
         let chunk = match resp.chunk().await {
@@ -518,6 +573,7 @@ where
         if downloaded == 0 {
             header_ok = chunk.len() >= 2 && &chunk[..2] == b"MZ";
         }
+        hasher.update(&chunk);
         if let Err(e) = file.write_all(&chunk).await {
             drop(file);
             let _ = tokio::fs::remove_file(&part_path).await;
@@ -540,6 +596,14 @@ where
     if !header_ok || downloaded < 1_000_000 || (total > 0 && downloaded != total) {
         let _ = tokio::fs::remove_file(&part_path).await;
         return Err("Скачанный файл обновления повреждён или неполный.".to_string());
+    }
+
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_hex(&hasher.finalize());
+        if !actual.eq_ignore_ascii_case(expected) {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err("Контрольная сумма SHA-256 установщика не совпадает.".to_string());
+        }
     }
 
     let _ = tokio::fs::remove_file(&final_path).await;
@@ -631,28 +695,39 @@ mod tests {
             "https://github.com/TheFunder/ASTAT/releases/download/../evil.exe"
         ));
 
+        let sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         let assets = vec![
             GhAsset {
                 name: "RemontyashRelay-3.1.0-Setup.exe".to_string(),
                 browser_download_url: "https://github.com/TheFunder/Remontyash-Relay/releases/download/v3.3.2/RemontyashRelay-3.1.0-Setup.exe".to_string(),
+                digest: None,
             },
             GhAsset {
                 name: "ASTAT-3.3.2-Setup-windows-x64.exe".to_string(),
                 browser_download_url: "https://github.com/TheFunder/ASTAT/releases/download/v3.3.2/ASTAT-3.3.2-Setup-windows-x64.exe".to_string(),
+                digest: Some(format!("sha256:{}", sha.to_ascii_uppercase())),
             },
         ];
         assert_eq!(
-            select_release_installer_asset(&assets).as_deref(),
-            Some("https://github.com/TheFunder/ASTAT/releases/download/v3.3.2/ASTAT-3.3.2-Setup-windows-x64.exe")
+            select_release_installer_asset(&assets),
+            Some((
+                "https://github.com/TheFunder/ASTAT/releases/download/v3.3.2/ASTAT-3.3.2-Setup-windows-x64.exe".to_string(),
+                Some(sha.to_string()),
+            ))
         );
 
         let legacy_only = vec![GhAsset {
             name: "RemontyashRelay-Setup.exe".to_string(),
             browser_download_url: "https://github.com/TheFunder/Remontyash-Relay/releases/download/v3.0.3/RemontyashRelay-Setup.exe".to_string(),
+            digest: Some("md5:invalid".to_string()),
         }];
         assert_eq!(
-            select_release_installer_asset(&legacy_only).as_deref(),
-            Some("https://github.com/TheFunder/Remontyash-Relay/releases/download/v3.0.3/RemontyashRelay-Setup.exe")
+            select_release_installer_asset(&legacy_only),
+            Some((
+                "https://github.com/TheFunder/Remontyash-Relay/releases/download/v3.0.3/RemontyashRelay-Setup.exe".to_string(),
+                None,
+            ))
         );
+        assert_eq!(parse_sha256_digest(Some("sha256:short")), None);
     }
 }

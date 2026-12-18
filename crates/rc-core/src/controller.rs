@@ -848,6 +848,7 @@ async fn run_backend_loop(
                                 } else if let Some(url) = info.asset_url {
                                     let tag = info.tag.clone();
                                     let notes = info.notes.clone();
+                                    let expected_sha = info.asset_sha256.clone();
                                     snapshot.write().update_state = UpdateState::Downloading {
                                         tag: tag.clone(),
                                         progress_pct: 0,
@@ -863,6 +864,7 @@ async fn run_backend_loop(
                                             &hc,
                                             &tag,
                                             &url,
+                                            expected_sha.as_deref(),
                                             move |downloaded, total| {
                                                 let pct = if total > 0 {
                                                     ((downloaded as f64 / total as f64) * 100.0)
@@ -1207,10 +1209,6 @@ async fn run_backend_loop(
                     UiAction::MarkVersionSeen(ver) => {
                         cfg.settings.last_seen_version = Some(ver.clone());
                         cfg.settings.seen_announcement_id = Some(format!("v{ver}"));
-                        let _ = save_config(&cfg);
-                    }
-                    UiAction::SetRgbAccentEnabled(v) => {
-                        cfg.settings.rgb_accent_enabled = v;
                         let _ = save_config(&cfg);
                     }
                     UiAction::SetTelegramDpiEnabled(v) => {
@@ -1584,14 +1582,6 @@ async fn run_backend_loop(
                         cfg.settings.backdrop_animated = v;
                         let _ = save_config(&cfg);
                     }
-                    UiAction::SetShowMascot(v) => {
-                        cfg.settings.show_mascot = v;
-                        let _ = save_config(&cfg);
-                    }
-                    UiAction::SetSnowEnabled(v) => {
-                        cfg.settings.snow_enabled = v;
-                        let _ = save_config(&cfg);
-                    }
                     UiAction::SetAutoConnect(v) => {
                         cfg.settings.auto_connect_on_start = v;
                         let _ = save_config(&cfg);
@@ -1810,7 +1800,32 @@ async fn run_backend_loop(
                         shutdown_done.store(true, Ordering::SeqCst);
                         break;
                     }
-                    UiAction::SetUaMask { .. } | UiAction::SetSubscriptionUa { .. } => {}
+                    UiAction::SetUaMask { preset, custom } => {
+                        let clean_preset = if preset == crate::ua::UA_CUSTOM_ID
+                            || crate::ua::preset_by_id(&preset).is_some()
+                        {
+                            preset
+                        } else {
+                            crate::ua::UA_NATIVE_ID.to_string()
+                        };
+                        cfg.settings.ua_preset = clean_preset;
+                        cfg.settings.ua_custom = crate::ua::sanitize_custom_ua(&custom).unwrap_or_default();
+                        let _ = save_config(&cfg);
+                    }
+                    UiAction::SetSubscriptionUa { id, preset, custom } => {
+                        if let Some(sub) = cfg.subscriptions.iter_mut().find(|s| s.id == id) {
+                            let clean_preset = preset.and_then(|p| {
+                                if p == crate::ua::UA_CUSTOM_ID || crate::ua::preset_by_id(&p).is_some() {
+                                    Some(p)
+                                } else {
+                                    None
+                                }
+                            });
+                            sub.ua_preset = clean_preset;
+                            sub.ua_custom = crate::ua::sanitize_custom_ua(&custom);
+                            let _ = save_config(&cfg);
+                        }
+                    }
                 }
                 sync_snapshot(
                     &snapshot,

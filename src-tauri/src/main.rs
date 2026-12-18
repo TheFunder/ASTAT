@@ -392,6 +392,9 @@ fn main() {
                 Ok(handle) => Arc::new(handle),
                 Err(err) => {
                     eprintln!("Startup failure: {err}");
+                    let log_dir = rc_core::paths::app_data_dir();
+                    let _ = std::fs::create_dir_all(&log_dir);
+                    let _ = std::fs::write(log_dir.join("startup_error.log"), &err);
                     return Err(Box::<dyn std::error::Error>::from(err));
                 }
             };

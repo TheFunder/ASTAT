@@ -307,12 +307,6 @@ pub struct AppSettings {
     #[serde(default)]
     pub seen_announcement_id: Option<String>,
     #[serde(default = "default_true")]
-    pub show_mascot: bool,
-    #[serde(default = "default_true")]
-    pub snow_enabled: bool,
-    #[serde(default = "default_true")]
-    pub rgb_accent_enabled: bool,
-    #[serde(default = "default_true")]
     pub telegram_dpi_enabled: bool,
     #[serde(default)]
     pub last_seen_version: Option<String>,
@@ -360,9 +354,6 @@ impl Default for AppSettings {
             game_filter: true,
             favorite_server_ids: Vec::new(),
             seen_announcement_id: None,
-            show_mascot: true,
-            snow_enabled: true,
-            rgb_accent_enabled: true,
             telegram_dpi_enabled: true,
             last_seen_version: None,
             ua_preset: default_ua_preset(),
@@ -430,6 +421,8 @@ pub struct UpdateInfo {
     pub has_update: bool,
     pub release_url: String,
     pub asset_url: Option<String>,
+    #[serde(default)]
+    pub asset_sha256: Option<String>,
     pub notes: String,
 }
 
@@ -508,8 +501,6 @@ pub enum UiAction {
     SetBackdropSaturation(u8),
     SetBackdropSpeed(u8),
     SetBackdropAnimated(bool),
-    SetShowMascot(bool),
-    SetSnowEnabled(bool),
     SetUaMask { preset: String, custom: String },
     SetSubscriptionUa { id: String, preset: Option<String>, custom: String },
     SetAutoConnect(bool),
@@ -518,7 +509,6 @@ pub enum UiAction {
     SetGameFilter(bool),
     ToggleZapret(bool),
     SelectZapretPreset(String),
-    SetRgbAccentEnabled(bool),
     SetTelegramDpiEnabled(bool),
     MarkAnnouncementRead(String),
     MarkVersionSeen(String),

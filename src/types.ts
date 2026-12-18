@@ -117,9 +117,6 @@ export interface AppSettings {
   game_filter: boolean;
   favorite_server_ids: string[];
   seen_announcement_id: string | null;
-  show_mascot: boolean;
-  snow_enabled: boolean;
-  rgb_accent_enabled: boolean;
   telegram_dpi_enabled: boolean;
   last_seen_version: string | null;
 }
@@ -276,15 +273,12 @@ export type Action =
   | { SetBackdropSaturation: number }
   | { SetBackdropSpeed: number }
   | { SetBackdropAnimated: boolean }
-  | { SetShowMascot: boolean }
-  | { SetSnowEnabled: boolean }
   | { SetAutoConnect: boolean }
   | { SetStartMinimized: boolean }
   | { SetAutoStart: boolean }
   | { SetGameFilter: boolean }
   | { ToggleZapret: boolean }
   | { SelectZapretPreset: string }
-  | { SetRgbAccentEnabled: boolean }
   | { SetTelegramDpiEnabled: boolean }
   | { MarkAnnouncementRead: string }
   | { MarkVersionSeen: string }

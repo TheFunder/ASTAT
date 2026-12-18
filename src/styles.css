@@ -1403,16 +1403,6 @@ p {
   transform: scale(0.96);
 }
 
-.topbar-drag {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 180px;
-  right: 200px;
-  z-index: 1;
-  cursor: default;
-}
-
 .page-shell {
   flex: 1;
   min-height: 0;

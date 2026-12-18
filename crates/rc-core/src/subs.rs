@@ -2165,7 +2165,6 @@ proxy-groups:
         let parsed: StoredConfig = serde_json::from_str(legacy_json).expect("legacy config parse");
         assert!(parsed.settings.last_seen_version.is_none());
         assert_eq!(parsed.settings.seen_announcement_id.as_deref(), Some("v2.1.2"));
-        assert!(parsed.settings.rgb_accent_enabled);
         assert!(parsed.settings.telegram_dpi_enabled);
     }
 

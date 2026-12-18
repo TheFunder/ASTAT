@@ -97,9 +97,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   game_filter: true,
   favorite_server_ids: ["de-frankfurt"],
   seen_announcement_id: null,
-  show_mascot: true,
-  snow_enabled: true,
-  rgb_accent_enabled: true,
   telegram_dpi_enabled: true,
   last_seen_version: null,
 };
@@ -351,10 +348,6 @@ function applyDemoAction(action: Action) {
     setDemoSetting("backdrop_speed", action.SetBackdropSpeed);
   } else if ("SetBackdropAnimated" in action) {
     setDemoSetting("backdrop_animated", action.SetBackdropAnimated);
-  } else if ("SetShowMascot" in action) {
-    setDemoSetting("show_mascot", action.SetShowMascot);
-  } else if ("SetSnowEnabled" in action) {
-    setDemoSetting("snow_enabled", action.SetSnowEnabled);
   } else if ("SetAutoConnect" in action) {
     setDemoSetting("auto_connect_on_start", action.SetAutoConnect);
   } else if ("SetStartMinimized" in action) {
@@ -377,8 +370,6 @@ function applyDemoAction(action: Action) {
   } else if ("MarkVersionSeen" in action) {
     setDemoSetting("last_seen_version", action.MarkVersionSeen);
     setDemoSetting("seen_announcement_id", `v${action.MarkVersionSeen}`);
-  } else if ("SetRgbAccentEnabled" in action) {
-    setDemoSetting("rgb_accent_enabled", action.SetRgbAccentEnabled);
   } else if ("SetTelegramDpiEnabled" in action) {
     setDemoSetting("telegram_dpi_enabled", action.SetTelegramDpiEnabled);
   } else if ("AddSubscription" in action) {
