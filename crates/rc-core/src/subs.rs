@@ -89,18 +89,121 @@ pub struct SubscriptionFetchResult {
 /// Hard cap for a subscription payload (protects against memory exhaustion).
 const MAX_SUBSCRIPTION_BYTES: u64 = 8 * 1024 * 1024;
 
+struct DeviceIdentity {
+    hwid: String,
+    os: &'static str,
+    ver_os: String,
+    model: String,
+}
+
+fn sanitize_header_token(raw: &str, max_len: usize, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(max_len)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn read_windows_registry_value(subkey: &str, value_name: &str) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new("reg")
+            .args(["query", subkey, "/v", value_name])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.to_ascii_lowercase().starts_with(&value_name.to_ascii_lowercase()) {
+                let parts: Vec<&str> = trimmed.splitn(3, "    ").collect();
+                if let Some(val) = parts.last() {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        return Some(v.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (subkey, value_name);
+        None
+    }
+}
+
+fn device_identity() -> &'static DeviceIdentity {
+    static ID: std::sync::OnceLock<DeviceIdentity> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+
+        let seed = read_windows_registry_value(
+            r"HKLM\SOFTWARE\Microsoft\Cryptography",
+            "MachineGuid",
+        )
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .unwrap_or_else(|| "windows-pc".to_string());
+
+        let mut hasher = Sha256::new();
+        hasher.update(format!("astat-windows:{seed}").as_bytes());
+        let digest = hasher.finalize();
+        let hwid: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+
+        let ver_os = read_windows_registry_value(
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "CurrentBuildNumber",
+        )
+        .and_then(|b| b.parse::<u32>().ok())
+        .map(|build| if build >= 22000 { "11".to_string() } else { "10".to_string() })
+        .unwrap_or_else(|| "10/11".to_string());
+
+        let model = std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|n| sanitize_header_token(&n, 64, "Windows PC"))
+            .unwrap_or_else(|| "Windows PC".to_string());
+
+        DeviceIdentity {
+            hwid,
+            os: "Windows",
+            ver_os,
+            model,
+        }
+    })
+}
+
 async fn fetch_url_with_ua(
     client: &reqwest::Client,
     url: &str,
     user_agent: &str,
     include_mikan_headers: bool,
 ) -> Result<(reqwest::header::HeaderMap, String), String> {
-    let mut req = client.get(url).header("User-Agent", user_agent);
+    let dev = device_identity();
+    let mut req = client
+        .get(url)
+        .header("User-Agent", user_agent)
+        .header("x-hwid", &dev.hwid)
+        .header("x-device-os", dev.os)
+        .header("x-ver-os", &dev.ver_os)
+        .header("x-device-model", &dev.model)
+        .header("x-device-locale", "ru");
     if include_mikan_headers {
         req = req
             .header("X-Mikan-App", "kabosu/0.2.1-beta.1")
             .header("X-Mikan-Features", "groups, conn")
-            .header("x-device-os", "windows")
             .header("x-app-version", crate::APP_VERSION);
     }
     let mut resp = req.send().await.map_err(|e| classify_http_error(&e))?;

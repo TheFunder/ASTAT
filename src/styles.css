@@ -523,31 +523,36 @@ textarea {
 }
 
 .window-capsule {
-  height: 32px;
+  height: 30px;
   width: 96px;
-  border-radius: 13px;
+  border-radius: 10px;
   background: var(--glass-surface-bg);
-  backdrop-filter: blur(22px) saturate(145%);
-  -webkit-backdrop-filter: blur(22px) saturate(145%);
+  backdrop-filter: blur(18px) saturate(135%);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
   border: 1px solid var(--glass-border);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  box-shadow: none;
   display: flex;
-  overflow: visible;
+  overflow: hidden;
 }
 
 .window-slot {
   width: 32px;
-  height: 32px;
+  height: 100%;
   display: grid;
   place-items: center;
   color: var(--text-2);
   position: relative;
-  transition: color 140ms ease, background 140ms ease;
-  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+  transition: color 120ms ease, background 120ms ease, opacity 100ms ease;
 }
 .window-slot:hover {
   color: var(--text-1);
   background: var(--hover);
+}
+.window-slot:active {
+  opacity: 0.78;
 }
 .window-slot.close:hover {
   color: #fff;
@@ -555,26 +560,31 @@ textarea {
 }
 
 .icon-btn {
-  width: 32px;
-  height: 32px;
-  border-radius: 12px;
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
   display: grid;
   place-items: center;
   background: var(--glass-surface-bg);
-  backdrop-filter: blur(22px) saturate(145%);
-  -webkit-backdrop-filter: blur(22px) saturate(145%);
+  backdrop-filter: blur(18px) saturate(135%);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
   color: var(--text-2);
   border: 1px solid var(--glass-border);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  transition: color 140ms ease, background 140ms ease, transform 120ms ease;
+  box-shadow: none;
+  transition: color 130ms ease, background 130ms ease, border-color 130ms ease, transform 120ms ease;
   position: relative;
 }
 .icon-btn:hover {
   color: var(--text-1);
   background: var(--control);
+  border-color: rgba(255, 255, 255, 0.14);
+  transform: translateY(-0.5px);
+}
+:root[data-theme="light"] .icon-btn:hover {
+  border-color: rgba(15, 23, 42, 0.16);
 }
 .icon-btn:active {
-  transform: scale(0.95);
+  transform: scale(0.94);
 }
 
 .nav-tile {
@@ -709,6 +719,9 @@ p {
   white-space: nowrap;
   border: 1px solid transparent;
   transition: background 140ms ease, color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+.btn:hover:not(:disabled) {
+  transform: translateY(-0.5px);
 }
 .btn:active:not(:disabled) {
   transform: scale(0.97);
@@ -907,8 +920,15 @@ p {
   border-radius: 999px;
   background: var(--toggle-off);
   position: relative;
-  transition: background 180ms ease;
+  transition: background 180ms ease, filter 130ms ease, transform 120ms ease;
   border: 0;
+  cursor: pointer;
+}
+.toggle:hover {
+  filter: brightness(1.08);
+}
+.toggle:active {
+  transform: scale(0.96);
 }
 .toggle::after {
   content: "";
@@ -919,13 +939,20 @@ p {
   height: 16px;
   border-radius: 999px;
   background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
   transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.toggle:hover::after {
+  transform: scale(1.06);
 }
 .toggle[aria-checked="true"] {
   background: var(--accent);
 }
 .toggle[aria-checked="true"]::after {
   transform: translateX(16px);
+}
+.toggle[aria-checked="true"]:hover::after {
+  transform: translateX(16px) scale(1.06);
 }
 
 .pill-switch {
@@ -952,8 +979,9 @@ p {
   white-space: nowrap;
   transition: background 140ms ease, color 140ms ease;
 }
-.pill-option:hover {
+.pill-option:hover:not(.active) {
   color: var(--text-1);
+  background: var(--hover);
 }
 .pill-option.active {
   background: var(--card-2);
@@ -1198,15 +1226,19 @@ p {
 .gear-btn {
   width: 24px;
   height: 24px;
-  border-radius: 6px;
+  border-radius: 7px;
   display: grid;
   place-items: center;
   color: var(--text-muted);
-  transition: color 120ms ease, background 120ms ease;
+  transition: color 130ms ease, background 130ms ease, transform 160ms ease;
 }
 .gear-btn:hover {
   color: var(--text-1);
   background: var(--hover);
+  transform: rotate(18deg);
+}
+.gear-btn:active {
+  transform: rotate(18deg) scale(0.92);
 }
 
 .badge-new {
@@ -1476,11 +1508,17 @@ html.theme-morphing .card-title {
   border-radius: 999px;
   background: var(--accent);
   border: 2px solid #ffffff;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
-  transition: transform 120ms ease;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  transition: transform 120ms ease, box-shadow 140ms ease;
 }
+.range-slider:hover::-webkit-slider-thumb,
 .range-slider::-webkit-slider-thumb:hover {
-  transform: scale(1.12);
+  transform: scale(1.16);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent), 0 2px 6px rgba(0, 0, 0, 0.25);
+}
+.range-slider:active::-webkit-slider-thumb {
+  transform: scale(1.06);
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 26%, transparent), 0 2px 6px rgba(0, 0, 0, 0.28);
 }
 
 .state-card {
