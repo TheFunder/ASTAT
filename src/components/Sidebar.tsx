@@ -1,4 +1,3 @@
-import { ArrowDownToLine } from "lucide-react";
 import type { Tab, UpdateState } from "../types";
 import { Icon, type IconName } from "./Icons";
 import { Tooltip } from "./ui";
@@ -97,11 +96,7 @@ function NavTile({
         aria-label={label}
         aria-current={active ? "page" : undefined}
       >
-        {icon === "updates" ? (
-          <ArrowDownToLine size={19} strokeWidth={1.75} aria-hidden="true" />
-        ) : (
-          <Icon name={icon} size={19} />
-        )}
+        <Icon name={icon} size={19} />
         {badge ? <span className="nav-indicator" /> : null}
       </button>
     </Tooltip>

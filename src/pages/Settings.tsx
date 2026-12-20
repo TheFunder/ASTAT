@@ -1,8 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import {
+  CLIENT_FINGERPRINTS,
   CONNECTION_MODES,
+  DNS_PRESETS,
   ROUTING_MODES,
+  TUN_STACKS,
+  UA_PRESETS,
   type AppSettings,
   type ConnectionState,
   type ZapretPreset,
@@ -20,64 +24,79 @@ import {
 import { Icon, type IconName } from "../components/Icons";
 import { PALETTE_LIST } from "../lib/themes";
 
-type SettingsSection = "general" | "startup" | "network" | "core" | "advanced";
+type SettingsTier = "basic" | "advanced";
 
-const SECTIONS: Array<{ value: SettingsSection; label: string }> = [
-  { value: "general", label: "Интерфейс" },
-  { value: "startup", label: "Запуск" },
-  { value: "network", label: "Сеть" },
-  { value: "core", label: "Ядро / Zapret" },
-  { value: "advanced", label: "Дополнительно" },
+const TIERS: Array<{ value: SettingsTier; label: string }> = [
+  { value: "basic", label: "Базовые" },
+  { value: "advanced", label: "Расширенные" },
 ];
 
+const RULE_KINDS = ["DOMAIN-SUFFIX", "DOMAIN", "IP-CIDR", "PROCESS-NAME"] as const;
+type RuleKind = (typeof RULE_KINDS)[number];
+const RULE_ACTIONS = ["DIRECT", "PROXY", "REJECT"] as const;
+type RuleAction = (typeof RULE_ACTIONS)[number];
+
 export function SettingsPage({ snapshot, meta, act, navigate, onOpenPulse }: PageProps) {
-  const [section, setSection] = useState<SettingsSection>("general");
+  const [tier, setTier] = useState<SettingsTier>("basic");
   const settings = snapshot.settings;
 
   return (
     <div className="page">
-      <PageTitle>Настройки</PageTitle>
+      <PageTitle
+        right={
+          <PillSwitch options={TIERS} value={tier} onChange={setTier} />
+        }
+      >
+        Настройки
+      </PageTitle>
 
-      <div className="mt-2.5 shrink-0 overflow-x-auto scroll-thin pb-0.5">
-        <PillSwitch options={SECTIONS} value={section} onChange={setSection} />
-      </div>
-
-      <div className="page-scroll mt-3 pb-1">
-        <div className="flex max-w-[920px] flex-col gap-2">
-          {section === "general" ? <GeneralSection settings={settings} act={act} /> : null}
-          {section === "startup" ? (
-            <StartupSection settings={settings} isAdmin={snapshot.is_admin} act={act} />
-          ) : null}
-          {section === "network" ? (
-            <NetworkSection settings={settings} meta={meta} act={act} />
-          ) : null}
-          {section === "core" ? (
-            <CoreSection
-              connection={snapshot.connection}
-              settings={settings}
-              zapretPresets={snapshot.zapret_presets}
-              act={act}
-            />
-          ) : null}
-          {section === "advanced" ? (
-            <AdvancedSection
-              meta={meta}
-              isAdmin={snapshot.is_admin}
-              act={act}
-              onNavigate={navigate}
-              onOpenPulse={onOpenPulse}
-            />
-          ) : null}
-        </div>
+      <div className="page-scroll scroll-thin mt-3 pb-2">
+        {tier === "basic" ? (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
+            <div className="flex flex-col gap-3 min-w-0">
+              <NetworkBasicCard settings={settings} meta={meta} act={act} />
+              <PrivacyCard settings={settings} act={act} />
+            </div>
+            <div className="flex flex-col gap-3 min-w-0">
+              <AppearanceCard settings={settings} act={act} />
+              <StartupCard settings={settings} isAdmin={snapshot.is_admin} act={act} />
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
+            <div className="flex flex-col gap-3 min-w-0">
+              <DnsNetworkAdvancedCard settings={settings} act={act} />
+              <CustomRulesCard settings={settings} act={act} />
+            </div>
+            <div className="flex flex-col gap-3 min-w-0">
+              <CoreCard
+                connection={snapshot.connection}
+                settings={settings}
+                zapretPresets={snapshot.zapret_presets}
+                act={act}
+              />
+              <DiagnosticsCard
+                meta={meta}
+                isAdmin={snapshot.is_admin}
+                act={act}
+                onNavigate={navigate}
+                onOpenPulse={onOpenPulse}
+              />
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
 }
 
-function SettingsCard({ label, children }: { label: string; children: ReactNode }) {
+function SettingsCard({ label, icon, children }: { label: string; icon?: IconName; children: ReactNode }) {
   return (
-    <GlassCard radius={24}>
-      <SectionLabel>{label}</SectionLabel>
+    <GlassCard radius={22}>
+      <div className="flex items-center gap-2">
+        {icon ? <Icon name={icon} size={13} style={{ color: "var(--accent)" }} /> : null}
+        <SectionLabel>{label}</SectionLabel>
+      </div>
       <div className="mt-2.5 flex flex-col gap-2">{children}</div>
     </GlassCard>
   );
@@ -146,16 +165,16 @@ function SelectBox({
   onChange: (value: string) => void;
   ariaLabel: string;
   dark: boolean;
-  width: number;
+  width?: number;
   children: ReactNode;
 }) {
   return (
-    <div className="relative shrink-0" style={{ width }}>
+    <div className="relative shrink-0" style={width ? { width } : { minWidth: 148 }}>
       <select
         aria-label={ariaLabel}
         className="input w-full cursor-pointer appearance-none"
         value={value}
-        style={{ colorScheme: dark ? "dark" : "light", paddingRight: 34 }}
+        style={{ colorScheme: dark ? "dark" : "light", paddingRight: 32 }}
         onChange={(event) => onChange(event.target.value)}
       >
         {children}
@@ -163,7 +182,7 @@ function SelectBox({
       <Icon
         name="chevron-down"
         size={14}
-        className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2"
+        className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2"
         style={{ color: "var(--text-muted)" }}
       />
     </div>
@@ -173,30 +192,13 @@ function SelectBox({
 function InfoLine({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-center justify-between gap-4">
-      <span className="text-[13px] leading-snug" style={{ color: "var(--text-2)" }}>
+      <span className="text-[12.5px] leading-snug" style={{ color: "var(--text-2)" }}>
         {label}
       </span>
-      <span className="shrink-0 font-mono text-[12.5px] tabular-nums" style={{ color: "var(--text-1)" }}>
+      <span className="shrink-0 font-mono text-[12px] tabular-nums" style={{ color: "var(--text-1)" }}>
         {value}
       </span>
     </div>
-  );
-}
-
-function DataDirRow({ dataDir, act }: { dataDir: string; act: PageProps["act"] }) {
-  return (
-    <FieldRow
-      title="Папка конфигурации и логов"
-      subtitle={
-        <span className="block truncate font-mono text-[11px] select-text" title={dataDir}>
-          {dataDir}
-        </span>
-      }
-    >
-      <ActionButton icon="folder" onClick={() => act("OpenDataDir")}>
-        Открыть папку
-      </ActionButton>
-    </FieldRow>
   );
 }
 
@@ -205,33 +207,206 @@ function AdminRow({ isAdmin, act }: { isAdmin: boolean; act: PageProps["act"] })
     <FieldRow
       title={
         <span
-          className="text-[13px] leading-snug"
+          className="text-[12.5px] leading-snug"
           style={{ color: isAdmin ? "var(--ping-ok)" : "var(--warn)" }}
         >
           {isAdmin
             ? "Права администратора: активны (TUN и Zapret готовы)"
-            : "Права администратора: ограниченные (ошибка UAC 740)"}
+            : "Права администратора: требуются для TUN и Zapret"}
         </span>
       }
     >
       {!isAdmin ? (
         <ActionButton icon="shield" accent onClick={() => act("RelaunchElevated")}>
-          Перезапустить с UAC
+          Перезапустить
         </ActionButton>
       ) : null}
     </FieldRow>
   );
 }
 
-function GeneralSection({
+function NetworkBasicCard({
+  settings,
+  meta,
+  act,
+}: {
+  settings: AppSettings;
+  meta: PageProps["meta"];
+  act: PageProps["act"];
+}) {
+  return (
+    <SettingsCard label="СЕТЬ И ПОДКЛЮЧЕНИЕ" icon="globe">
+      <FieldRow title="Режим подключения">
+        <PillSwitch
+          options={CONNECTION_MODES.map((mode) => ({ value: mode.id, label: mode.label }))}
+          value={settings.connection_mode}
+          onChange={(next) => act({ SetConnectionMode: next })}
+        />
+      </FieldRow>
+
+      <FieldRow title="Правила маршрутизации">
+        <PillSwitch
+          options={ROUTING_MODES.map((mode) => ({ value: mode.id, label: mode.label }))}
+          value={settings.routing_mode}
+          onChange={(next) => act({ SetRoutingMode: next })}
+        />
+      </FieldRow>
+
+      <SwitchRow
+        title="Авто-выбор быстрого сервера"
+        subtitle="Создаёт группу url-test и направляет трафик через минимальную задержку"
+        checked={Boolean(settings.auto_fastest_enabled)}
+        onChange={(next) => act({ SetAutoFastestEnabled: next })}
+      />
+
+      <Nested className="flex flex-col gap-1.5 p-3">
+        <InfoLine
+          label="Локальный прокси (Mixed HTTP/SOCKS5)"
+          value={`127.0.0.1:${meta.mixedProxyPort}`}
+        />
+        <InfoLine label="Локальный Clash API" value={meta.clashApiAddr} />
+      </Nested>
+    </SettingsCard>
+  );
+}
+
+function PrivacyCard({
   settings,
   act,
 }: {
   settings: AppSettings;
   act: PageProps["act"];
 }) {
+  const [uaCustomDraft, setUaCustomDraft] = useState(settings.ua_custom ?? "");
+  const [uaError, setUaError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setUaCustomDraft(settings.ua_custom ?? "");
+  }, [settings.ua_custom]);
+
+  const currentUaPreset = settings.ua_preset || "native";
+
+  const handleUaPresetChange = (preset: string) => {
+    setUaError(null);
+    act({ SetUaMask: { preset, custom: preset === "custom" ? uaCustomDraft.trim() : "" } });
+  };
+
+  const saveUaCustom = () => {
+    const trimmed = uaCustomDraft.trim();
+    if (!trimmed) {
+      setUaError("Введите строку User-Agent");
+      return;
+    }
+    if (trimmed.length > 200 || !/^[\x20-\x7e]+$/.test(trimmed)) {
+      setUaError("Только печатные ASCII-символы (до 200)");
+      return;
+    }
+    setUaError(null);
+    act({ SetUaMask: { preset: "custom", custom: trimmed } });
+  };
+
   return (
-    <SettingsCard label="ОФОРМЛЕНИЕ">
+    <SettingsCard label="ПРИВАТНОСТЬ И БЕЗОПАСНОСТЬ" icon="lock">
+      <div className="field-row flex-col items-stretch gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] leading-snug" style={{ color: "var(--text-1)" }}>
+              Маскировка User-Agent
+            </div>
+            <div className="text-[11px] leading-snug mt-0.5" style={{ color: "var(--text-muted)" }}>
+              Заголовок для загрузки и обновления подписок
+            </div>
+          </div>
+          <SelectBox
+            ariaLabel="Маскировка User-Agent"
+            dark={settings.dark_mode}
+            width={176}
+            value={currentUaPreset}
+            onChange={handleUaPresetChange}
+          >
+            {UA_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </SelectBox>
+        </div>
+
+        {currentUaPreset === "custom" ? (
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center gap-2">
+              <input
+                value={uaCustomDraft}
+                onChange={(e) => {
+                  setUaCustomDraft(e.target.value);
+                  if (uaError) setUaError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    saveUaCustom();
+                  }
+                }}
+                className="input h-[32px] flex-1 text-[12px]"
+                placeholder="Например: MyClient/1.0"
+                spellCheck={false}
+              />
+              <button
+                type="button"
+                className="btn btn-glass min-h-[32px] px-3 text-[11.5px]"
+                onClick={saveUaCustom}
+              >
+                Применить
+              </button>
+            </div>
+            {uaError ? (
+              <span className="text-[11px]" style={{ color: "var(--danger)" }}>
+                {uaError}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      <SwitchRow
+        title="Передавать ID устройства по HTTPS"
+        subtitle="Никогда не отправляется по незашифрованному HTTP"
+        checked={Boolean(settings.send_device_identity)}
+        onChange={(next) => act({ SetSendDeviceIdentity: next })}
+      />
+
+      <SwitchRow
+        title="Блокировать небезопасный TLS"
+        subtitle="Запрещает пропуск проверки сертификата (skip-cert-verify / allowInsecure)"
+        checked={Boolean(settings.reject_insecure_tls)}
+        onChange={(next) => act({ SetRejectInsecureTls: next })}
+      />
+
+      <SwitchRow
+        title="Блокировка рекламы"
+        subtitle="Отклоняет домены из базы category-ads-all на уровне ядра"
+        checked={Boolean(settings.adblock_enabled)}
+        onChange={(next) => act({ SetAdblockEnabled: next })}
+      />
+    </SettingsCard>
+  );
+}
+
+function AppearanceCard({
+  settings,
+  act,
+}: {
+  settings: AppSettings;
+  act: PageProps["act"];
+}) {
+  const tuningDirty =
+    settings.backdrop_intensity !== 90 ||
+    (settings.backdrop_saturation ?? 105) !== 105 ||
+    (settings.backdrop_hue_shift ?? 0) !== 0 ||
+    (settings.backdrop_speed ?? 100) !== 100;
+
+  return (
+    <SettingsCard label="ОФОРМЛЕНИЕ" icon="sparkles">
       <FieldRow title="Тема интерфейса">
         <PillSwitch
           options={[
@@ -243,15 +418,13 @@ function GeneralSection({
         />
       </FieldRow>
 
-      <div className="glass-2 rounded-[10px] p-3">
-        <div className="flex items-center justify-between gap-2 mb-2.5">
-          <div>
-            <div className="text-[13.5px] leading-snug" style={{ color: "var(--text-1)" }}>
-              Палитра и фигура фона
-            </div>
-            <div className="text-[11.5px] leading-snug mt-0.5" style={{ color: "var(--text-muted)" }}>
-              Цвет объёмной фигуры, студийного фона и акцентов интерфейса
-            </div>
+      <div className="glass-2 rounded-[12px] p-3">
+        <div className="mb-2">
+          <div className="text-[13px] leading-snug" style={{ color: "var(--text-1)" }}>
+            Палитра и фигура фона
+          </div>
+          <div className="text-[11px] leading-snug mt-0.5" style={{ color: "var(--text-muted)" }}>
+            Цвет объёмной фигуры, фона и акцентов
           </div>
         </div>
         <div className="palette-grid">
@@ -279,38 +452,30 @@ function GeneralSection({
 
         <div className="divider my-3" />
 
-        <div className="flex flex-col gap-3">
+        <div className="flex flex-col gap-2.5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div>
               <div className="text-[12.5px] font-semibold" style={{ color: "var(--text-1)" }}>
                 Тонкая настройка атмосферы
               </div>
-              <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                Насыщенность и оттенок автоматически берегут читаемость светлой темы
+              <div className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                Автоматически бережёт читаемость светлой темы
               </div>
             </div>
-            {(settings.backdrop_intensity !== 90 ||
-              (settings.backdrop_saturation ?? 105) !== 105 ||
-              (settings.backdrop_hue_shift ?? 0) !== 0 ||
-              (settings.backdrop_speed ?? 100) !== 100) ? (
+            {tuningDirty ? (
               <button
                 type="button"
-                className="btn btn-glass h-[28px] px-2.5 text-[11px]"
-                onClick={() => {
-                  act({ SetBackdropIntensity: 90 });
-                  act({ SetBackdropSaturation: 105 });
-                  act({ SetBackdropHueShift: 0 });
-                  act({ SetBackdropSpeed: 100 });
-                }}
+                className="btn btn-glass min-h-[28px] px-2.5 text-[11px]"
+                onClick={() => act("ResetBackdropTuning")}
               >
                 Сбросить тон
               </button>
             ) : null}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label className="flex flex-col gap-1.5 min-w-0">
-              <div className="flex items-center justify-between text-[11.5px]">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <label className="flex flex-col gap-1 min-w-0">
+              <div className="flex items-center justify-between text-[11px]">
                 <span style={{ color: "var(--text-2)" }}>Выразительность</span>
                 <span className="font-mono tabular-nums" style={{ color: "var(--text-muted)" }}>
                   {settings.backdrop_intensity}%
@@ -328,8 +493,8 @@ function GeneralSection({
               />
             </label>
 
-            <label className="flex flex-col gap-1.5 min-w-0">
-              <div className="flex items-center justify-between text-[11.5px]">
+            <label className="flex flex-col gap-1 min-w-0">
+              <div className="flex items-center justify-between text-[11px]">
                 <span style={{ color: "var(--text-2)" }}>Насыщенность</span>
                 <span className="font-mono tabular-nums" style={{ color: "var(--text-muted)" }}>
                   {settings.backdrop_saturation ?? 105}%
@@ -347,8 +512,8 @@ function GeneralSection({
               />
             </label>
 
-            <label className="flex flex-col gap-1.5 min-w-0">
-              <div className="flex items-center justify-between text-[11.5px]">
+            <label className="flex flex-col gap-1 min-w-0">
+              <div className="flex items-center justify-between text-[11px]">
                 <span style={{ color: "var(--text-2)" }}>Сдвиг оттенка</span>
                 <span className="font-mono tabular-nums" style={{ color: "var(--text-muted)" }}>
                   {(settings.backdrop_hue_shift ?? 0) > 0
@@ -368,8 +533,8 @@ function GeneralSection({
               />
             </label>
 
-            <label className="flex flex-col gap-1.5 min-w-0">
-              <div className="flex items-center justify-between text-[11.5px]">
+            <label className="flex flex-col gap-1 min-w-0">
+              <div className="flex items-center justify-between text-[11px]">
                 <span style={{ color: "var(--text-2)" }}>Скорость анимации</span>
                 <span className="font-mono tabular-nums" style={{ color: "var(--text-muted)" }}>
                   {(settings.backdrop_speed ?? 100) === 0
@@ -394,7 +559,7 @@ function GeneralSection({
 
       <SwitchRow
         title="Плавное движение фигуры"
-        subtitle="Мягкое дыхание и перетекание объёма на фоне (в трее автоматически приостанавливается)"
+        subtitle="В трее анимация автоматически ставится на паузу"
         checked={settings.backdrop_animated}
         onChange={(next) => act({ SetBackdropAnimated: next })}
       />
@@ -402,7 +567,7 @@ function GeneralSection({
   );
 }
 
-function StartupSection({
+function StartupCard({
   settings,
   isAdmin,
   act,
@@ -412,7 +577,7 @@ function StartupSection({
   act: PageProps["act"];
 }) {
   return (
-    <SettingsCard label="ЗАПУСК И ПРИВИЛЕГИИ WINDOWS">
+    <SettingsCard label="ЗАПУСК И ПРАВА" icon="bolt">
       <SwitchRow
         title="Автоподключение при запуске"
         checked={settings.auto_connect_on_start}
@@ -420,8 +585,8 @@ function StartupSection({
       />
 
       <SwitchRow
-        title="Быстрый автозапуск вместе с Windows"
-        subtitle="Мгновенный запуск при входе в систему через Планировщик задач"
+        title="Автозапуск вместе с системой"
+        subtitle="Запуск при входе в систему через Планировщик задач"
         checked={settings.auto_start_with_windows}
         onChange={(next) => act({ SetAutoStart: next })}
       />
@@ -437,40 +602,313 @@ function StartupSection({
   );
 }
 
-function NetworkSection({
+function DnsNetworkAdvancedCard({
   settings,
-  meta,
   act,
 }: {
   settings: AppSettings;
-  meta: PageProps["meta"];
   act: PageProps["act"];
 }) {
+  const [customDnsDraft, setCustomDnsDraft] = useState(settings.custom_dns_url ?? "");
+  const [dnsError, setDnsError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setCustomDnsDraft(settings.custom_dns_url ?? "");
+  }, [settings.custom_dns_url]);
+
+  const dnsPreset = settings.dns_preset || "yandex_doh";
+
+  const saveCustomDns = () => {
+    const trimmed = customDnsDraft.trim();
+    if (!trimmed) {
+      setDnsError("Введите DoH URL");
+      return;
+    }
+    if (!/^https:\/\//i.test(trimmed)) {
+      setDnsError("Требуется защищённый адрес https://...");
+      return;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (!parsed.hostname) throw new Error("no host");
+    } catch {
+      setDnsError("Некорректный формат URL");
+      return;
+    }
+    setDnsError(null);
+    act({ SetCustomDnsUrl: trimmed });
+  };
+
   return (
-    <SettingsCard label="СЕТЬ И МАРШРУТИЗАЦИЯ">
-      <FieldRow title="Режим подключения">
+    <SettingsCard label="DNS И ТРАНСПОРТ" icon="shield">
+      <div className="field-row flex-col items-stretch gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] leading-snug" style={{ color: "var(--text-1)" }}>
+              DNS-сервер (DoH)
+            </div>
+            <div className="text-[11px] leading-snug mt-0.5" style={{ color: "var(--text-muted)" }}>
+              {DNS_PRESETS.find((p) => p.id === dnsPreset)?.desc ?? "Шифрованный DNS поверх HTTPS"}
+            </div>
+          </div>
+          <SelectBox
+            ariaLabel="DNS-сервер"
+            dark={settings.dark_mode}
+            width={176}
+            value={dnsPreset}
+            onChange={(val) => {
+              setDnsError(null);
+              act({ SetDnsPreset: val });
+            }}
+          >
+            {DNS_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </SelectBox>
+        </div>
+
+        {dnsPreset === "custom" ? (
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center gap-2">
+              <input
+                value={customDnsDraft}
+                onChange={(e) => {
+                  setCustomDnsDraft(e.target.value);
+                  if (dnsError) setDnsError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    saveCustomDns();
+                  }
+                }}
+                className="input h-[32px] flex-1 text-[12px]"
+                placeholder="https://dns.example/dns-query"
+                spellCheck={false}
+              />
+              <button
+                type="button"
+                className="btn btn-glass min-h-[32px] px-3 text-[11.5px]"
+                onClick={saveCustomDns}
+              >
+                Сохранить
+              </button>
+            </div>
+            {dnsError ? (
+              <span className="text-[11px]" style={{ color: "var(--danger)" }}>
+                {dnsError}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      <FieldRow
+        title="Режим DNS"
+        subtitle={settings.fake_ip_enabled ? "Быстрая маршрутизация без DNS-задержек" : "Классическое сопоставление Redir-Host"}
+      >
         <PillSwitch
-          options={CONNECTION_MODES.map((mode) => ({ value: mode.id, label: mode.label }))}
-          value={settings.connection_mode}
-          onChange={(next) => act({ SetConnectionMode: next })}
+          options={[
+            { value: true, label: "Fake-IP" },
+            { value: false, label: "Redir-Host" },
+          ]}
+          value={Boolean(settings.fake_ip_enabled)}
+          onChange={(next) => act({ SetFakeIpEnabled: next })}
         />
       </FieldRow>
 
-      <FieldRow title="Правила маршрутизации">
+      <FieldRow
+        title="Стек TUN"
+        subtitle="Сетевой стек перехвата в режиме системного туннеля"
+      >
         <PillSwitch
-          options={ROUTING_MODES.map((mode) => ({ value: mode.id, label: mode.label }))}
-          value={settings.routing_mode}
-          onChange={(next) => act({ SetRoutingMode: next })}
+          options={TUN_STACKS.map((s) => ({ value: s.id, label: s.label }))}
+          value={settings.tun_stack || "gvisor"}
+          onChange={(next) => act({ SetTunStack: next })}
         />
       </FieldRow>
 
-      <Nested className="flex flex-col gap-1.5 p-3">
-        <InfoLine
-          label="Локальный прокси-порт (Mixed HTTP/SOCKS5)"
-          value={`127.0.0.1:${meta.mixedProxyPort}`}
-        />
-        <InfoLine label="Локальный Clash API (телеметрия ядра)" value={meta.clashApiAddr} />
-      </Nested>
+      <FieldRow
+        title="TLS Fingerprint (uTLS)"
+        subtitle="Имитация отпечатка браузера для исходящих TLS-соединений"
+      >
+        <SelectBox
+          ariaLabel="uTLS Fingerprint"
+          dark={settings.dark_mode}
+          width={158}
+          value={settings.client_fingerprint ?? ""}
+          onChange={(next) => act({ SetClientFingerprint: next })}
+        >
+          {CLIENT_FINGERPRINTS.map((fp) => (
+            <option key={fp.id || "default"} value={fp.id}>
+              {fp.label}
+            </option>
+          ))}
+        </SelectBox>
+      </FieldRow>
+    </SettingsCard>
+  );
+}
+
+function CustomRulesCard({
+  settings,
+  act,
+}: {
+  settings: AppSettings;
+  act: PageProps["act"];
+}) {
+  const [kind, setKind] = useState<RuleKind>("DOMAIN-SUFFIX");
+  const [value, setValue] = useState("");
+  const [action, setAction] = useState<RuleAction>("DIRECT");
+  const [error, setError] = useState<string | null>(null);
+
+  const rules = settings.custom_rules ?? [];
+
+  const addRule = () => {
+    const target = value.trim();
+    if (!target) {
+      setError("Укажите домен, IP-CIDR или имя процесса");
+      return;
+    }
+    if (/[,\r\n\t]/.test(target) || target.length > 160) {
+      setError("Значение содержит недопустимые символы");
+      return;
+    }
+    if (kind === "IP-CIDR" && !/^[\d.:a-fA-F]+\/\d{1,3}$/.test(target)) {
+      setError("Формат IP-CIDR, например: 192.168.10.0/24");
+      return;
+    }
+    const formatted = `${kind},${target},${action}`;
+    if (rules.includes(formatted)) {
+      setError("Такое правило уже добавлено");
+      return;
+    }
+    setError(null);
+    act({ SetCustomRules: [...rules, formatted] });
+    setValue("");
+  };
+
+  const removeRule = (rule: string) => {
+    act({ SetCustomRules: rules.filter((r) => r !== rule) });
+  };
+
+  return (
+    <SettingsCard label={`СВОИ ПРАВИЛА (${rules.length})`} icon="sliders">
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <SelectBox
+            ariaLabel="Тип правила"
+            dark={settings.dark_mode}
+            width={148}
+            value={kind}
+            onChange={(v) => {
+              setKind(v as RuleKind);
+              setError(null);
+            }}
+          >
+            {RULE_KINDS.map((k) => (
+              <option key={k} value={k}>
+                {k}
+              </option>
+            ))}
+          </SelectBox>
+
+          <SelectBox
+            ariaLabel="Действие правила"
+            dark={settings.dark_mode}
+            width={106}
+            value={action}
+            onChange={(v) => setAction(v as RuleAction)}
+          >
+            {RULE_ACTIONS.map((a) => (
+              <option key={a} value={a}>
+                {a}
+              </option>
+            ))}
+          </SelectBox>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <input
+            value={value}
+            onChange={(e) => {
+              setValue(e.target.value);
+              if (error) setError(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                addRule();
+              }
+            }}
+            className="input h-[32px] flex-1 font-mono text-[11.5px]"
+            placeholder={
+              kind === "IP-CIDR"
+                ? "10.0.0.0/8"
+                : kind === "PROCESS-NAME"
+                  ? "steam.exe"
+                  : "example.com"
+            }
+            spellCheck={false}
+          />
+          <button
+            type="button"
+            className="btn btn-accent min-h-[32px] px-3 text-[11.5px]"
+            disabled={!value.trim()}
+            onClick={addRule}
+          >
+            <Icon name="plus" size={13} />
+            Добавить
+          </button>
+        </div>
+
+        {error ? (
+          <div className="text-[11px]" style={{ color: "var(--danger)" }}>
+            {error}
+          </div>
+        ) : null}
+      </div>
+
+      {rules.length === 0 ? (
+        <div
+          className="rounded-[10px] border border-dashed px-3 py-2.5 text-[11.5px]"
+          style={{
+            borderColor: "var(--glass-border)",
+            background: "var(--item)",
+            color: "var(--text-muted)",
+          }}
+        >
+          Пользовательских правил пока нет. Они применяются выше общих правил маршрутизации.
+        </div>
+      ) : (
+        <div className="scroll-thin max-h-[180px] overflow-y-auto flex flex-col gap-1 pr-0.5">
+          {rules.map((rule) => (
+            <div
+              key={rule}
+              className="flex items-center justify-between gap-2 rounded-[9px] px-2.5 py-1.5"
+              style={{
+                background: "var(--card-2)",
+                border: "1px solid var(--glass-border)",
+              }}
+            >
+              <span className="font-mono text-[11px] truncate select-text" style={{ color: "var(--text-1)" }}>
+                {rule}
+              </span>
+              <button
+                type="button"
+                aria-label={`Удалить правило ${rule}`}
+                className="grid h-6 w-6 shrink-0 place-items-center rounded-[7px] hover:bg-[var(--close-hover)]"
+                style={{ color: "var(--text-muted)" }}
+                onClick={() => removeRule(rule)}
+              >
+                <Icon name="x" size={12} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
     </SettingsCard>
   );
 }
@@ -504,7 +942,7 @@ function connectionView(connection: ConnectionState): { label: string; color: st
   };
 }
 
-function CoreSection({
+function CoreCard({
   connection,
   settings,
   zapretPresets,
@@ -523,7 +961,7 @@ function CoreSection({
   );
 
   return (
-    <SettingsCard label="ЯДРО CITRUS И ZAPRET 2.0.0">
+    <SettingsCard label="ЯДРО CITRUS И ZAPRET 2.0" icon="zapret">
       <FieldRow
         title={
           <span className="flex min-w-0 items-center gap-2">
@@ -531,46 +969,47 @@ function CoreSection({
               className={`dot ${status.live ? "dot-live" : ""}`}
               style={{ background: status.color }}
             />
-            <span className="truncate" title={status.label}>
+            <span className="truncate text-[13px]" title={status.label}>
               {status.label}
             </span>
           </span>
         }
       >
         <ActionButton icon="restart" onClick={() => act("RestartCore")}>
-          {coreActive ? "Перезапустить ядро" : "Запустить ядро"}
+          {coreActive ? "Перезапуск" : "Запуск"}
         </ActionButton>
       </FieldRow>
 
       <SwitchRow
-        title="Включить Local DPI — Zapret 2.0 (winws2.exe)"
+        title="Local DPI — Zapret 2.0 (winws2.exe)"
         checked={settings.zapret_enabled}
         onChange={(next) => act({ ToggleZapret: next })}
       />
 
       <SwitchRow
-        title="Усиление Telegram (MTProto, медиа и звонки)"
-        subtitle="Подсети ipset-telegram и десинхронизация TCP 80/443/5222, UDP 1024-65535"
+        title="Усиление Telegram (MTProto и звонки)"
+        subtitle="Подсети ipset-telegram, TCP 80/443/5222, UDP"
         checked={settings.telegram_dpi_enabled}
         onChange={(next) => act({ SetTelegramDpiEnabled: next })}
       />
 
       <SwitchRow
-        title="GameFilter (порты 1024–65535 TCP/UDP)"
+        title="GameFilter (1024–65535 TCP/UDP)"
+        subtitle="Автоматически перезапускает активный Zapret"
         checked={settings.game_filter}
         onChange={(next) => act({ SetGameFilter: next })}
       />
 
-      <FieldRow title="Активная стратегия Zapret">
+      <FieldRow title="Стратегия Zapret">
         {zapretPresets.length === 0 ? (
-          <span className="font-mono text-[12px]" style={{ color: "var(--text-muted)" }}>
-            Стратегии не найдены
+          <span className="font-mono text-[11.5px]" style={{ color: "var(--text-muted)" }}>
+            Не найдены
           </span>
         ) : (
           <SelectBox
             ariaLabel="Активная стратегия Zapret"
             dark={settings.dark_mode}
-            width={230}
+            width={186}
             value={presetIndex}
             onChange={(value) => {
               const preset = zapretPresets[Number(value)];
@@ -589,7 +1028,7 @@ function CoreSection({
   );
 }
 
-function AdvancedSection({
+function DiagnosticsCard({
   meta,
   isAdmin,
   act,
@@ -603,27 +1042,38 @@ function AdvancedSection({
   onOpenPulse?: () => void;
 }) {
   return (
-    <SettingsCard label="ДИАГНОСТИКА И ДАННЫЕ">
+    <SettingsCard label="ДИАГНОСТИКА И ДАННЫЕ" icon="gauge">
       {onOpenPulse ? (
         <FieldRow
-          title="Диагностика канала ASTAT Pulse («До / После»)"
-          subtitle="Замер эталона, сравнение скорости/пинга и проверка доступности сервисов"
+          title="Диагностика ASTAT Pulse"
+          subtitle="Сравнение канала «До / После» и доступности сервисов"
         >
           <ActionButton icon="gauge" accent onClick={onOpenPulse}>
-            Открыть Pulse
+            Открыть
           </ActionButton>
         </FieldRow>
       ) : null}
 
-      <DataDirRow dataDir={meta.dataDir} act={act} />
-
-      <FieldRow title="Сбросить настройки системного прокси Windows">
-        <ActionButton icon="refresh" onClick={() => act("ResetSystemProxy")}>
-          Сбросить прокси
+      <FieldRow
+        title="Папка конфигурации и логов"
+        subtitle={
+          <span className="block truncate font-mono text-[11px] select-text" title={meta.dataDir}>
+            {meta.dataDir}
+          </span>
+        }
+      >
+        <ActionButton icon="folder" onClick={() => act("OpenDataDir")}>
+          Открыть
         </ActionButton>
       </FieldRow>
 
-      <div className="mt-1 flex items-center justify-between gap-3 px-1">
+      <FieldRow title="Сбросить системный прокси">
+        <ActionButton icon="refresh" onClick={() => act("ResetSystemProxy")}>
+          Сбросить
+        </ActionButton>
+      </FieldRow>
+
+      <div className="mt-0.5 flex items-center justify-between gap-3 px-1">
         <SectionLabel>О ПРИЛОЖЕНИИ</SectionLabel>
         <button
           type="button"
@@ -635,9 +1085,9 @@ function AdvancedSection({
         </button>
       </div>
 
-      <FieldRow title="GitHub-репозиторий">
+      <FieldRow title="Репозиторий">
         <span
-          className="inline-block max-w-[320px] truncate align-middle font-mono text-[12px] select-text"
+          className="inline-block max-w-[240px] truncate align-middle font-mono text-[11.5px] select-text"
           title={`https://github.com/${meta.githubRepo}`}
           style={{ color: "var(--text-1)" }}
         >
@@ -649,8 +1099,8 @@ function AdvancedSection({
 
       <Nested className="flex items-center gap-2.5 px-3 py-2.5">
         <Icon name="sparkles" size={14} style={{ color: "var(--accent)" }} />
-        <span className="font-mono text-[11.5px] leading-relaxed tabular-nums" style={{ color: "var(--text-muted)" }}>
-          ASTAT v{meta.version} · TheFunder (MIT) · Citrus + Zapret 2.0.0
+        <span className="font-mono text-[11px] leading-relaxed tabular-nums" style={{ color: "var(--text-muted)" }}>
+          ASTAT v{meta.version} · TheFunder (MIT) · Citrus + Zapret 2.0
         </span>
       </Nested>
     </SettingsCard>

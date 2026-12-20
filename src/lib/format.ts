@@ -1,5 +1,86 @@
 import type { AppSettings, ConnectionState } from "../types";
 
+export const APP_VERSION = "3.4.0";
+
+export function formatExpiry(expireTs: number | null): {
+  label: string;
+  tone: "muted" | "warn" | "danger";
+} | null {
+  if (!expireTs || expireTs <= 0) return null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const diffSec = expireTs - nowSec;
+  const dateStr = new Date(expireTs * 1000).toLocaleDateString("ru-RU", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  });
+  if (diffSec <= 0) {
+    return { label: `Истекла ${dateStr}`, tone: "danger" };
+  }
+  const days = Math.ceil(diffSec / 86400);
+  if (days <= 7) {
+    return { label: `До ${dateStr} (${days} дн.)`, tone: "warn" };
+  }
+  return { label: `До ${dateStr}`, tone: "muted" };
+}
+
+export function isValidSubscriptionUrl(raw: string): { ok: boolean; insecureHttp: boolean; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, insecureHttp: false, error: "Введите ссылку подписки" };
+  if (/\s/.test(trimmed)) return { ok: false, insecureHttp: false, error: "Ссылка не должна содержать пробелы" };
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return { ok: false, insecureHttp: false, error: "Укажите корректный URL (https://...)" };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (!parsed.hostname) {
+      return { ok: false, insecureHttp: false, error: "Не указан домен в ссылке" };
+    }
+    return { ok: true, insecureHttp: parsed.protocol === "http:" };
+  } catch {
+    return { ok: false, insecureHttp: false, error: "Некорректный формат ссылки" };
+  }
+}
+
+const PROXY_URI_RE =
+  /^(vless|vmess|hysteria2|hy2|trojan|ss|tuic|wireguard|wg|anytls|socks5|socks|http|https):\/\//i;
+
+export function isValidImportPayload(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (PROXY_URI_RE.test(trimmed)) return true;
+  if (trimmed.includes("proxies:")) return true;
+  const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.some((l) => PROXY_URI_RE.test(l))) return true;
+  // Base64-encoded subscription blob
+  const compact = trimmed.replace(/\s+/g, "");
+  return compact.length >= 16 && /^[A-Za-z0-9+/=_-]+$/.test(compact);
+}
+
+export function sanitizeLogsText(text: string): string {
+  return text
+    .replace(/\b(vless|vmess|hysteria2|hy2|trojan|ss|tuic|wireguard|wg|anytls|socks5|socks|https?):\/\/[^\s"'<>]+/gi, (match) => {
+      const schemeEnd = match.indexOf("://") + 3;
+      const scheme = match.slice(0, schemeEnd);
+      const rest = match.slice(schemeEnd);
+      if (rest.includes("@")) {
+        return `${scheme}[redacted]`;
+      }
+      if (/^(vless|vmess|hysteria2|hy2|trojan|ss|tuic|wireguard|wg|anytls|socks5|socks):\/\//i.test(scheme)) {
+        return `${scheme}[redacted]`;
+      }
+      return match;
+    })
+    .replace(/((?:password|passwd|pwd|uuid|token|secret|auth|psk|pre-shared-key|short-id|sid|public-key|x-hwid)\s*[:=]\s*["']?)[^\s"',;&}]+/gi, "$1[redacted]")
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, (ip) => {
+      if (ip === "127.0.0.1" || ip === "0.0.0.0") return ip;
+      return "[ip]";
+    })
+    .replace(/\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b/gi, "[ipv6]")
+    .replace(/[A-Za-z]:\\Users\\[^\\\s]+/g, "<user_home>")
+    .replace(/\/(?:Users|home)\/[^/\s]+/g, "<user_home>");
+}
+
 export function formatBytes(bytes: number): string {
   const value = Math.max(0, Number(bytes) || 0);
   if (value < 1024) return `${Math.round(value)} Б`;
@@ -43,7 +124,7 @@ export function connectionLabel(
         : settings.connection_mode === "SystemProxy"
           ? "System proxy"
           : "Local";
-    return `Подключено (${label})`;
+    return `Подключено · ${label}`;
   }
   return connection.Error;
 }

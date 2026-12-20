@@ -12,6 +12,7 @@ import {
   windowStartDrag,
   windowStartResize,
 } from "./lib/api";
+import { APP_VERSION } from "./lib/format";
 import { Sidebar } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
 import { OnboardingModal } from "./components/OnboardingModal";
@@ -183,7 +184,7 @@ export default function App() {
           const seenVer = initial.settings.last_seen_version;
           if (seenVer === null) {
             setOnboardingOpen(true);
-          } else if (isVersionBefore(seenVer, "3.3.0")) {
+          } else if (isVersionBefore(seenVer, APP_VERSION)) {
             setAnnouncementOpen(true);
           }
         }
@@ -263,12 +264,12 @@ export default function App() {
 
   const closeAnnouncement = useCallback(() => {
     setAnnouncementOpen(false);
-    act({ MarkVersionSeen: "3.3.0" });
+    act({ MarkVersionSeen: APP_VERSION });
   }, [act]);
 
   const closeOnboarding = useCallback(() => {
     setOnboardingOpen(false);
-    act({ MarkVersionSeen: "3.3.0" });
+    act({ MarkVersionSeen: APP_VERSION });
   }, [act]);
 
   const startLocalModeFromOnboarding = useCallback(() => {
@@ -278,13 +279,13 @@ export default function App() {
 
   const launchPulseFromOnboarding = useCallback(() => {
     setOnboardingOpen(false);
-    act({ MarkVersionSeen: "3.3.0" });
+    act({ MarkVersionSeen: APP_VERSION });
     setPulseOpen(true);
   }, [act]);
 
   const unreadAnnouncement = snapshot
     ? snapshot.settings.last_seen_version === null ||
-      isVersionBefore(snapshot.settings.last_seen_version, "3.3.0") ||
+      isVersionBefore(snapshot.settings.last_seen_version, APP_VERSION) ||
       snapshot.settings.seen_announcement_id !== ANNOUNCEMENT.id
     : false;
 

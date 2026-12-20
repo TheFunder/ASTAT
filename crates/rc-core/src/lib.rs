@@ -21,18 +21,13 @@ pub const LEGACY_GITHUB_REPO: &str = "TheFunder/Remontyash-Relay";
 pub const MIXED_PROXY_PORT: u16 = 17890;
 pub const CLASH_API_ADDR: &str = "127.0.0.1:19090";
 /// Per-process random secret for the local Clash/Citrus controller API (never a constant).
+/// Fails closed if the OS CSPRNG is unavailable.
 pub fn clash_api_secret() -> &'static str {
     static SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SECRET.get_or_init(|| {
         let mut buf = [0u8; 24];
-        if getrandom::fill(&mut buf).is_err() {
-            let t = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let pid = std::process::id() as u128;
-            buf[..16].copy_from_slice(&(t ^ (pid << 64)).to_le_bytes());
-        }
+        getrandom::fill(&mut buf)
+            .expect("OS CSPRNG unavailable: refusing to start with a predictable local API secret");
         buf.iter().map(|b| format!("{b:02x}")).collect()
     })
 }
@@ -234,6 +229,8 @@ pub struct ServerNode {
     pub alpn: Vec<String>,
     pub fingerprint: Option<String>,
     pub skip_cert_verify: bool,
+    #[serde(default)]
+    pub insecure: bool,
     pub pin_sha256: Option<String>,
     pub reality: Option<RealityParams>,
     pub obfs: Option<ObfsParams>,
@@ -315,10 +312,38 @@ pub struct AppSettings {
     pub ua_preset: String,
     #[serde(default)]
     pub ua_custom: String,
+    #[serde(default = "default_dns_preset")]
+    pub dns_preset: String,
+    #[serde(default)]
+    pub custom_dns_url: String,
+    #[serde(default = "default_true")]
+    pub fake_ip_enabled: bool,
+    #[serde(default = "default_tun_stack")]
+    pub tun_stack: String,
+    #[serde(default)]
+    pub reject_insecure_tls: bool,
+    #[serde(default = "default_true")]
+    pub send_device_identity: bool,
+    #[serde(default)]
+    pub client_fingerprint: String,
+    #[serde(default)]
+    pub auto_fastest_enabled: bool,
+    #[serde(default)]
+    pub custom_rules: Vec<String>,
+    #[serde(default)]
+    pub adblock_enabled: bool,
 }
 
 fn default_ua_preset() -> String {
     ua::UA_NATIVE_ID.to_string()
+}
+
+fn default_dns_preset() -> String {
+    "yandex_doh".to_string()
+}
+
+fn default_tun_stack() -> String {
+    "gvisor".to_string()
 }
 
 fn default_true() -> bool {
@@ -358,6 +383,16 @@ impl Default for AppSettings {
             last_seen_version: None,
             ua_preset: default_ua_preset(),
             ua_custom: String::new(),
+            dns_preset: default_dns_preset(),
+            custom_dns_url: String::new(),
+            fake_ip_enabled: true,
+            tun_stack: default_tun_stack(),
+            reject_insecure_tls: false,
+            send_device_identity: true,
+            client_fingerprint: String::new(),
+            auto_fastest_enabled: false,
+            custom_rules: Vec::new(),
+            adblock_enabled: false,
         }
     }
 }
@@ -501,8 +536,19 @@ pub enum UiAction {
     SetBackdropSaturation(u8),
     SetBackdropSpeed(u8),
     SetBackdropAnimated(bool),
+    ResetBackdropTuning,
     SetUaMask { preset: String, custom: String },
     SetSubscriptionUa { id: String, preset: Option<String>, custom: String },
+    SetDnsPreset(String),
+    SetCustomDnsUrl(String),
+    SetFakeIpEnabled(bool),
+    SetTunStack(String),
+    SetRejectInsecureTls(bool),
+    SetSendDeviceIdentity(bool),
+    SetClientFingerprint(String),
+    SetAutoFastestEnabled(bool),
+    SetCustomRules(Vec<String>),
+    SetAdblockEnabled(bool),
     SetAutoConnect(bool),
     SetStartMinimized(bool),
     SetAutoStart(bool),

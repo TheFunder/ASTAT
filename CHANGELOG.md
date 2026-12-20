@@ -1,5 +1,18 @@
 # Changelog — ASTAT (Windows)
 
+## [3.4.0] — 2026-12-20
+
+### Безопасность и целостность
+- **Fail-closed автообновление (`telemetry.rs`, `win_sys.rs`, `controller.rs`):** обязательная проверка SHA-256 `digest` при загрузке и повторно непосредственно перед запуском установщика (защита от TOCTOU), запрет даунгрейда (`remote > APP_VERSION`), строгий белый список хостов редиректов (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`).
+- **Защита системных вызовов и путей (`win_sys.rs`, `paths.rs`, `subs.rs`):** разрешение `schtasks.exe` и `reg.exe` через `GetSystemDirectoryW` (без подмены из каталога приложения), поиск dev-каталогов `dist/` только в debug-сборках, защита от Zip-Slip в `build.py`.
+- **Усиленная редакция логов и защита данных (`runner.rs`, `main.rs`, `subs.rs`):** редактирование `socks5://`, `http(s)://user:pass@`, `uuid=`, `auth=`, `psk=`, `pre-shared-key=`, `short-id=`, `sid=`, `public-key=`, JSON-секретов, IPv6, публичных IPv4 и путей домашней папки (включая `startup_error.log`); безусловный сброс `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`; усиленная CSP и `freezePrototype: true`.
+- **Приватность подписок и атомарное хранение (`subs.rs`, `controller.rs`):** `x-hwid` и имя устройства никогда не отправляются по открытому `http://` и управляются переключателем `send_device_identity`; защита от HTTPS→HTTP редиректов; валидация `profile-web-page-url` (`https://`), санитизация `profile-title`, блокировка loopback/unspecified/link-local адресов серверов; атомарная запись `config.json` (с `.bak`-восстановлением без тихого сброса) и `citrus.json` (удаляется при отключении и выходе).
+- **Fail-closed локальный секрет (`lib.rs`):** убран предсказуемый fallback `SystemTime ^ pid` в `clash_api_secret()`.
+
+### Новые настройки, сеть и маршрутизация
+- **DNS, TUN и безопасность TLS (`config_builder.rs`, `lib.rs`, `controller.rs`):** выбор DoH-провайдера (`yandex_doh`, `cloudflare`, `quad9`, `adguard`, `custom`), DoH для `geosite:category-ru` вместо UDP/53, переключатель `Fake-IP`/`Redir-Host`, выбор стека TUN (`gvisor`, `system`, `mixed`), глобальный `client-fingerprint` (`chrome`/`firefox`/`safari`/`random`), блокировка небезопасного TLS (`reject_insecure_tls`, флаг `ServerNode.insecure`), блокировка рекламы (`adblock_enabled` / `geosite:category-ads-all`), пользовательские правила (`DOMAIN-SUFFIX`/`DOMAIN`/`IP-CIDR`/`PROCESS-NAME`), режим авто-выбора быстрого сервера (`AUTO` `url-test`), `unified-delay: true`, `geodata-loader: memconservative` и прямые обходы для `100.64.0.0/10`, `169.254.0.0/16`, `224.0.0.0/4`.
+- **Надёжность и диагностика (`controller.rs`, `runner.rs`, `pulse.rs`, `build.py`):** ограничение параллелизма `TestAllDelays` (`Semaphore(16)`), счётчик активных обновлений подписок `subs_in_flight`, перезапуск Zapret при смене `Game Filter` и сохранение статуса + кода выхода при неожиданном завершении, сохранение метаданных/UA при повторном добавлении подписки, очистка осиротевших избранных и активного подключения при удалении, исправленная обработка `HTTP 403/451` в Pulse, защита от гонок `Pulse*` и auto-failover, единый источник версии из `Cargo.toml` в `build.py` и `RemontyashRelay.iss`, новое действие `ResetBackdropTuning` и нейтральные формулировки без привязки к ОС/UAC.
+
 ## [3.3.2] — 2026-12-17
 
 ### Деликатная реакция фона при подключении

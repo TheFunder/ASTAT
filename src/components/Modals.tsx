@@ -1,22 +1,23 @@
 import { useEffect } from "react";
 import type { UpdateState } from "../types";
-import { formatBytes } from "../lib/format";
+import { APP_VERSION, formatBytes } from "../lib/format";
 import { Icon } from "./Icons";
+import { Markdown } from "./Markdown";
 import { ProgressBar } from "./ui";
 
 export const ANNOUNCEMENT = {
-  id: "v3.3.0",
-  eyebrow: "ОБНОВЛЕНИЕ • V3.3.0",
-  title: "ASTAT 3.3.0",
+  id: `v${APP_VERSION}`,
+  eyebrow: `ОБНОВЛЕНИЕ • V${APP_VERSION}`,
+  title: `ASTAT ${APP_VERSION}`,
   description:
-    "Большое обновление визуальной эстетики и надёжности: воздушная светлая тема, мягкие контуры карточек, автовосстановление соединения после сна и свободное перетаскивание окна.",
+    "Крупное обновление безопасности, сетевой гибкости и удобства: двухколоночные настройки с режимом «Базовые / Расширенные», маскировка User-Agent, защита TLS/DoH и прокачанные серверы и логи.",
   items: [
-    "Автовосстановление после запуска и выхода из сна: ядро аккуратно перезапускает соединение без лишних кликов и без бесконечных циклов при ошибках конфигурации.",
-    "Чистая светлая тема и спокойные границы карточек: убраны лишние блики, тёмная виньетка по краям и грязные тени.",
-    "12 выразительных цветовых палитр и гибкая настройка фона (выразительность, насыщенность, сдвиг оттенка) с мягким перетеканием при смене темы.",
-    "Перетаскивание окна за пустое пространство и верхнюю панель, стабильная панель уведомлений и дружелюбные карточки ошибок.",
+    "Безопасность и приватность: усилена проверка SHA-256 при автообновлении с защитой от отката версии, строгая защита передачи ID устройства (никогда по незашифрованному HTTP), блокировка рекламы и расширенное редактирование логов.",
+    "DNS и транспорт (Расширенные): выбор DoH-провайдера (Яндекс DoH, Cloudflare, Quad9, AdGuard или свой URL), Fake-IP / Redir-Host, стек TUN (gVisor / System / Mixed), uTLS fingerprint, авто-выбор быстрого сервера и редактор своих правил маршрутизации.",
+    "Маскировка User-Agent: глобальный выбор пресета (ASTAT, FlClash, Happ, Koala Clash, Kabosu, Mihomo или свой) и индивидуальное переопределение для каждой подписки прямо на экране «Серверы».",
+    "Серверы и логи: сортировка (пинг / имя / протокол), предупреждения о небезопасном TLS и сроке подписки, поиск и фильтры логов по источнику и уровню, пауза автопрокрутки, безопасный рендер Markdown в описаниях релизов.",
   ],
-  footer: "ASTAT · RELEASE 3.3.0",
+  footer: `ASTAT · RELEASE ${APP_VERSION}`,
 };
 
 export function AnnouncementModal({
@@ -39,7 +40,7 @@ export function AnnouncementModal({
       className="modal-overlay"
       role="dialog"
       aria-modal="true"
-      aria-label="Что нового в ASTAT 3.3.0"
+      aria-label={`Что нового в ASTAT ${APP_VERSION}`}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -115,11 +116,27 @@ export function UpdateReadyModal({
   onInstall: () => void;
   onLater: () => void;
 }) {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onLater();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onLater]);
+
   const tag = state.Downloaded.tag;
   const notes = state.Downloaded.notes?.trim() ?? "";
   return (
-    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Обновление готово">
-      <div className="modal-card w-[452px] max-w-full">
+    <div
+      className="modal-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Обновление готово"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onLater();
+      }}
+    >
+      <div className="modal-card w-[520px] max-w-full" onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-body" style={{ padding: 22 }}>
           <div className="text-[10.5px] font-mono tracking-[0.1em]" style={{ color: "var(--accent)" }}>
             ОБНОВЛЕНИЕ ГОТОВО К УСТАНОВКЕ
@@ -132,10 +149,13 @@ export function UpdateReadyModal({
           </p>
           {notes ? (
             <div
-              className="rounded-[8px] p-3 mt-3 text-[12px] leading-relaxed max-h-[150px] overflow-y-auto scroll-thin"
-              style={{ background: "var(--card-2)", color: "var(--text-2)" }}
+              className="rounded-[10px] p-3 mt-3 max-h-[220px] overflow-y-auto scroll-thin"
+              style={{
+                background: "var(--card-2)",
+                border: "1px solid var(--glass-border)",
+              }}
             >
-              {notes.slice(0, 600)}
+              <Markdown text={notes} />
             </div>
           ) : null}
           <div className="flex gap-2 mt-4">

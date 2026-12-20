@@ -9,12 +9,13 @@ import type {
   ServerNode,
   UiSnapshot,
 } from "../types";
+import { APP_VERSION } from "./format";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 export const DEFAULT_META: AppMeta = {
   displayName: "ASTAT",
-  version: "3.3.2",
+  version: APP_VERSION,
   dataDir: "%APPDATA%\\RemontyashConnect",
   mixedProxyPort: 17890,
   clashApiAddr: "127.0.0.1:19090",
@@ -75,6 +76,7 @@ function demoNode(
     extra_params: null,
     delay_ms: delay,
     raw_uri: null,
+    insecure: false,
   };
 }
 
@@ -99,6 +101,18 @@ const DEFAULT_SETTINGS: AppSettings = {
   seen_announcement_id: null,
   telegram_dpi_enabled: true,
   last_seen_version: null,
+  ua_preset: "native",
+  ua_custom: "",
+  dns_preset: "yandex_doh",
+  custom_dns_url: "",
+  fake_ip_enabled: true,
+  tun_stack: "gvisor",
+  reject_insecure_tls: false,
+  send_device_identity: true,
+  client_fingerprint: "",
+  auto_fastest_enabled: false,
+  custom_rules: [],
+  adblock_enabled: false,
 };
 
 let demoSnapshot: UiSnapshot = {
@@ -175,9 +189,16 @@ let demoSnapshot: UiSnapshot = {
 let demoTimer: ReturnType<typeof setInterval> | null = null;
 let demoTick = 0;
 let demoToggle: ReturnType<typeof setTimeout> | null = null;
+const demoListeners = new Set<(s: UiSnapshot) => void>();
 
 function emitDemo(cb: (s: UiSnapshot) => void) {
   cb({ ...demoSnapshot, settings: { ...demoSnapshot.settings } });
+}
+
+function emitDemoSnapshot() {
+  for (const listener of demoListeners) {
+    emitDemo(listener);
+  }
 }
 
 export function sanitizeError(err: unknown): string {
@@ -226,8 +247,10 @@ export async function listenSnapshots(cb: (snap: UiSnapshot) => void): Promise<U
       emitDemo(cb);
     }, 1000);
     demoTimer = timer;
+    demoListeners.add(cb);
     emitDemo(cb);
     return () => {
+      demoListeners.delete(cb);
       window.clearInterval(timer);
       if (demoTimer === timer) demoTimer = null;
     };
@@ -309,8 +332,28 @@ function applyDemoAction(action: Action) {
       case "CheckUpdates":
         demoSnapshot = { ...demoSnapshot, update_state: "Checking" };
         window.setTimeout(() => {
-          demoSnapshot = { ...demoSnapshot, update_state: { UpToDate: { version: "3.3.2" } } };
+          demoSnapshot = { ...demoSnapshot, update_state: { UpToDate: { version: APP_VERSION } } };
+          emitDemoSnapshot();
         }, 900);
+        break;
+      case "ResetBackdropTuning":
+        setDemoSetting("backdrop_intensity", 90);
+        setDemoSetting("backdrop_saturation", 105);
+        setDemoSetting("backdrop_hue_shift", 0);
+        setDemoSetting("backdrop_speed", 100);
+        break;
+      case "CancelPulse":
+      case "ResetPulse":
+        demoSnapshot = {
+          ...demoSnapshot,
+          pulse: { stage: "Idle", progress_pct: 0, current_step: "", baseline: null, active: null, verdict: null },
+        };
+        break;
+      case "RunPulseActive":
+        demoSnapshot = {
+          ...demoSnapshot,
+          pulse: { ...demoSnapshot.pulse, stage: "RunningActive", progress_pct: 50, current_step: "Демо-режим: замер активного маршрута…" },
+        };
         break;
       default:
         break;
@@ -372,6 +415,42 @@ function applyDemoAction(action: Action) {
     setDemoSetting("seen_announcement_id", `v${action.MarkVersionSeen}`);
   } else if ("SetTelegramDpiEnabled" in action) {
     setDemoSetting("telegram_dpi_enabled", action.SetTelegramDpiEnabled);
+  } else if ("SetUaMask" in action) {
+    setDemoSetting("ua_preset", action.SetUaMask.preset);
+    setDemoSetting("ua_custom", action.SetUaMask.custom);
+  } else if ("SetSubscriptionUa" in action) {
+    const { id, preset, custom } = action.SetSubscriptionUa;
+    demoSnapshot = {
+      ...demoSnapshot,
+      subscriptions: demoSnapshot.subscriptions.map((s) =>
+        s.id === id ? { ...s, ua_preset: preset, ua_custom: custom || null } : s,
+      ),
+    };
+  } else if ("SetDnsPreset" in action) {
+    setDemoSetting("dns_preset", action.SetDnsPreset);
+  } else if ("SetCustomDnsUrl" in action) {
+    setDemoSetting("custom_dns_url", action.SetCustomDnsUrl);
+  } else if ("SetFakeIpEnabled" in action) {
+    setDemoSetting("fake_ip_enabled", action.SetFakeIpEnabled);
+  } else if ("SetTunStack" in action) {
+    setDemoSetting("tun_stack", action.SetTunStack);
+  } else if ("SetRejectInsecureTls" in action) {
+    setDemoSetting("reject_insecure_tls", action.SetRejectInsecureTls);
+  } else if ("SetSendDeviceIdentity" in action) {
+    setDemoSetting("send_device_identity", action.SetSendDeviceIdentity);
+  } else if ("SetClientFingerprint" in action) {
+    setDemoSetting("client_fingerprint", action.SetClientFingerprint);
+  } else if ("SetAutoFastestEnabled" in action) {
+    setDemoSetting("auto_fastest_enabled", action.SetAutoFastestEnabled);
+  } else if ("SetCustomRules" in action) {
+    setDemoSetting("custom_rules", action.SetCustomRules);
+  } else if ("SetAdblockEnabled" in action) {
+    setDemoSetting("adblock_enabled", action.SetAdblockEnabled);
+  } else if ("RunPulseBaseline" in action) {
+    demoSnapshot = {
+      ...demoSnapshot,
+      pulse: { ...demoSnapshot.pulse, stage: "RunningBaseline", progress_pct: 40, current_step: "Демо-режим: замер прямого канала…" },
+    };
   } else if ("AddSubscription" in action) {
     const sub = action.AddSubscription;
     if (sub.url.trim()) {
@@ -419,11 +498,6 @@ function applyDemoAction(action: Action) {
     };
   }
   emitDemoSnapshot();
-}
-
-function emitDemoSnapshot() {
-  // The interval subscription will pick up the mutated snapshot on its next tick.
-  // Immediate UI feedback is handled by the React action handlers' optimistic state.
 }
 
 export async function windowMinimize(): Promise<void> {

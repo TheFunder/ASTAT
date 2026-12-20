@@ -13,15 +13,27 @@ import {
   Tooltip,
 } from "../components/ui";
 import {
+  brandLabel,
   cleanNodeName,
   formatBytes,
+  formatExpiry,
   humanizeError,
+  isValidImportPayload,
+  isValidSubscriptionUrl,
   protoBadge,
   protocolChip,
-  brandLabel,
 } from "../lib/format";
-import type { ServerNode } from "../types";
+import { UA_PRESETS, type ServerNode, type Subscription } from "../types";
 import type { PageProps } from "./types";
+
+type SortMode = "default" | "ping" | "name" | "protocol";
+
+const SORT_OPTIONS: Array<{ value: SortMode; label: string }> = [
+  { value: "default", label: "Обычный" },
+  { value: "ping", label: "Пинг" },
+  { value: "name", label: "Имя" },
+  { value: "protocol", label: "Протокол" },
+];
 
 function pingColor(ms: number): string {
   if (ms < 130) return "var(--ping-ok)";
@@ -35,14 +47,24 @@ const resetBtnStyle: CSSProperties = { minHeight: 28, padding: "4px 12px", fontS
 const rowChipStyle: CSSProperties = { minHeight: 18, padding: "2px 6px", fontSize: 9.5, lineHeight: 1.2 };
 const smallChipStyle: CSSProperties = { minHeight: 17, padding: "2px 6px", fontSize: 9, lineHeight: 1.2 };
 
+function isInsecureNode(node: ServerNode): boolean {
+  return Boolean(node.insecure || node.skip_cert_verify);
+}
+
 export function ServersPage({ snapshot, act }: PageProps) {
   const [subName, setSubName] = useState("");
   const [subUrl, setSubUrl] = useState("");
+  const [subError, setSubError] = useState<string | null>(null);
+  const [subNotice, setSubNotice] = useState<string | null>(null);
   const [rawImport, setRawImport] = useState("");
+  const [importError, setImportError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [groupIdx, setGroupIdx] = useState(0);
+  const [sortMode, setSortMode] = useState<SortMode>("default");
   const [inspectedId, setInspectedId] = useState<string | null>(null);
+  const [uaEditSubId, setUaEditSubId] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
+  const [switchAttemptedId, setSwitchAttemptedId] = useState<string | null>(null);
   const copyTimer = useRef<number | null>(null);
 
   useEffect(() => {
@@ -50,6 +72,12 @@ export function ServersPage({ snapshot, act }: PageProps) {
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (snapshot.connection === "Connected") {
+      setSwitchAttemptedId(null);
+    }
+  }, [snapshot.connection]);
 
   const copyText = (key: string, text: string) => {
     if (!text) return;
@@ -88,7 +116,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
   const query = search.trim().toLowerCase();
 
   const filtered = useMemo(() => {
-    return snapshot.nodes.filter((node) => {
+    const list = snapshot.nodes.filter((node) => {
       const groupOk =
         activeGroup === "Все"
           ? true
@@ -107,7 +135,32 @@ export function ServersPage({ snapshot, act }: PageProps) {
         node.group.toLowerCase().includes(query)
       );
     });
-  }, [snapshot.nodes, activeGroup, query, favoriteIds]);
+
+    if (sortMode === "default") return list;
+
+    return [...list].sort((a, b) => {
+      if (sortMode === "ping") {
+        const pa = a.delay_ms !== null && a.delay_ms > 0 ? a.delay_ms : Number.POSITIVE_INFINITY;
+        const pb = b.delay_ms !== null && b.delay_ms > 0 ? b.delay_ms : Number.POSITIVE_INFINITY;
+        if (pa !== pb) return pa - pb;
+        return cleanNodeName(a.name, a.country_code).localeCompare(
+          cleanNodeName(b.name, b.country_code),
+          "ru",
+        );
+      }
+      if (sortMode === "name") {
+        return cleanNodeName(a.name, a.country_code).localeCompare(
+          cleanNodeName(b.name, b.country_code),
+          "ru",
+        );
+      }
+      const pCmp = protoBadge(a.protocol).localeCompare(protoBadge(b.protocol));
+      if (pCmp !== 0) return pCmp;
+      const pa = a.delay_ms !== null && a.delay_ms > 0 ? a.delay_ms : Number.POSITIVE_INFINITY;
+      const pb = b.delay_ms !== null && b.delay_ms > 0 ? b.delay_ms : Number.POSITIVE_INFINITY;
+      return pa - pb;
+    });
+  }, [snapshot.nodes, activeGroup, query, favoriteIds, sortMode]);
 
   const inspected = useMemo<ServerNode | undefined>(() => {
     if (inspectedId) {
@@ -124,7 +177,17 @@ export function ServersPage({ snapshot, act }: PageProps) {
 
   const live =
     snapshot.connection === "Connected" || snapshot.connection === "Connecting";
+  const connectionError =
+    typeof snapshot.connection === "object" && "Error" in snapshot.connection
+      ? snapshot.connection.Error
+      : null;
+  const inspectedIsActive = Boolean(
+    inspected &&
+      snapshot.connection === "Connected" &&
+      snapshot.connected_server?.id === inspected.id,
+  );
   const inspectedFav = inspected ? favoriteIds.has(inspected.id) : false;
+  const inspectedInsecure = inspected ? isInsecureNode(inspected) : false;
   const inspectedName = inspected
     ? cleanNodeName(inspected.name, inspected.country_code)
     : "";
@@ -149,20 +212,39 @@ export function ServersPage({ snapshot, act }: PageProps) {
 
   const addSubscription = () => {
     const url = subUrl.trim();
-    if (!url) return;
-    act({ AddSubscription: { name: subName, url } });
+    const check = isValidSubscriptionUrl(url);
+    if (!check.ok) {
+      setSubError(check.error ?? "Некорректная ссылка подписки");
+      setSubNotice(null);
+      return;
+    }
+    setSubError(null);
+    setSubNotice(
+      check.insecureHttp
+        ? "Добавлено без шифрования (HTTP): ID устройства не передаётся."
+        : null,
+    );
+    act({ AddSubscription: { name: subName.trim(), url } });
     setSubName("");
     setSubUrl("");
   };
 
   const importText = () => {
-    if (!rawImport.trim()) return;
-    act({ ImportTextOrUri: rawImport });
+    const trimmed = rawImport.trim();
+    if (!isValidImportPayload(trimmed)) {
+      setImportError(
+        "Не удалось распознать ссылку или конфиг. Поддерживаются vless://, hy2://, trojan://, ss://, tuic://, wg://, https://, YAML или Base64.",
+      );
+      return;
+    }
+    setImportError(null);
+    act({ ImportTextOrUri: trimmed });
     setRawImport("");
   };
 
   const selectNode = (id: string) => {
     setInspectedId(id);
+    setSwitchAttemptedId(live ? id : null);
     act({ SelectServer: id });
   };
 
@@ -177,10 +259,17 @@ export function ServersPage({ snapshot, act }: PageProps) {
 
   const toggleConnection = () => {
     if (!inspected) return;
-    if (live) {
+    if (inspectedIsActive) {
+      setSwitchAttemptedId(null);
       act("Disconnect");
       return;
     }
+    if (live) {
+      setSwitchAttemptedId(inspected.id);
+      act({ SelectServer: inspected.id });
+      return;
+    }
+    setSwitchAttemptedId(inspected.id);
     act({ SelectServer: inspected.id });
     act("ConnectSelected");
   };
@@ -188,6 +277,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
   const resetFilters = () => {
     setSearch("");
     setGroupIdx(0);
+    setSortMode("default");
   };
 
   return (
@@ -204,6 +294,32 @@ export function ServersPage({ snapshot, act }: PageProps) {
       </PageTitle>
 
       <div className="page-scroll scroll-thin mt-3 flex flex-col gap-2.5 pb-1">
+        {connectionError && (switchAttemptedId || inspected) ? (
+          <StateCard
+            compact
+            tone="danger"
+            icon="alert-circle"
+            title={
+              switchAttemptedId
+                ? "Не удалось переключиться на сервер"
+                : humanizeError(connectionError).title
+            }
+            description={humanizeError(connectionError).description}
+            actions={
+              <button
+                type="button"
+                className="btn btn-glass min-h-[28px] px-3 text-[11.5px]"
+                onClick={() => {
+                  setSwitchAttemptedId(null);
+                  act("ConnectSelected");
+                }}
+              >
+                Повторить
+              </button>
+            }
+          />
+        ) : null}
+
         <GlassCard radius={24} className="shrink-0">
           <div className="flex items-center justify-between gap-3">
             <SectionLabel>Подписки и импорт</SectionLabel>
@@ -256,7 +372,10 @@ export function ServersPage({ snapshot, act }: PageProps) {
             />
             <input
               value={subUrl}
-              onChange={(event) => setSubUrl(event.target.value)}
+              onChange={(event) => {
+                setSubUrl(event.target.value);
+                if (subError) setSubError(null);
+              }}
               onKeyDown={(event) => {
                 if (event.key === "Enter") {
                   event.preventDefault();
@@ -277,11 +396,23 @@ export function ServersPage({ snapshot, act }: PageProps) {
               Добавить
             </button>
           </div>
+          {subError ? (
+            <div className="mt-1.5 text-[11px]" style={{ color: "var(--danger)" }}>
+              {subError}
+            </div>
+          ) : subNotice ? (
+            <div className="mt-1.5 text-[11px]" style={{ color: "var(--warn)" }}>
+              {subNotice}
+            </div>
+          ) : null}
 
           <div className="mt-2 flex items-center gap-2">
             <input
               value={rawImport}
-              onChange={(event) => setRawImport(event.target.value)}
+              onChange={(event) => {
+                setRawImport(event.target.value);
+                if (importError) setImportError(null);
+              }}
               onKeyDown={(event) => {
                 if (event.key === "Enter") {
                   event.preventDefault();
@@ -302,128 +433,33 @@ export function ServersPage({ snapshot, act }: PageProps) {
               Импорт
             </button>
           </div>
+          {importError ? (
+            <div className="mt-1.5 text-[11px]" style={{ color: "var(--danger)" }}>
+              {importError}
+            </div>
+          ) : null}
 
           {snapshot.subscriptions.length > 0 ? (
-            <div className="scroll-thin mt-2.5 max-h-[112px] space-y-[5px] overflow-y-auto pr-1">
-              {snapshot.subscriptions.map((sub) => {
-                const copyKey = `sub:${sub.id}`;
-                const copiedThis = copied === copyKey;
-                const title = brandLabel(sub.name) || "Без названия";
-                const trafficMeta =
-                  sub.used_bytes !== null && sub.total_bytes !== null
-                    ? `  •  ${formatBytes(sub.used_bytes)} / ${formatBytes(sub.total_bytes)}`
-                    : sub.used_bytes !== null
-                      ? `  •  ${formatBytes(sub.used_bytes)}`
-                      : "";
-                const meta =
-                  sub.last_error ??
-                  `Серверов: ${sub.node_count}${trafficMeta}  •  Обновлено: ${sub.updated_at ?? "—"}`;
-                const ratio =
-                  sub.used_bytes !== null && sub.total_bytes !== null && sub.total_bytes > 0
-                    ? sub.used_bytes / sub.total_bytes
-                    : null;
-                const trafficTitle =
-                  sub.used_bytes !== null && sub.total_bytes !== null
-                    ? `${formatBytes(sub.used_bytes)} из ${formatBytes(sub.total_bytes)}`
-                    : undefined;
-
-                return (
-                  <Nested key={sub.id} radius={8} className="px-2.5 py-2">
-                    <div className="flex items-center gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <span
-                            className="truncate text-[13.5px] font-semibold"
-                            style={{ color: "var(--text-1)" }}
-                            title={sub.url || title}
-                          >
-                            {title}
-                          </span>
-                          {sub.is_mikan_panel ? (
-                            <span
-                              className="chip shrink-0"
-                              style={{
-                                ...smallChipStyle,
-                                background: "var(--accent-soft)",
-                                color: "var(--accent)",
-                              }}
-                            >
-                              Mikan
-                            </span>
-                          ) : null}
-                        </div>
-                        <div className="mt-0.5 flex min-w-0 items-center gap-2">
-                          <div
-                            className="min-w-0 flex-1 truncate font-mono text-[10.5px] tabular-nums"
-                            style={{
-                              color: sub.last_error ? "var(--danger)" : "var(--text-muted)",
-                            }}
-                            title={sub.last_error ? humanizeError(sub.last_error).description : meta}
-                          >
-                            {sub.last_error ? humanizeError(sub.last_error).title : meta}
-                          </div>
-                          {sub.last_error ? (
-                            <button
-                              type="button"
-                              className="text-[10.5px] font-semibold shrink-0 hover:underline"
-                              style={{ color: "var(--accent)" }}
-                              onClick={() => act({ RefreshSubscription: sub.id })}
-                            >
-                              Повторить
-                            </button>
-                          ) : null}
-                          {ratio !== null ? (
-                            <div className="w-[64px] shrink-0" title={trafficTitle}>
-                              <ProgressBar
-                                value={ratio}
-                                color={ratio >= 0.9 ? "var(--warn)" : undefined}
-                              />
-                            </div>
-                          ) : null}
-                        </div>
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-0.5">
-                        <button
-                          type="button"
-                          title={copiedThis ? "Скопировано" : "Копировать ссылку подписки"}
-                          aria-label="Копировать ссылку подписки"
-                          disabled={!sub.url}
-                          className="grid h-[26px] w-[26px] place-items-center rounded-[8px] transition-colors hover:bg-[var(--hover)] disabled:opacity-40"
-                          style={{ color: copiedThis ? "var(--accent)" : "var(--text-muted)" }}
-                          onClick={() => copyText(copyKey, sub.url)}
-                        >
-                          <Icon name={copiedThis ? "check" : "link"} size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          title="Обновить подписку"
-                          aria-label="Обновить подписку"
-                          className="grid h-[26px] w-[26px] place-items-center rounded-[8px] transition-colors hover:bg-[var(--hover)]"
-                          style={{ color: "var(--text-1)" }}
-                          onClick={() => act({ RefreshSubscription: sub.id })}
-                        >
-                          <Icon
-                            name="refresh"
-                            size={14}
-                            className={snapshot.updating_subs ? "animate-spin" : undefined}
-                          />
-                        </button>
-                        <button
-                          type="button"
-                          title="Удалить подписку"
-                          aria-label="Удалить подписку"
-                          className="grid h-[26px] w-[26px] place-items-center rounded-[8px] transition-colors hover:bg-[var(--close-hover)]"
-                          style={{ color: "var(--danger)" }}
-                          onClick={() => act({ DeleteSubscription: sub.id })}
-                        >
-                          <Icon name="trash" size={14} />
-                        </button>
-                      </div>
-                    </div>
-                  </Nested>
-                );
-              })}
+            <div className="scroll-thin mt-2.5 max-h-[220px] space-y-1.5 overflow-y-auto pr-1">
+              {snapshot.subscriptions.map((sub) => (
+                <SubscriptionRow
+                  key={sub.id}
+                  sub={sub}
+                  dark={snapshot.settings.dark_mode}
+                  updating={snapshot.updating_subs}
+                  copied={copied === `sub:${sub.id}`}
+                  uaExpanded={uaEditSubId === sub.id}
+                  onToggleUa={() =>
+                    setUaEditSubId((prev) => (prev === sub.id ? null : sub.id))
+                  }
+                  onCopy={() => copyText(`sub:${sub.id}`, sub.url)}
+                  onRefresh={() => act({ RefreshSubscription: sub.id })}
+                  onDelete={() => act({ DeleteSubscription: sub.id })}
+                  onSetUa={(preset, custom) =>
+                    act({ SetSubscriptionUa: { id: sub.id, preset, custom } })
+                  }
+                />
+              ))}
             </div>
           ) : (
             <div
@@ -448,7 +484,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
               <CountryFlag code={inspected.country_code} size={28} />
 
               <div className="min-w-[160px] flex-1">
-                <div className="flex min-w-0 items-center gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                   <span
                     className="truncate text-[14px] font-semibold"
                     style={{ color: "var(--text-1)" }}
@@ -456,8 +492,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
                   >
                     {inspectedName}
                   </span>
-                  {snapshot.connection === "Connected" &&
-                  snapshot.connected_server?.id === inspected.id ? (
+                  {inspectedIsActive ? (
                     <span
                       className="chip shrink-0"
                       style={{
@@ -467,6 +502,15 @@ export function ServersPage({ snapshot, act }: PageProps) {
                       }}
                     >
                       Активен
+                    </span>
+                  ) : null}
+                  {inspectedInsecure ? (
+                    <span
+                      className="badge-warn shrink-0"
+                      title="Проверка TLS-сертификата отключена (skip-cert-verify / allowInsecure)"
+                    >
+                      <Icon name="alert-triangle" size={10} />
+                      Небезопасный TLS
                     </span>
                   ) : null}
                 </div>
@@ -525,12 +569,12 @@ export function ServersPage({ snapshot, act }: PageProps) {
                 </button>
                 <button
                   type="button"
-                  className={`btn ${live ? "btn-glass" : "btn-accent"}`}
-                  style={live ? { ...actionBtnStyle, color: "var(--danger)" } : actionBtnStyle}
+                  className={`btn ${inspectedIsActive ? "btn-glass" : "btn-accent"}`}
+                  style={inspectedIsActive ? { ...actionBtnStyle, color: "var(--danger)" } : actionBtnStyle}
                   onClick={toggleConnection}
                 >
                   <Icon name="power" size={14} />
-                  {live ? "Отключить" : "Подключить"}
+                  {inspectedIsActive ? "Отключить" : live ? "Переключить" : "Подключить"}
                 </button>
               </div>
             </div>
@@ -539,11 +583,11 @@ export function ServersPage({ snapshot, act }: PageProps) {
 
         <GlassCard
           radius={24}
-          className="flex min-h-[200px] flex-1 flex-col overflow-hidden"
+          className="flex min-h-[220px] flex-1 flex-col overflow-hidden"
         >
-          <div className="flex shrink-0 items-center justify-between gap-3">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5">
             <div className="flex min-w-0 items-center gap-2.5">
-              <SectionLabel>Серверы ({snapshot.nodes.length})</SectionLabel>
+              <SectionLabel>Серверы ({filtered.length})</SectionLabel>
               {snapshot.testing_delays ? (
                 <span
                   className="flex shrink-0 items-center gap-1.5 font-mono text-[10px]"
@@ -556,7 +600,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
             </div>
 
             {groups.length > 1 ? (
-              <div className="scroll-thin min-w-0 max-w-[65%] overflow-x-auto">
+              <div className="scroll-thin min-w-0 max-w-full overflow-x-auto">
                 <PillSwitch
                   options={groups.map((group, index) => ({
                     value: index,
@@ -570,33 +614,41 @@ export function ServersPage({ snapshot, act }: PageProps) {
             ) : null}
           </div>
 
-          <div className="relative mt-2 shrink-0">
-            <Icon
-              name="search"
-              size={15}
-              className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2"
-              style={{ color: "var(--text-muted)" }}
-            />
-            <input
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              className="input w-full"
-              style={{ paddingLeft: 36, paddingRight: 34 }}
-              placeholder="Поиск по имени, хосту, протоколу..."
-              aria-label="Поиск по серверам"
-              spellCheck={false}
-            />
-            {search ? (
-              <button
-                type="button"
-                aria-label="Очистить поиск"
-                className="absolute right-2 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded-full transition-colors hover:bg-[var(--hover)]"
+          <div className="mt-2 flex shrink-0 flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[180px]">
+              <Icon
+                name="search"
+                size={15}
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2"
                 style={{ color: "var(--text-muted)" }}
-                onClick={() => setSearch("")}
-              >
-                <Icon name="x" size={13} />
-              </button>
-            ) : null}
+              />
+              <input
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                className="input w-full"
+                style={{ paddingLeft: 36, paddingRight: 34 }}
+                placeholder="Поиск по имени, хосту, протоколу..."
+                aria-label="Поиск по серверам"
+                spellCheck={false}
+              />
+              {search ? (
+                <button
+                  type="button"
+                  aria-label="Очистить поиск"
+                  className="absolute right-2 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded-full transition-colors hover:bg-[var(--hover)]"
+                  style={{ color: "var(--text-muted)" }}
+                  onClick={() => setSearch("")}
+                >
+                  <Icon name="x" size={13} />
+                </button>
+              ) : null}
+            </div>
+
+            <PillSwitch
+              options={SORT_OPTIONS}
+              value={sortMode}
+              onChange={setSortMode}
+            />
           </div>
 
           <div className="scroll-thin mt-2 min-h-0 flex-1 overflow-y-auto pr-1">
@@ -640,6 +692,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
                   const isSelected =
                     snapshot.settings.selected_server_id === node.id;
                   const isFav = favoriteIds.has(node.id);
+                  const insecure = isInsecureNode(node);
                   const nodeName = cleanNodeName(node.name, node.country_code);
                   const chip = protocolChip(node);
 
@@ -681,12 +734,23 @@ export function ServersPage({ snapshot, act }: PageProps) {
                       <CountryFlag code={node.country_code} size={26} />
 
                       <div className="min-w-0 flex-1">
-                        <div
-                          className="truncate text-[13.5px] font-semibold leading-snug"
-                          style={{ color: "var(--text-1)" }}
-                          title={node.name}
-                        >
-                          {nodeName}
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className="truncate text-[13.5px] font-semibold leading-snug"
+                            style={{ color: "var(--text-1)" }}
+                            title={node.name}
+                          >
+                            {nodeName}
+                          </span>
+                          {insecure ? (
+                            <span
+                              className="badge-warn shrink-0"
+                              title="Отключена проверка TLS-сертификата"
+                            >
+                              <Icon name="alert-triangle" size={9.5} />
+                              TLS
+                            </span>
+                          ) : null}
                         </div>
                         <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
                           <span className="chip shrink-0" style={rowChipStyle}>
@@ -763,5 +827,303 @@ export function ServersPage({ snapshot, act }: PageProps) {
         </GlassCard>
       </div>
     </div>
+  );
+}
+
+function SubscriptionRow({
+  sub,
+  dark,
+  updating,
+  copied,
+  uaExpanded,
+  onToggleUa,
+  onCopy,
+  onRefresh,
+  onDelete,
+  onSetUa,
+}: {
+  sub: Subscription;
+  dark: boolean;
+  updating: boolean;
+  copied: boolean;
+  uaExpanded: boolean;
+  onToggleUa: () => void;
+  onCopy: () => void;
+  onRefresh: () => void;
+  onDelete: () => void;
+  onSetUa: (preset: string | null, custom: string) => void;
+}) {
+  const [customUaDraft, setCustomUaDraft] = useState(sub.ua_custom ?? "");
+  const [uaError, setUaError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setCustomUaDraft(sub.ua_custom ?? "");
+  }, [sub.ua_custom]);
+
+  const title = brandLabel(sub.name) || "Без названия";
+  const expiry = formatExpiry(sub.expire_ts);
+  const trafficMeta =
+    sub.used_bytes !== null && sub.total_bytes !== null
+      ? `  •  ${formatBytes(sub.used_bytes)} / ${formatBytes(sub.total_bytes)}`
+      : sub.used_bytes !== null
+        ? `  •  ${formatBytes(sub.used_bytes)}`
+        : "";
+  const meta =
+    sub.last_error ??
+    `Серверов: ${sub.node_count}${trafficMeta}  •  Обновлено: ${sub.updated_at ?? "—"}`;
+  const ratio =
+    sub.used_bytes !== null && sub.total_bytes !== null && sub.total_bytes > 0
+      ? sub.used_bytes / sub.total_bytes
+      : null;
+  const trafficTitle =
+    sub.used_bytes !== null && sub.total_bytes !== null
+      ? `${formatBytes(sub.used_bytes)} из ${formatBytes(sub.total_bytes)}`
+      : undefined;
+
+  const uaPreset = sub.ua_preset ?? "";
+  const uaBadge = uaPreset
+    ? UA_PRESETS.find((p) => p.id === uaPreset)?.label ?? uaPreset
+    : null;
+  const safeWebUrl =
+    sub.web_page_url && /^https:\/\//i.test(sub.web_page_url.trim())
+      ? sub.web_page_url.trim()
+      : null;
+
+  const handleUaPresetChange = (val: string) => {
+    setUaError(null);
+    if (!val) {
+      onSetUa(null, "");
+      return;
+    }
+    if (val === "custom") {
+      onSetUa("custom", customUaDraft.trim());
+      return;
+    }
+    onSetUa(val, "");
+  };
+
+  const applyCustomUa = () => {
+    const trimmed = customUaDraft.trim();
+    if (!trimmed) {
+      setUaError("Введите User-Agent");
+      return;
+    }
+    if (trimmed.length > 200 || !/^[\x20-\x7e]+$/.test(trimmed)) {
+      setUaError("Только печатные ASCII-символы (до 200)");
+      return;
+    }
+    setUaError(null);
+    onSetUa("custom", trimmed);
+  };
+
+  return (
+    <Nested radius={10} className="px-2.5 py-2">
+      <div className="flex items-center gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span
+              className="truncate text-[13.5px] font-semibold"
+              style={{ color: "var(--text-1)" }}
+              title={sub.url || title}
+            >
+              {title}
+            </span>
+            {sub.is_mikan_panel ? (
+              <span
+                className="chip shrink-0"
+                style={{
+                  ...smallChipStyle,
+                  background: "var(--accent-soft)",
+                  color: "var(--accent)",
+                }}
+              >
+                Mikan
+              </span>
+            ) : null}
+            {expiry ? (
+              <span
+                className={
+                  expiry.tone === "danger"
+                    ? "badge-danger shrink-0"
+                    : expiry.tone === "warn"
+                      ? "badge-warn shrink-0"
+                      : "chip shrink-0"
+                }
+                style={expiry.tone === "muted" ? smallChipStyle : undefined}
+              >
+                {expiry.label}
+              </span>
+            ) : null}
+            {uaBadge ? (
+              <span
+                className="chip shrink-0"
+                style={{ ...smallChipStyle, color: "var(--accent)" }}
+                title="Переопределённый User-Agent для этой подписки"
+              >
+                UA: {uaBadge}
+              </span>
+            ) : null}
+          </div>
+          <div className="mt-0.5 flex min-w-0 items-center gap-2">
+            <div
+              className="min-w-0 flex-1 truncate font-mono text-[10.5px] tabular-nums"
+              style={{
+                color: sub.last_error ? "var(--danger)" : "var(--text-muted)",
+              }}
+              title={sub.last_error ? humanizeError(sub.last_error).description : meta}
+            >
+              {sub.last_error ? humanizeError(sub.last_error).title : meta}
+            </div>
+            {sub.last_error ? (
+              <button
+                type="button"
+                className="text-[10.5px] font-semibold shrink-0 hover:underline"
+                style={{ color: "var(--accent)" }}
+                onClick={onRefresh}
+              >
+                Повторить
+              </button>
+            ) : null}
+            {ratio !== null ? (
+              <div className="w-[64px] shrink-0" title={trafficTitle}>
+                <ProgressBar
+                  value={ratio}
+                  color={ratio >= 0.9 ? "var(--warn)" : undefined}
+                />
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            title="Переопределить User-Agent для подписки"
+            aria-label="User-Agent подписки"
+            aria-expanded={uaExpanded}
+            className="grid h-[26px] w-[26px] place-items-center rounded-[8px] transition-colors hover:bg-[var(--hover)]"
+            style={{ color: uaExpanded || uaBadge ? "var(--accent)" : "var(--text-muted)" }}
+            onClick={onToggleUa}
+          >
+            <Icon name="sliders" size={13} />
+          </button>
+          {safeWebUrl ? (
+            <a
+              href={safeWebUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Открыть кабинет подписки"
+              aria-label="Открыть кабинет подписки"
+              className="grid h-[26px] w-[26px] place-items-center rounded-[8px] transition-colors hover:bg-[var(--hover)]"
+              style={{ color: "var(--text-muted)" }}
+            >
+              <Icon name="globe" size={13} />
+            </a>
+          ) : null}
+          <button
+            type="button"
+            title={copied ? "Скопировано" : "Копировать ссылку подписки"}
+            aria-label="Копировать ссылку подписки"
+            disabled={!sub.url}
+            className="grid h-[26px] w-[26px] place-items-center rounded-[8px] transition-colors hover:bg-[var(--hover)] disabled:opacity-40"
+            style={{ color: copied ? "var(--accent)" : "var(--text-muted)" }}
+            onClick={onCopy}
+          >
+            <Icon name={copied ? "check" : "link"} size={14} />
+          </button>
+          <button
+            type="button"
+            title="Обновить подписку"
+            aria-label="Обновить подписку"
+            className="grid h-[26px] w-[26px] place-items-center rounded-[8px] transition-colors hover:bg-[var(--hover)]"
+            style={{ color: "var(--text-1)" }}
+            onClick={onRefresh}
+          >
+            <Icon
+              name="refresh"
+              size={14}
+              className={updating ? "animate-spin" : undefined}
+            />
+          </button>
+          <button
+            type="button"
+            title="Удалить подписку"
+            aria-label="Удалить подписку"
+            className="grid h-[26px] w-[26px] place-items-center rounded-[8px] transition-colors hover:bg-[var(--close-hover)]"
+            style={{ color: "var(--danger)" }}
+            onClick={onDelete}
+          >
+            <Icon name="trash" size={14} />
+          </button>
+        </div>
+      </div>
+
+      {uaExpanded ? (
+        <div
+          className="mt-2 flex flex-wrap items-center gap-2 border-t pt-2"
+          style={{ borderColor: "var(--glass-border)" }}
+        >
+          <span className="text-[11px] font-mono" style={{ color: "var(--text-muted)" }}>
+            User-Agent:
+          </span>
+          <div className="relative w-[170px] shrink-0">
+            <select
+              aria-label={`User-Agent для ${title}`}
+              className="input h-[28px] w-full cursor-pointer appearance-none text-[11.5px]"
+              value={uaPreset}
+              style={{ colorScheme: dark ? "dark" : "light", paddingRight: 28 }}
+              onChange={(e) => handleUaPresetChange(e.target.value)}
+            >
+              <option value="">Глобальный</option>
+              {UA_PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+            <Icon
+              name="chevron-down"
+              size={12}
+              className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2"
+              style={{ color: "var(--text-muted)" }}
+            />
+          </div>
+
+          {uaPreset === "custom" ? (
+            <>
+              <input
+                value={customUaDraft}
+                onChange={(e) => {
+                  setCustomUaDraft(e.target.value);
+                  if (uaError) setUaError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    applyCustomUa();
+                  }
+                }}
+                className="input h-[28px] min-w-[160px] flex-1 text-[11.5px]"
+                placeholder="Например: MyClient/1.0"
+                spellCheck={false}
+              />
+              <button
+                type="button"
+                className="btn btn-glass min-h-[28px] px-2.5 text-[11px]"
+                onClick={applyCustomUa}
+              >
+                Сохранить
+              </button>
+            </>
+          ) : null}
+
+          {uaError ? (
+            <span className="w-full text-[10.5px]" style={{ color: "var(--danger)" }}>
+              {uaError}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+    </Nested>
   );
 }

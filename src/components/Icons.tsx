@@ -1,4 +1,4 @@
-import type { CSSProperties, ReactNode } from "react";
+import { useId, type CSSProperties, type ReactNode } from "react";
 
 export type IconName =
   | "home"
@@ -42,7 +42,14 @@ export type IconName =
   | "sparkles"
   | "wifi-off"
   | "alert-circle"
-  | "cloud-off";
+  | "alert-triangle"
+  | "cloud-off"
+  | "copy"
+  | "pause"
+  | "play"
+  | "lock"
+  | "globe"
+  | "shield-off";
 
 interface IconProps {
   name: IconName;
@@ -271,6 +278,44 @@ const paths: Record<IconName, ReactNode> = {
       <path d="M6.2 6.2A7 7 0 0 0 4 11.5v.5A4.5 4.5 0 0 0 6.5 20H17" />
     </>
   ),
+  "alert-triangle": (
+    <>
+      <path d="m10.3 3.9-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3.1l-8-14a2 2 0 0 0-3.4 0Z" />
+      <path d="M12 9v4M12 17h.01" />
+    </>
+  ),
+  copy: (
+    <>
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </>
+  ),
+  pause: (
+    <>
+      <rect x="6" y="5" width="4" height="14" rx="1" />
+      <rect x="14" y="5" width="4" height="14" rx="1" />
+    </>
+  ),
+  play: <path d="M7 5.2v13.6a1 1 0 0 0 1.5.86l11-6.8a1 1 0 0 0 0-1.72l-11-6.8A1 1 0 0 0 7 5.2Z" />,
+  lock: (
+    <>
+      <rect x="5" y="11" width="14" height="10" rx="2" />
+      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+    </>
+  ),
+  globe: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
+    </>
+  ),
+  "shield-off": (
+    <>
+      <path d="M2 2 22 22" />
+      <path d="M5 5v6.5c0 4.4 3 7.5 7 9.3 1.9-.9 3.5-2.1 4.8-3.6" />
+      <path d="M9.7 4.2 12 3.2l7 2.8v5.5c0 1.1-.2 2.2-.5 3.1" />
+    </>
+  ),
 };
 
 interface FlagProps {
@@ -281,7 +326,8 @@ interface FlagProps {
 
 export function CountryFlag({ code, size = 34, className }: FlagProps) {
   const c = (code ?? "").toUpperCase();
-  const id = `flag-${c || "xx"}-${size}`;
+  const uid = useId().replace(/:/g, "");
+  const id = `flag-${c || "xx"}-${uid}`;
   return (
     <svg
       width={size}

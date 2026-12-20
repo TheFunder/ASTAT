@@ -10,14 +10,17 @@ use futures_bridge::forward_channel;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::config_builder::build_citrus_config;
+use crate::config_builder::{
+    build_citrus_config_with_settings, normalize_client_fingerprint, normalize_tun_stack,
+    validate_custom_rule, validate_doh_url,
+};
 use crate::pulse::{
     PulseProbeMode, PulseSample, PulseStage, PulseState, compute_pulse_verdict, run_pulse_sample,
 };
 use crate::runner::{LogBuffer, ProcessRunner, discover_zapret_presets, push_log};
 use crate::subs::{
-    SubscriptionFetchResult, fetch_subscription_nodes, load_or_migrate_config, now_label,
-    parse_subscription_payload, save_config, stable_id,
+    SubscriptionFetchResult, atomic_write_bytes, fetch_subscription_nodes, load_or_migrate_config,
+    now_label, parse_subscription_payload, save_config, stable_id,
 };
 use crate::telemetry::{
     TelemetryState, check_github_updates, close_citrus_connections, download_update_installer,
@@ -27,7 +30,7 @@ use crate::win_sys::{
     ProcessJob, cleanup_stale_proxy_on_startup, disable_system_proxy, enable_system_proxy,
     install_shutdown_handler, is_autostart_enabled, is_elevated, launch_update_installer,
     reacquire_single_instance, register_power_callback, relaunch_elevated, release_single_instance,
-    set_autostart,
+    remove_runtime_citrus_config, set_autostart,
 };
 use crate::{
     CLASH_API_ADDR, ConnectionMode, ConnectionState, LogLevel, ServerNode, StoredConfig,
@@ -162,11 +165,18 @@ enum InternalEvent {
     },
     UpdateFailed(String),
     PulseProgress {
+        gen: u64,
         pct: u8,
         step: String,
     },
-    PulseBaselineDone(Result<PulseSample, String>),
-    PulseActiveDone(Result<PulseSample, String>),
+    PulseBaselineDone {
+        gen: u64,
+        res: Result<PulseSample, String>,
+    },
+    PulseActiveDone {
+        gen: u64,
+        res: Result<PulseSample, String>,
+    },
 }
 
 /// Effective subscription User-Agent: per-subscription override, else the global mask.
@@ -262,6 +272,10 @@ async fn run_backend_loop(
 
     let mut ping_in_flight = false;
     let mut failover_in_flight = false;
+    let mut failover_source_id: Option<String> = None;
+    let mut subs_in_flight: usize = 0;
+    let mut downloaded_update_sha256: Option<String> = None;
+    let mut pulse_gen: u64 = 0;
     let mut ui_sleeping = false;
     let mut consecutive_ping_failures: u32 = 0;
     let mut next_ping_at = tokio::time::Instant::now() + Duration::from_secs(12);
@@ -278,7 +292,7 @@ async fn run_backend_loop(
                 &logs,
                 "zapret",
                 LogLevel::Warn,
-                "Автозапуск Zapret 2.0.0 пропущен: требуются права администратора (UAC)",
+                "Автозапуск Zapret 2.0.0 пропущен: требуются права администратора",
             );
         } else {
             match runner.start_zapret(
@@ -574,8 +588,19 @@ async fn run_backend_loop(
                 }
 
                 if active_zapret.is_some() && !runner.is_zapret_running() {
+                    let exit_note = runner
+                        .take_zapret_exit_reason()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default();
                     active_zapret = None;
                     cfg.settings.zapret_enabled = false;
+                    let _ = save_config(&cfg);
+                    push_log(
+                        &logs,
+                        "zapret",
+                        LogLevel::Warn,
+                        format!("Процесс Zapret завершился неожиданно{exit_note}"),
+                    );
                 }
 
                 let sample = if conn_state == ConnectionState::Connected && !ui_sleeping {
@@ -672,7 +697,8 @@ async fn run_backend_loop(
                             }
                             let _ = save_config(&cfg);
                         }
-                        snapshot.write().updating_subs = false;
+                        subs_in_flight = subs_in_flight.saturating_sub(1);
+                        snapshot.write().updating_subs = subs_in_flight > 0;
                     }
                     InternalEvent::AllDelaysFinished(results) => {
                         for (id, delay) in results {
@@ -719,6 +745,7 @@ async fn run_backend_loop(
                                         tokio::time::Instant::now() + Duration::from_secs(3);
                                 } else if !failover_in_flight {
                                     failover_in_flight = true;
+                                    failover_source_id = Some(node_id.clone());
                                     push_log(
                                         &logs,
                                         "core",
@@ -767,7 +794,11 @@ async fn run_backend_loop(
                     }
                     InternalEvent::FailoverResult(best_opt) => {
                         failover_in_flight = false;
-                        if conn_state == ConnectionState::Connected {
+                        let expected_source = failover_source_id.take();
+                        let still_same_node = connected_server
+                            .as_ref()
+                            .is_some_and(|s| expected_source.as_deref() == Some(s.id.as_str()));
+                        if conn_state == ConnectionState::Connected && still_same_node {
                             let switched = if let Some((new_id, ms)) = best_opt {
                                 if let (Some(mut new_node), Some(pname)) = (
                                     cfg.nodes.iter().find(|n| n.id == new_id).cloned(),
@@ -835,6 +866,18 @@ async fn run_backend_loop(
                                     LogLevel::Error,
                                     "Соединение разорвано: активный и резервные серверы не отвечают",
                                 );
+                                let now_mono = tokio::time::Instant::now();
+                                if let Some(delay_s) = recovery.schedule_retry(now_mono, "no_responsive_servers") {
+                                    push_log(
+                                        &logs,
+                                        "core",
+                                        LogLevel::Warn,
+                                        format!(
+                                            "Повторная попытка восстановления через {delay_s} сек ({}/4)",
+                                            recovery.attempts
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -849,6 +892,13 @@ async fn run_backend_loop(
                                     let tag = info.tag.clone();
                                     let notes = info.notes.clone();
                                     let expected_sha = info.asset_sha256.clone();
+                                    if expected_sha.is_none() {
+                                        let msg = "В релизе отсутствует обязательная контрольная сумма SHA-256 установщика.".to_string();
+                                        push_log(&logs, "upd", LogLevel::Warn, &msg);
+                                        snapshot.write().update_state = UpdateState::Failed(msg);
+                                        continue;
+                                    }
+                                    downloaded_update_sha256 = expected_sha.clone();
                                     snapshot.write().update_state = UpdateState::Downloading {
                                         tag: tag.clone(),
                                         progress_pct: 0,
@@ -937,14 +987,19 @@ async fn run_backend_loop(
                         push_log(&logs, "upd", LogLevel::Warn, msg.clone());
                         snapshot.write().update_state = UpdateState::Failed(msg);
                     }
-                    InternalEvent::PulseProgress { pct, step } => {
-                        let mut s = snapshot.write();
-                        if matches!(s.pulse.stage, PulseStage::RunningBaseline | PulseStage::RunningActive) {
-                            s.pulse.progress_pct = pct;
-                            s.pulse.current_step = step;
+                    InternalEvent::PulseProgress { gen, pct, step } => {
+                        if gen == pulse_gen {
+                            let mut s = snapshot.write();
+                            if matches!(s.pulse.stage, PulseStage::RunningBaseline | PulseStage::RunningActive) {
+                                s.pulse.progress_pct = pct;
+                                s.pulse.current_step = step;
+                            }
                         }
                     }
-                    InternalEvent::PulseBaselineDone(res) => {
+                    InternalEvent::PulseBaselineDone { gen, res } => {
+                        if gen != pulse_gen {
+                            continue;
+                        }
                         pulse_job = None;
                         match res {
                             Ok(sample) => {
@@ -982,7 +1037,10 @@ async fn run_backend_loop(
                             }
                         }
                     }
-                    InternalEvent::PulseActiveDone(res) => {
+                    InternalEvent::PulseActiveDone { gen, res } => {
+                        if gen != pulse_gen {
+                            continue;
+                        }
                         pulse_job = None;
                         match res {
                             Ok(sample) => {
@@ -1157,10 +1215,31 @@ async fn run_backend_loop(
                         let _ = save_config(&cfg);
                     }
                     UiAction::DeleteServer(id) => {
+                        let was_connected = connected_server.as_ref().is_some_and(|s| s.id == id);
+                        if was_connected {
+                            recovery.on_user_disconnect();
+                            graceful_disable_tun_if_needed(
+                                &http,
+                                cfg.settings.connection_mode == ConnectionMode::VpnTun,
+                                &conn_state,
+                            )
+                            .await;
+                            stop_connection(
+                                &mut runner,
+                                &mut telemetry,
+                                &mut conn_state,
+                                &mut connected_since,
+                                &mut connected_server,
+                                &mut active_proxy_map,
+                            );
+                        }
                         cfg.nodes.retain(|n| n.id != id);
                         cfg.settings.favorite_server_ids.retain(|x| x != &id);
                         if cfg.settings.selected_server_id.as_deref() == Some(&id) {
                             cfg.settings.selected_server_id = cfg.nodes.first().map(|n| n.id.clone());
+                        }
+                        if recovery.desired_server_id.as_deref() == Some(&id) {
+                            recovery.desired_server_id = cfg.settings.selected_server_id.clone();
                         }
                         let _ = save_config(&cfg);
                     }
@@ -1231,6 +1310,7 @@ async fn run_backend_loop(
                         if let Some(handle) = pulse_job.take() {
                             handle.abort();
                         }
+                        pulse_gen = pulse_gen.wrapping_add(1);
 
                         if matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting)
                             || active_zapret.is_some()
@@ -1259,6 +1339,7 @@ async fn run_backend_loop(
                                     s.pulse.current_step = "Эталонный замер прямого канала...".to_string();
                                 }
                                 pulse_job = Some(spawn_pulse_probe(
+                                    pulse_gen,
                                     PulseProbeMode::DirectBaseline,
                                     "Прямой канал".to_string(),
                                     true,
@@ -1271,6 +1352,7 @@ async fn run_backend_loop(
                         if let Some(handle) = pulse_job.take() {
                             handle.abort();
                         }
+                        pulse_gen = pulse_gen.wrapping_add(1);
                         if let Some((probe_mode, label)) =
                             resolve_active_probe_target(&cfg, &conn_state, &connected_server, active_zapret.is_some())
                         {
@@ -1280,7 +1362,7 @@ async fn run_backend_loop(
                                 s.pulse.progress_pct = 8;
                                 s.pulse.current_step = format!("Замер через {label}...");
                             }
-                            pulse_job = Some(spawn_pulse_probe(probe_mode, label, false, &ev_tx));
+                            pulse_job = Some(spawn_pulse_probe(pulse_gen, probe_mode, label, false, &ev_tx));
                         } else {
                             let mut s = snapshot.write();
                             s.pulse.stage = PulseStage::Error(
@@ -1294,6 +1376,7 @@ async fn run_backend_loop(
                         if let Some(handle) = pulse_job.take() {
                             handle.abort();
                         }
+                        pulse_gen = pulse_gen.wrapping_add(1);
                         let mut s = snapshot.write();
                         s.pulse.stage = PulseStage::Idle;
                         s.pulse.progress_pct = 0;
@@ -1303,31 +1386,28 @@ async fn run_backend_loop(
                         if let Some(handle) = pulse_job.take() {
                             handle.abort();
                         }
+                        pulse_gen = pulse_gen.wrapping_add(1);
                         snapshot.write().pulse = PulseState::default();
                     }
                     UiAction::ImportTextOrUri(text) => {
                         let trimmed = text.trim();
                         let single_line = !trimmed.contains('\n') && !trimmed.contains('\r');
+                        let lower_single = trimmed.to_ascii_lowercase();
                         if single_line
-                            && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                            && (lower_single.starts_with("http://") || lower_single.starts_with("https://"))
                         {
                             let clean_url = trimmed.to_string();
                             let id = stable_id("sub", &clean_url);
-                            let sub = Subscription {
-                                id: id.clone(),
-                                name: "Подписка".to_string(),
-                                url: clean_url,
-                                ..Default::default()
-                            };
-                            cfg.subscriptions.retain(|s| s.id != id);
-                            cfg.subscriptions.push(sub.clone());
+                            let sub = upsert_subscription(&mut cfg, id.clone(), None, clean_url);
                             let _ = save_config(&cfg);
+                            subs_in_flight += 1;
                             snapshot.write().updating_subs = true;
                             let ua = effective_ua(&cfg, &sub);
+                            let send_id = cfg.settings.send_device_identity;
                             let hc = http.clone();
                             let etx = ev_tx.clone();
                             tokio::spawn(async move {
-                                let res = fetch_subscription_nodes(&hc, &sub, &ua).await;
+                                let res = fetch_subscription_nodes(&hc, &sub, &ua, send_id).await;
                                 let _ = etx.send(InternalEvent::SubFinished { sub_id: id, res });
                             });
                         } else {
@@ -1358,13 +1438,11 @@ async fn run_backend_loop(
                     UiAction::AddSubscription { name, url } => {
                         let clean_url = url.trim().to_string();
                         if !clean_url.is_empty() {
-                            let sub_name = if name.trim().is_empty() {
-                                "Подписка".to_string()
-                            } else {
-                                name.trim().to_string()
-                            };
-                            let is_http = clean_url.starts_with("http://")
-                                || clean_url.starts_with("https://");
+                            let opt_name = (!name.trim().is_empty()).then(|| name.trim().to_string());
+                            let sub_name = opt_name.clone().unwrap_or_else(|| "Подписка".to_string());
+                            let lower_url = clean_url.to_ascii_lowercase();
+                            let is_http = lower_url.starts_with("http://")
+                                || lower_url.starts_with("https://");
                             let direct_parsed = if !is_http {
                                 parse_subscription_payload(&clean_url, &sub_name)
                             } else {
@@ -1388,23 +1466,25 @@ async fn run_backend_loop(
                                 }
                                 let _ = save_config(&cfg);
                                 push_log(&logs, "subs", LogLevel::Info, format!("Импортировано серверов: {count}"));
+                            } else if !is_http {
+                                push_log(
+                                    &logs,
+                                    "subs",
+                                    LogLevel::Error,
+                                    "Ссылка подписки должна начинаться с http:// или https://",
+                                );
                             } else {
                                 let id = stable_id("sub", &clean_url);
-                                let sub = Subscription {
-                                    id: id.clone(),
-                                    name: sub_name,
-                                    url: clean_url,
-                                    ..Default::default()
-                                };
-                                cfg.subscriptions.retain(|s| s.id != id);
-                                cfg.subscriptions.push(sub.clone());
+                                let sub = upsert_subscription(&mut cfg, id.clone(), opt_name, clean_url);
                                 let _ = save_config(&cfg);
+                                subs_in_flight += 1;
                                 snapshot.write().updating_subs = true;
                                 let ua = effective_ua(&cfg, &sub);
+                                let send_id = cfg.settings.send_device_identity;
                                 let hc = http.clone();
                                 let etx = ev_tx.clone();
                                 tokio::spawn(async move {
-                                    let res = fetch_subscription_nodes(&hc, &sub, &ua).await;
+                                    let res = fetch_subscription_nodes(&hc, &sub, &ua, send_id).await;
                                     let _ = etx.send(InternalEvent::SubFinished { sub_id: id, res });
                                 });
                             }
@@ -1412,29 +1492,33 @@ async fn run_backend_loop(
                     }
                     UiAction::RefreshSubscription(id) => {
                         if let Some(sub) = cfg.subscriptions.iter().find(|s| s.id == id).cloned() {
+                            subs_in_flight += 1;
                             snapshot.write().updating_subs = true;
                             let ua = effective_ua(&cfg, &sub);
+                            let send_id = cfg.settings.send_device_identity;
                             let hc = http.clone();
                             let etx = ev_tx.clone();
                             tokio::spawn(async move {
-                                let res = fetch_subscription_nodes(&hc, &sub, &ua).await;
+                                let res = fetch_subscription_nodes(&hc, &sub, &ua, send_id).await;
                                 let _ = etx.send(InternalEvent::SubFinished { sub_id: id, res });
                             });
                         }
                     }
                     UiAction::RefreshAllSubscriptions => {
                         if !cfg.subscriptions.is_empty() {
-                            snapshot.write().updating_subs = true;
+                            let send_id = cfg.settings.send_device_identity;
                             for sub in cfg.subscriptions.clone() {
+                                subs_in_flight += 1;
                                 let ua = effective_ua(&cfg, &sub);
                                 let hc = http.clone();
                                 let etx = ev_tx.clone();
                                 let id = sub.id.clone();
                                 tokio::spawn(async move {
-                                    let res = fetch_subscription_nodes(&hc, &sub, &ua).await;
+                                    let res = fetch_subscription_nodes(&hc, &sub, &ua, send_id).await;
                                     let _ = etx.send(InternalEvent::SubFinished { sub_id: id, res });
                                 });
                             }
+                            snapshot.write().updating_subs = subs_in_flight > 0;
                         }
                     }
                     UiAction::DeleteSubscription(id) => {
@@ -1448,9 +1532,36 @@ async fn run_backend_loop(
                                     n.group != grp
                                 }
                             });
+                            cfg.settings
+                                .favorite_server_ids
+                                .retain(|fid| cfg.nodes.iter().any(|n| &n.id == fid));
+                            if let Some(active) = connected_server.as_ref() {
+                                if !cfg.nodes.iter().any(|n| n.id == active.id) {
+                                    recovery.on_user_disconnect();
+                                    graceful_disable_tun_if_needed(
+                                        &http,
+                                        cfg.settings.connection_mode == ConnectionMode::VpnTun,
+                                        &conn_state,
+                                    )
+                                    .await;
+                                    stop_connection(
+                                        &mut runner,
+                                        &mut telemetry,
+                                        &mut conn_state,
+                                        &mut connected_since,
+                                        &mut connected_server,
+                                        &mut active_proxy_map,
+                                    );
+                                }
+                            }
                             if let Some(sel) = &cfg.settings.selected_server_id {
                                 if !cfg.nodes.iter().any(|n| &n.id == sel) {
                                     cfg.settings.selected_server_id = cfg.nodes.first().map(|n| n.id.clone());
+                                }
+                            }
+                            if let Some(desired) = &recovery.desired_server_id {
+                                if !cfg.nodes.iter().any(|n| &n.id == desired) {
+                                    recovery.desired_server_id = cfg.settings.selected_server_id.clone();
                                 }
                             }
                             let _ = save_config(&cfg);
@@ -1479,10 +1590,13 @@ async fn run_backend_loop(
                             let hc = http.clone();
                             let etx = ev_tx.clone();
                             tokio::spawn(async move {
-                                let mut handles = Vec::new();
+                                let sem = Arc::new(tokio::sync::Semaphore::new(16));
+                                let mut handles = Vec::with_capacity(targets.len());
                                 for (id, host, port, proxy_name) in targets {
                                     let c = hc.clone();
+                                    let sem_c = Arc::clone(&sem);
                                     handles.push(tokio::spawn(async move {
+                                        let _permit = sem_c.acquire_owned().await;
                                         let api_delay = match proxy_name {
                                             Some(name) => {
                                                 measure_citrus_proxy_delay(&c, CLASH_API_ADDR, &name).await
@@ -1512,20 +1626,20 @@ async fn run_backend_loop(
                         cfg.settings.connection_mode = mode;
                         let _ = save_config(&cfg);
                         if changed && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
-                            graceful_disable_tun_if_needed(&http, was_tun, &conn_state).await;
-                            if let Some(node) = connected_server.clone().or_else(|| select_node_for_connect(&cfg)) {
-                                let _ = start_connection(
-                                    &node,
-                                    &cfg,
-                                    &mut runner,
-                                    &mut telemetry,
-                                    &mut conn_state,
-                                    &mut connected_since,
-                                    &mut connected_server,
-                                    &mut active_proxy_map,
-                                    &logs,
-                                );
-                            }
+                            restart_active_connection(
+                                was_tun,
+                                &http,
+                                &cfg,
+                                &mut runner,
+                                &mut telemetry,
+                                &mut conn_state,
+                                &mut connected_since,
+                                &mut connected_server,
+                                &mut active_proxy_map,
+                                &mut recovery,
+                                &logs,
+                            )
+                            .await;
                         }
                     }
                     UiAction::SetRoutingMode(routing) => {
@@ -1533,25 +1647,21 @@ async fn run_backend_loop(
                         cfg.settings.routing_mode = routing;
                         let _ = save_config(&cfg);
                         if changed && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
-                            graceful_disable_tun_if_needed(
+                            let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                            restart_active_connection(
+                                is_tun,
                                 &http,
-                                cfg.settings.connection_mode == ConnectionMode::VpnTun,
-                                &conn_state,
+                                &cfg,
+                                &mut runner,
+                                &mut telemetry,
+                                &mut conn_state,
+                                &mut connected_since,
+                                &mut connected_server,
+                                &mut active_proxy_map,
+                                &mut recovery,
+                                &logs,
                             )
                             .await;
-                            if let Some(node) = connected_server.clone().or_else(|| select_node_for_connect(&cfg)) {
-                                let _ = start_connection(
-                                    &node,
-                                    &cfg,
-                                    &mut runner,
-                                    &mut telemetry,
-                                    &mut conn_state,
-                                    &mut connected_since,
-                                    &mut connected_server,
-                                    &mut active_proxy_map,
-                                    &logs,
-                                );
-                            }
                         }
                     }
                     UiAction::SetDarkMode(dark) => {
@@ -1582,6 +1692,169 @@ async fn run_backend_loop(
                         cfg.settings.backdrop_animated = v;
                         let _ = save_config(&cfg);
                     }
+                    UiAction::ResetBackdropTuning => {
+                        cfg.settings.backdrop_intensity = 90;
+                        cfg.settings.backdrop_hue_shift = 0;
+                        cfg.settings.backdrop_saturation = 105;
+                        cfg.settings.backdrop_speed = 100;
+                        let _ = save_config(&cfg);
+                    }
+                    UiAction::SetDnsPreset(preset) => {
+                        let clean = match preset.trim().to_ascii_lowercase().as_str() {
+                            "cloudflare" => "cloudflare",
+                            "quad9" => "quad9",
+                            "adguard" => "adguard",
+                            "custom" => "custom",
+                            _ => "yandex_doh",
+                        };
+                        let changed = cfg.settings.dns_preset != clean;
+                        cfg.settings.dns_preset = clean.to_string();
+                        let _ = save_config(&cfg);
+                        if changed && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
+                            let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                            restart_active_connection(
+                                is_tun, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                            ).await;
+                        }
+                    }
+                    UiAction::SetCustomDnsUrl(url) => {
+                        let trimmed = url.trim();
+                        let next_opt = if trimmed.is_empty() {
+                            Some(String::new())
+                        } else {
+                            validate_doh_url(trimmed)
+                        };
+                        match next_opt {
+                            Some(clean) => {
+                                let changed = cfg.settings.custom_dns_url != clean;
+                                cfg.settings.custom_dns_url = clean;
+                                let _ = save_config(&cfg);
+                                if changed
+                                    && cfg.settings.dns_preset == "custom"
+                                    && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting)
+                                {
+                                    let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                                    restart_active_connection(
+                                        is_tun, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                        &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                                    ).await;
+                                }
+                            }
+                            None => {
+                                push_log(&logs, "dns", LogLevel::Warn, "Укажите корректный DoH URL (только https:// и внешний домен/IP)");
+                            }
+                        }
+                    }
+                    UiAction::SetFakeIpEnabled(v) => {
+                        let changed = cfg.settings.fake_ip_enabled != v;
+                        cfg.settings.fake_ip_enabled = v;
+                        let _ = save_config(&cfg);
+                        if changed && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
+                            let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                            restart_active_connection(
+                                is_tun, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                            ).await;
+                        }
+                    }
+                    UiAction::SetTunStack(stack) => {
+                        let clean = normalize_tun_stack(&stack);
+                        let changed = cfg.settings.tun_stack != clean;
+                        cfg.settings.tun_stack = clean.to_string();
+                        let _ = save_config(&cfg);
+                        if changed
+                            && cfg.settings.connection_mode == ConnectionMode::VpnTun
+                            && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting)
+                        {
+                            restart_active_connection(
+                                true, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                            ).await;
+                        }
+                    }
+                    UiAction::SetRejectInsecureTls(v) => {
+                        let changed = cfg.settings.reject_insecure_tls != v;
+                        cfg.settings.reject_insecure_tls = v;
+                        let _ = save_config(&cfg);
+                        if changed && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
+                            let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                            restart_active_connection(
+                                is_tun, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                            ).await;
+                        }
+                    }
+                    UiAction::SetSendDeviceIdentity(v) => {
+                        cfg.settings.send_device_identity = v;
+                        let _ = save_config(&cfg);
+                    }
+                    UiAction::SetClientFingerprint(fp) => {
+                        let clean = normalize_client_fingerprint(&fp).unwrap_or("");
+                        let changed = cfg.settings.client_fingerprint != clean;
+                        cfg.settings.client_fingerprint = clean.to_string();
+                        let _ = save_config(&cfg);
+                        if changed && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
+                            let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                            restart_active_connection(
+                                is_tun, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                            ).await;
+                        }
+                    }
+                    UiAction::SetAutoFastestEnabled(v) => {
+                        let changed = cfg.settings.auto_fastest_enabled != v;
+                        cfg.settings.auto_fastest_enabled = v;
+                        let _ = save_config(&cfg);
+                        if changed && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
+                            let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                            restart_active_connection(
+                                is_tun, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                            ).await;
+                        }
+                    }
+                    UiAction::SetCustomRules(rules) => {
+                        let mut clean = Vec::new();
+                        let mut skipped = 0usize;
+                        for raw in rules.into_iter().take(200) {
+                            if let Some(valid) = validate_custom_rule(&raw) {
+                                clean.push(valid);
+                            } else if !raw.trim().is_empty() {
+                                skipped += 1;
+                            }
+                        }
+                        if skipped > 0 {
+                            push_log(
+                                &logs,
+                                "rules",
+                                LogLevel::Warn,
+                                format!("Пропущено некорректных пользовательских правил: {skipped}"),
+                            );
+                        }
+                        let changed = cfg.settings.custom_rules != clean;
+                        cfg.settings.custom_rules = clean;
+                        let _ = save_config(&cfg);
+                        if changed && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
+                            let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                            restart_active_connection(
+                                is_tun, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                            ).await;
+                        }
+                    }
+                    UiAction::SetAdblockEnabled(v) => {
+                        let changed = cfg.settings.adblock_enabled != v;
+                        cfg.settings.adblock_enabled = v;
+                        let _ = save_config(&cfg);
+                        if changed && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
+                            let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                            restart_active_connection(
+                                is_tun, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                            ).await;
+                        }
+                    }
                     UiAction::SetAutoConnect(v) => {
                         cfg.settings.auto_connect_on_start = v;
                         let _ = save_config(&cfg);
@@ -1600,9 +1873,9 @@ async fn run_backend_loop(
                                     "sys",
                                     LogLevel::Info,
                                     if v {
-                                        "Автозапуск Windows включён (быстрый старт PT0S)"
+                                        "Автозапуск с системой включён (быстрый старт PT0S)"
                                     } else {
-                                        "Автозапуск Windows отключён"
+                                        "Автозапуск с системой отключён"
                                     },
                                 );
                             }
@@ -1613,8 +1886,27 @@ async fn run_backend_loop(
                         }
                     }
                     UiAction::SetGameFilter(v) => {
+                        let changed = cfg.settings.game_filter != v;
                         cfg.settings.game_filter = v;
                         let _ = save_config(&cfg);
+                        if changed && cfg.settings.zapret_enabled {
+                            match runner.start_zapret(
+                                &cfg.settings.selected_zapret_preset,
+                                v,
+                                cfg.settings.telegram_dpi_enabled,
+                            ) {
+                                Ok(()) => {
+                                    active_zapret = Some(cfg.settings.selected_zapret_preset.clone());
+                                    push_log(&logs, "zapret", LogLevel::Info, "Zapret перезапущен с новым Game Filter");
+                                }
+                                Err(e) => {
+                                    cfg.settings.zapret_enabled = false;
+                                    active_zapret = None;
+                                    let _ = save_config(&cfg);
+                                    push_log(&logs, "zapret", LogLevel::Error, e);
+                                }
+                            }
+                        }
                     }
                     UiAction::ToggleZapret(enable) => {
                         cfg.settings.zapret_enabled = enable;
@@ -1662,7 +1954,7 @@ async fn run_backend_loop(
                     }
                     UiAction::ResetSystemProxy => {
                         match disable_system_proxy() {
-                            Ok(()) => push_log(&logs, "sys", LogLevel::Info, "Системный прокси Windows сброшен"),
+                            Ok(()) => push_log(&logs, "sys", LogLevel::Info, "Системный прокси сброшен"),
                             Err(e) => push_log(&logs, "sys", LogLevel::Error, e),
                         }
                     }
@@ -1702,7 +1994,11 @@ async fn run_backend_loop(
                                 &mut active_proxy_map,
                             );
                             runner.stop_zapret();
-                            match launch_update_installer(&installer_path) {
+                            match launch_update_installer(
+                                &installer_path,
+                                &tag,
+                                downloaded_update_sha256.as_deref(),
+                            ) {
                                 Ok(()) => {
                                     push_log(
                                         &logs,
@@ -1899,6 +2195,21 @@ fn start_connection(
         return Err(msg);
     }
 
+    if cfg.settings.reject_insecure_tls && (node.skip_cert_verify || node.insecure) {
+        let msg = "Подключение заблокировано: сервер отключает проверку TLS (skip-cert-verify).".to_string();
+        stop_connection(
+            runner,
+            telemetry,
+            conn_state,
+            connected_since,
+            connected_server,
+            active_proxy_map,
+        );
+        *conn_state = ConnectionState::Error(msg.clone());
+        push_log(logs, "core", LogLevel::Error, &msg);
+        return Err(msg);
+    }
+
     let rdir = paths::runtime_dir();
     if let Err(e) = fs::create_dir_all(&rdir) {
         let msg = format!("Ошибка создания runtime: {e}");
@@ -1915,14 +2226,9 @@ fn start_connection(
         return Err(msg);
     }
     let runtime_cfg_path = paths::citrus_runtime_config();
-    let (cfg_json, proxy_map) = build_citrus_config(
-        node,
-        &cfg.nodes,
-        cfg.settings.connection_mode,
-        cfg.settings.routing_mode,
-    );
+    let (cfg_json, proxy_map) = build_citrus_config_with_settings(node, &cfg.nodes, &cfg.settings);
     let pretty = serde_json::to_string_pretty(&cfg_json).unwrap_or_default();
-    if let Err(e) = fs::write(&runtime_cfg_path, pretty) {
+    if let Err(e) = atomic_write_bytes(&runtime_cfg_path, pretty.as_bytes()) {
         let msg = format!("Не удалось записать citrus.json: {e}");
         stop_connection(
             runner,
@@ -1977,12 +2283,83 @@ fn stop_connection(
     active_proxy_map: &mut HashMap<String, String>,
 ) {
     runner.stop_citrus();
+    remove_runtime_citrus_config();
     let _ = disable_system_proxy();
     telemetry.reset();
     active_proxy_map.clear();
     *conn_state = ConnectionState::Disconnected;
     *connected_since = None;
     *connected_server = None;
+}
+
+fn upsert_subscription(
+    cfg: &mut StoredConfig,
+    id: String,
+    explicit_name: Option<String>,
+    url: String,
+) -> Subscription {
+    if let Some(existing) = cfg.subscriptions.iter_mut().find(|s| s.id == id) {
+        existing.url = url;
+        if let Some(n) = explicit_name {
+            existing.name = n;
+        }
+        return existing.clone();
+    }
+    let sub = Subscription {
+        id,
+        name: explicit_name.unwrap_or_else(|| "Подписка".to_string()),
+        url,
+        ..Default::default()
+    };
+    cfg.subscriptions.push(sub.clone());
+    sub
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn restart_active_connection(
+    was_tun: bool,
+    http: &reqwest::Client,
+    cfg: &StoredConfig,
+    runner: &mut ProcessRunner,
+    telemetry: &mut TelemetryState,
+    conn_state: &mut ConnectionState,
+    connected_since: &mut Option<i64>,
+    connected_server: &mut Option<ServerNode>,
+    active_proxy_map: &mut HashMap<String, String>,
+    recovery: &mut RecoveryTracker,
+    logs: &LogBuffer,
+) {
+    graceful_disable_tun_if_needed(http, was_tun, conn_state).await;
+    if let Some(node) = connected_server.clone().or_else(|| select_node_for_connect(cfg)) {
+        let now_mono = tokio::time::Instant::now();
+        match start_connection(
+            &node,
+            cfg,
+            runner,
+            telemetry,
+            conn_state,
+            connected_since,
+            connected_server,
+            active_proxy_map,
+            logs,
+        ) {
+            Ok(()) => recovery.on_connecting_started(now_mono),
+            Err(err) => {
+                recovery.connecting_since = None;
+                if let Some(delay_s) = recovery.schedule_retry(now_mono, &err) {
+                    push_log(
+                        logs,
+                        "core",
+                        LogLevel::Warn,
+                        format!(
+                            "Перезапуск ядра не удался ({err}), повтор через {delay_s} сек ({}/4)",
+                            recovery.attempts
+                        ),
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2051,6 +2428,7 @@ fn resolve_active_probe_target(
 }
 
 fn spawn_pulse_probe(
+    gen: u64,
     mode: PulseProbeMode,
     mode_label: String,
     is_baseline: bool,
@@ -2061,15 +2439,16 @@ fn spawn_pulse_probe(
         let tx_prog = etx.clone();
         let res = run_pulse_sample(mode, mode_label, move |raw_pct, step| {
             let _ = tx_prog.send(InternalEvent::PulseProgress {
+                gen,
                 pct: raw_pct.min(98),
                 step: step.to_string(),
             });
         })
         .await;
         let ev = if is_baseline {
-            InternalEvent::PulseBaselineDone(res)
+            InternalEvent::PulseBaselineDone { gen, res }
         } else {
-            InternalEvent::PulseActiveDone(res)
+            InternalEvent::PulseActiveDone { gen, res }
         };
         let _ = etx.send(ev);
     })

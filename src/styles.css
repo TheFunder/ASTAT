@@ -129,7 +129,7 @@
   --scroll-hover: rgba(15, 23, 42, 0.28);
 }
 
-/* 7 Theme Palettes bound to BackdropPreset */
+/* 12 Theme Palettes bound to BackdropPreset */
 :root[data-palette="wrapped"] {
   --bg-base: #0e0c12;
   --accent: #f59b56;
@@ -310,6 +310,151 @@
   --muted-btn-bg: rgba(51, 65, 85, 0.13);
   --muted-btn-fg: #1e293b;
   --muted-btn-hover: rgba(51, 65, 85, 0.21);
+}
+
+:root[data-palette="aurora"] {
+  --bg-base: #081014;
+  --accent: #47e6c5;
+  --accent-dot: #47e6c5;
+  --accent-soft: rgba(71, 230, 197, 0.16);
+  --on-accent: #041c1a;
+  --row-selected: rgba(71, 230, 197, 0.16);
+  --muted-btn-bg: rgba(71, 230, 197, 0.16);
+  --muted-btn-fg: #d8fff5;
+  --muted-btn-hover: rgba(71, 230, 197, 0.26);
+  --orb-core: #0a2530;
+  --orb-mid: #0e8f9b;
+  --orb-crown: #54ebc8;
+}
+:root[data-theme="light"][data-palette="aurora"] {
+  --bg-base: #f4fafa;
+  --accent: #0a7b85;
+  --accent-dot: #0a7b85;
+  --accent-soft: rgba(10, 123, 133, 0.12);
+  --on-accent: #ffffff;
+  --row-selected: rgba(10, 123, 133, 0.12);
+  --muted-btn-bg: rgba(10, 123, 133, 0.12);
+  --muted-btn-fg: #06545b;
+  --muted-btn-hover: rgba(10, 123, 133, 0.20);
+  --orb-core: #dcf4f3;
+  --orb-mid: #afe4e1;
+  --orb-crown: #93dbd7;
+}
+
+:root[data-palette="sunset"] {
+  --bg-base: #110a11;
+  --accent: #ff9575;
+  --accent-dot: #ff9575;
+  --accent-soft: rgba(255, 149, 117, 0.16);
+  --on-accent: #260c08;
+  --row-selected: rgba(255, 149, 117, 0.16);
+  --muted-btn-bg: rgba(255, 149, 117, 0.16);
+  --muted-btn-fg: #ffe6dd;
+  --muted-btn-hover: rgba(255, 149, 117, 0.26);
+  --orb-core: #291026;
+  --orb-mid: #b83b7f;
+  --orb-crown: #ff9970;
+}
+:root[data-theme="light"][data-palette="sunset"] {
+  --bg-base: #fcf6f8;
+  --accent: #ad2e6a;
+  --accent-dot: #ad2e6a;
+  --accent-soft: rgba(173, 46, 106, 0.12);
+  --on-accent: #ffffff;
+  --row-selected: rgba(173, 46, 106, 0.12);
+  --muted-btn-bg: rgba(173, 46, 106, 0.12);
+  --muted-btn-fg: #7a1d49;
+  --muted-btn-hover: rgba(173, 46, 106, 0.20);
+  --orb-core: #fbe2ec;
+  --orb-mid: #f7bed2;
+  --orb-crown: #f7b19d;
+}
+
+:root[data-palette="ocean"] {
+  --bg-base: #080d16;
+  --accent: #4eb8f5;
+  --accent-dot: #4eb8f5;
+  --accent-soft: rgba(78, 184, 245, 0.16);
+  --on-accent: #061726;
+  --row-selected: rgba(78, 184, 245, 0.16);
+  --muted-btn-bg: rgba(78, 184, 245, 0.16);
+  --muted-btn-fg: #dcf2ff;
+  --muted-btn-hover: rgba(78, 184, 245, 0.26);
+  --orb-core: #0b1c3d;
+  --orb-mid: #1458b8;
+  --orb-crown: #44c4ec;
+}
+:root[data-theme="light"][data-palette="ocean"] {
+  --bg-base: #f4f8fc;
+  --accent: #1358b5;
+  --accent-dot: #1358b5;
+  --accent-soft: rgba(19, 88, 181, 0.12);
+  --on-accent: #ffffff;
+  --row-selected: rgba(19, 88, 181, 0.12);
+  --muted-btn-bg: rgba(19, 88, 181, 0.12);
+  --muted-btn-fg: #0b3d80;
+  --muted-btn-hover: rgba(19, 88, 181, 0.20);
+  --orb-core: #ddebfd;
+  --orb-mid: #b6d4fa;
+  --orb-crown: #9ac5f7;
+}
+
+:root[data-palette="matcha"] {
+  --bg-base: #0b100b;
+  --accent: #8ed668;
+  --accent-dot: #8ed668;
+  --accent-soft: rgba(142, 214, 104, 0.16);
+  --on-accent: #0f1d0a;
+  --row-selected: rgba(142, 214, 104, 0.16);
+  --muted-btn-bg: rgba(142, 214, 104, 0.16);
+  --muted-btn-fg: #e7fcd9;
+  --muted-btn-hover: rgba(142, 214, 104, 0.26);
+  --orb-core: #142615;
+  --orb-mid: #4f8e47;
+  --orb-crown: #9edb74;
+}
+:root[data-theme="light"][data-palette="matcha"] {
+  --bg-base: #f6faf4;
+  --accent: #3d7a36;
+  --accent-dot: #3d7a36;
+  --accent-soft: rgba(61, 122, 54, 0.12);
+  --on-accent: #ffffff;
+  --row-selected: rgba(61, 122, 54, 0.12);
+  --muted-btn-bg: rgba(61, 122, 54, 0.12);
+  --muted-btn-fg: #295424;
+  --muted-btn-hover: rgba(61, 122, 54, 0.20);
+  --orb-core: #e3f2dc;
+  --orb-mid: #c2e0b6;
+  --orb-crown: #afd6a1;
+}
+
+:root[data-palette="champagne"] {
+  --bg-base: #100e0a;
+  --accent: #e6bc6a;
+  --accent-dot: #e6bc6a;
+  --accent-soft: rgba(230, 188, 106, 0.16);
+  --on-accent: #211605;
+  --row-selected: rgba(230, 188, 106, 0.16);
+  --muted-btn-bg: rgba(230, 188, 106, 0.16);
+  --muted-btn-fg: #fff0d4;
+  --muted-btn-hover: rgba(230, 188, 106, 0.26);
+  --orb-core: #241c10;
+  --orb-mid: #a87329;
+  --orb-crown: #efc678;
+}
+:root[data-theme="light"][data-palette="champagne"] {
+  --bg-base: #faf8f4;
+  --accent: #94621d;
+  --accent-dot: #94621d;
+  --accent-soft: rgba(148, 98, 29, 0.12);
+  --on-accent: #ffffff;
+  --row-selected: rgba(148, 98, 29, 0.12);
+  --muted-btn-bg: rgba(148, 98, 29, 0.12);
+  --muted-btn-fg: #694411;
+  --muted-btn-hover: rgba(148, 98, 29, 0.20);
+  --orb-core: #f5ecd9;
+  --orb-mid: #ebd7b2;
+  --orb-crown: #e5ca9b;
 }
 
 * {
@@ -1194,7 +1339,15 @@ p {
 .segments {
   display: flex;
   gap: 3px;
+  width: 100%;
+  background: transparent;
+  border: 0;
+  padding: 0;
   cursor: pointer;
+}
+.segments:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 .segment {
   height: 14px;
@@ -1550,4 +1703,54 @@ html.theme-morphing .card-title {
   width: 36px;
   height: 36px;
   border-radius: 10px;
+}
+
+.segments:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 6px;
+}
+
+.btn:focus-visible,
+.toggle:focus-visible,
+.pill-option:focus-visible,
+.nav-tile:focus-visible,
+.icon-btn:focus-visible,
+.palette-chip:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 72%, transparent);
+  outline-offset: 2px;
+}
+
+.badge-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 18px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.15);
+  color: var(--warn);
+  border: 1px solid rgba(245, 158, 11, 0.34);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.badge-danger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 18px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--danger);
+  border: 1px solid rgba(239, 68, 68, 0.32);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
 }

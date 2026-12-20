@@ -118,7 +118,7 @@ export function ZapretPage({ snapshot, act }: PageProps) {
                   style={{ color: "var(--warn)" }}
                 />
                 <span className="text-[12.5px] leading-snug" style={{ color: "var(--warn)" }}>
-                  Для запуска Zapret 2.0.0 требуются права администратора (UAC)
+                  Для запуска Zapret 2.0.0 требуются права администратора
                 </span>
               </div>
               <button
@@ -126,7 +126,7 @@ export function ZapretPage({ snapshot, act }: PageProps) {
                 className="btn btn-glass h-[30px] px-3.5 text-[11.5px] shrink-0"
                 onClick={() => act("RelaunchElevated")}
               >
-                Перезапустить с UAC
+                Перезапустить с правами
               </button>
             </div>
           ) : null}

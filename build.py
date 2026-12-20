@@ -9,12 +9,13 @@ import argparse
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from PIL import Image
 
@@ -25,14 +26,27 @@ DIST_DIR = ROOT / "dist"
 STAGE_DIR = DIST_DIR / "stage"
 LICENSES_DIR = STAGE_DIR / "licenses"
 
-APP_VERSION = "3.3.2"
-APP_VERSION_NUMERIC = "3.3.2.0"
-INSTALLER_VERSION = "3.3.2"
+def read_cargo_version() -> str:
+    cargo_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    try:
+        import tomllib
+        data = tomllib.loads(cargo_toml)
+        return str(data["workspace"]["package"]["version"])
+    except Exception:
+        match = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_toml)
+        if not match:
+            raise RuntimeError("Could not read workspace.package.version from Cargo.toml")
+        return match.group(1)
+
+
+APP_VERSION = read_cargo_version()
+APP_VERSION_NUMERIC = f"{APP_VERSION}.0"
+INSTALLER_VERSION = APP_VERSION
 INSTALLER_NAME = f"ASTAT-{INSTALLER_VERSION}-Setup-windows-x64"
 PORTABLE_NAME = f"ASTAT-{INSTALLER_VERSION}-windows-x64"
 EXE_NAME = "RemontyashConnect.exe"
 
-GITHUB_API_HEADERS = {"User-Agent": "ASTAT-Builder/3.3.2"}
+GITHUB_API_HEADERS = {"User-Agent": f"ASTAT-Builder/{APP_VERSION}"}
 
 # Verified release fallbacks in case GitHub API rate limits anonymous requests.
 FALLBACK_CITRUS_URL = (
@@ -194,18 +208,31 @@ def fetch_zapret(zapret_dir: Path) -> None:
     zapret_dir.mkdir(parents=True, exist_ok=True)
     zip_path = download_cached(FALLBACK_ZAPRET_URL, VENDOR_DIR / "zapret-discord-youtube-2.0.0.zip")
 
+    zapret_root = zapret_dir.resolve()
     with zipfile.ZipFile(zip_path) as zf:
         for member in zf.infolist():
             if member.is_dir():
                 continue
-            rel = member.filename.replace("\\", "/").lstrip("/")
+            raw_name = member.filename
+            if (
+                "\x00" in raw_name
+                or raw_name.startswith(("/", "\\"))
+                or PureWindowsPath(raw_name).is_absolute()
+                or ":" in raw_name
+            ):
+                raise RuntimeError(f"Unsafe archive entry path in Zapret zip: {raw_name!r}")
+            rel = raw_name.replace("\\", "/")
+            parts = [p for p in rel.split("/") if p]
+            if any(p == ".." for p in parts):
+                raise RuntimeError(f"Zip-Slip entry rejected in Zapret zip: {raw_name!r}")
             # Strip optional top-level folder if present
-            parts = rel.split("/")
             if parts and parts[0].lower().startswith("zapret-discord-youtube"):
-                rel = "/".join(parts[1:])
-            if not rel:
+                parts = parts[1:]
+            if not parts:
                 continue
-            target = zapret_dir / rel
+            target = (zapret_root / Path(*parts)).resolve()
+            if not target.is_relative_to(zapret_root):
+                raise RuntimeError(f"Zip-Slip destination escaped zapret_dir: {raw_name!r}")
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(member) as src, target.open("wb") as out:
                 shutil.copyfileobj(src, out)

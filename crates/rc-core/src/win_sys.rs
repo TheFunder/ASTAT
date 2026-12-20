@@ -71,6 +71,27 @@ pub fn emergency_cleanup() {
         terminate_pid_if_alive(citrus_pid, "citrus.exe");
         terminate_pid_if_alive(zapret_pid, "winws2.exe");
     }
+    remove_runtime_citrus_config();
+}
+
+/// Deletes temporary `runtime/citrus.json` (and any `.tmp`) so credentials don't linger at rest.
+pub fn remove_runtime_citrus_config() {
+    let p = crate::paths::citrus_runtime_config();
+    let _ = std::fs::remove_file(&p);
+    let _ = std::fs::remove_file(p.with_extension("json.tmp"));
+}
+
+/// Resolves a system executable strictly inside `%SystemRoot%\System32` via `GetSystemDirectoryW`
+/// to eliminate app-directory binary shadowing when running elevated.
+pub(crate) fn system32_exe(exe_name: &str) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        imp::system32_exe(exe_name)
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::PathBuf::from(exe_name)
+    }
 }
 
 static CITRUS_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -136,7 +157,20 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
 }
 
 /// Launches the downloaded Inno Setup update installer in silent upgrade + auto-restart mode.
-pub fn launch_update_installer(installer_path: &str) -> Result<(), String> {
+/// Re-verifies version (`tag > APP_VERSION`), path confinement, PE header, and SHA-256 right before spawn (TOCTOU defense).
+pub fn launch_update_installer(
+    installer_path: &str,
+    tag: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    if crate::telemetry::parse_semver(tag) <= crate::telemetry::parse_semver(crate::APP_VERSION) {
+        return Err("Установка более старой или текущей версии заблокирована.".to_string());
+    }
+    let expected = expected_sha256
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| "Отсутствует контрольная сумма SHA-256 установщика.".to_string())?;
+
     let updates_dir = crate::paths::runtime_dir().join("updates");
     let canon_dir = std::fs::canonicalize(&updates_dir)
         .map_err(|_| "Папка обновлений недоступна".to_string())?;
@@ -149,6 +183,18 @@ pub fn launch_update_installer(installer_path: &str) -> Result<(), String> {
     if !canon_file.is_file() || !is_exe || !canon_file.starts_with(&canon_dir) {
         return Err("Некорректный путь к установщику обновления".to_string());
     }
+    let meta = std::fs::metadata(&canon_file)
+        .map_err(|_| "Не удалось прочитать метаданные установщика".to_string())?;
+    if meta.len() < 1_000_000 {
+        return Err("Файл установщика повреждён или неполный".to_string());
+    }
+    let actual_sha = crate::telemetry::verify_pe_and_sha256_sync(&canon_file)
+        .map_err(|_| "Не удалось проверить целостность установщика".to_string())?;
+    if !actual_sha.eq_ignore_ascii_case(expected) {
+        let _ = std::fs::remove_file(&canon_file);
+        return Err("Контрольная сумма SHA-256 установщика изменилась — запуск отменён.".to_string());
+    }
+
     #[cfg(windows)]
     {
         if is_elevated() {
@@ -169,7 +215,7 @@ pub fn launch_update_installer(installer_path: &str) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        Err("Доступно только в Windows".to_string())
+        Err("Доступно только в поддерживаемой настольной системе".to_string())
     }
 }
 
@@ -232,7 +278,7 @@ pub fn relaunch_elevated() -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        Err("Доступно только в Windows".to_string())
+        Err("Доступно только в поддерживаемой настольной системе".to_string())
     }
 }
 
@@ -400,6 +446,23 @@ mod imp {
         "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
     const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
     const INTERNET_OPTION_REFRESH: u32 = 37;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(lpbuffer: *mut u16, usize: u32) -> u32;
+    }
+
+    pub fn system32_exe(exe_name: &str) -> std::path::PathBuf {
+        let mut buf = [0u16; 520];
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        let base = if len > 0 && len < buf.len() {
+            std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+        } else {
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            std::path::PathBuf::from(root).join("System32")
+        };
+        base.join(exe_name)
+    }
 
     #[link(name = "wininet")]
     extern "system" {
@@ -682,7 +745,7 @@ mod imp {
         unsafe {
             let job = CreateJobObjectW(null(), null());
             if job.is_null() {
-                return Err("Не удалось создать Windows Job Object".to_string());
+                return Err("Не удалось создать системный Job Object".to_string());
             }
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -825,10 +888,11 @@ mod imp {
 
     pub fn is_autostart_enabled() -> bool {
         use std::os::windows::process::CommandExt;
+        let schtasks = system32_exe("schtasks.exe");
         [AUTOSTART_TASK_NAME, LEGACY_AUTOSTART_TASK_NAME]
             .into_iter()
             .any(|tn| {
-                std::process::Command::new("schtasks")
+                std::process::Command::new(&schtasks)
                     .args(["/Query", "/TN", tn])
                     .creation_flags(CREATE_NO_WINDOW)
                     .output()
@@ -845,20 +909,22 @@ mod imp {
 
     pub fn set_autostart(enable: bool) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
+        let schtasks = system32_exe("schtasks.exe");
+        let reg = system32_exe("reg.exe");
 
         // Clean up legacy task name in either mode to avoid duplicates on seamless upgrade.
-        let _ = std::process::Command::new("schtasks")
+        let _ = std::process::Command::new(&schtasks)
             .args(["/Delete", "/TN", LEGACY_AUTOSTART_TASK_NAME, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
 
         if !enable {
-            let out = std::process::Command::new("schtasks")
+            let out = std::process::Command::new(&schtasks)
                 .args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
             // Clear any legacy Run registry entry as well.
-            let _ = std::process::Command::new("reg")
+            let _ = std::process::Command::new(&reg)
                 .args([
                     "delete",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -938,7 +1004,7 @@ mod imp {
             .map_err(|e| format!("Не удалось записать XML задачи автозапуска: {e}"))?;
 
         let xml_arg = xml_path.to_string_lossy().to_string();
-        let out = std::process::Command::new("schtasks")
+        let out = std::process::Command::new(&schtasks)
             .args(["/Create", "/TN", AUTOSTART_TASK_NAME, "/XML", &xml_arg, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -948,10 +1014,33 @@ mod imp {
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(format!(
-                "Не удалось создать задачу автозапуска (проверьте UAC): {}",
+                "Не удалось создать задачу автозапуска (проверьте права администратора): {}",
                 stderr.trim()
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_update_installer_rejects_downgrade_and_missing_sha() {
+        assert!(launch_update_installer("nonexistent.exe", "v1.0.0", Some("0000000000000000000000000000000000000000000000000000000000000000")).is_err());
+        assert!(launch_update_installer("nonexistent.exe", "v9.9.9", None).is_err());
+        assert!(launch_update_installer("nonexistent.exe", "v9.9.9", Some("short")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_system32_executables_absolutely() {
+        let schtasks = system32_exe("schtasks.exe");
+        let reg = system32_exe("reg.exe");
+        assert!(schtasks.is_absolute());
+        assert!(reg.is_absolute());
+        assert!(schtasks.to_string_lossy().to_ascii_lowercase().contains("\\system32\\schtasks.exe"));
+        assert!(reg.to_string_lossy().to_ascii_lowercase().contains("\\system32\\reg.exe"));
     }
 }

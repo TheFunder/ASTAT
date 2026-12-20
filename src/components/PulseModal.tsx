@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { Action, PulseSample, PulseState, RoutingMode } from "../types";
 import { Icon } from "./Icons";
 import { Nested, ProgressBar } from "./ui";
@@ -23,6 +23,15 @@ export function PulseModal({
   onClose: () => void;
 }) {
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -74,8 +83,16 @@ export function PulseModal({
   };
 
   return (
-    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="ASTAT Pulse диагностика">
-      <div className="modal-card w-[760px] max-w-full">
+    <div
+      className="modal-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label="ASTAT Pulse диагностика"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="modal-card w-[760px] max-w-full" onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-body">
           <div className="flex items-start justify-between gap-3">
             <div>
@@ -262,6 +279,11 @@ export function PulseModal({
                 : "Подключите сервер или включите Zapret 2.0 для сравнения."
             }
           />
+        </div>
+
+        <div className="mt-3 text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+          Диагностика обращается к внешним сервисам проверки (ipwho.is, api.ip.sb, httpbin.org) для
+          измерения скорости и доступности. Учётные данные и IP-адреса не сохраняются в отчёте.
         </div>
         </div>
       </div>

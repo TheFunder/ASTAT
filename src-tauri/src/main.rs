@@ -356,9 +356,8 @@ fn graceful_quit(app: &AppHandle) {
 }
 
 fn main() {
-    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
-        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", WEBVIEW_MEMORY_ARGS);
-    }
+    // Unconditionally overwrite any pre-existing WebView2 flags (blocks --remote-debugging-port / --disable-web-security).
+    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", WEBVIEW_MEMORY_ARGS);
 
     let _single = match rc_core::win_sys::acquire_single_instance() {
         Some(guard) => guard,
@@ -391,11 +390,12 @@ fn main() {
             let core = match CoreHandle::start(Arc::new(|| {})) {
                 Ok(handle) => Arc::new(handle),
                 Err(err) => {
-                    eprintln!("Startup failure: {err}");
+                    let safe_err = rc_core::runner::redact_sensitive(&err);
+                    eprintln!("Startup failure: {safe_err}");
                     let log_dir = rc_core::paths::app_data_dir();
                     let _ = std::fs::create_dir_all(&log_dir);
-                    let _ = std::fs::write(log_dir.join("startup_error.log"), &err);
-                    return Err(Box::<dyn std::error::Error>::from(err));
+                    let _ = std::fs::write(log_dir.join("startup_error.log"), &safe_err);
+                    return Err(Box::<dyn std::error::Error>::from(safe_err));
                 }
             };
 

@@ -2,6 +2,7 @@ import type { UpdateState } from "../types";
 import type { PageProps } from "./types";
 import { formatBytes, humanizeError, stripVersion } from "../lib/format";
 import { Icon } from "../components/Icons";
+import { Markdown } from "../components/Markdown";
 import {
   GlassCard,
   Nested,
@@ -123,10 +124,13 @@ function UpdateStateView({
 
         {trimmedNotes ? (
           <div
-            className="mt-2.5 rounded-[8px] p-3 text-[12.5px] leading-relaxed whitespace-pre-wrap max-h-[170px] overflow-y-auto scroll-thin"
-            style={{ background: "var(--item)", color: "var(--text-2)" }}
+            className="mt-2.5 rounded-[10px] p-3 max-h-[240px] overflow-y-auto scroll-thin"
+            style={{
+              background: "var(--item)",
+              border: "1px solid var(--glass-border)",
+            }}
           >
-            {trimmedNotes}
+            <Markdown text={trimmedNotes} />
           </div>
         ) : null}
 

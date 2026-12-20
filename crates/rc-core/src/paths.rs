@@ -21,13 +21,15 @@ pub fn core_dir() -> PathBuf {
     if direct.exists() {
         return direct;
     }
-    // Developer convenience when running `cargo run` from target/debug or target/release.
+    // Developer convenience only in debug builds when running `cargo run` from target/debug.
+    #[cfg(debug_assertions)]
     if let Some(ws) = find_workspace_dist_core() {
         return ws;
     }
     direct
 }
 
+#[cfg(debug_assertions)]
 fn find_workspace_dist_core() -> Option<PathBuf> {
     let mut cur = exe_dir().to_path_buf();
     for _ in 0..4 {
@@ -55,18 +57,21 @@ pub fn zapret_dir() -> PathBuf {
     if direct.exists() {
         return direct;
     }
-    let mut cur = exe_dir().to_path_buf();
-    for _ in 0..4 {
-        for candidate in [
-            cur.join("dist").join("stage").join("zapret"),
-            cur.join("dist").join("zapret"),
-        ] {
-            if candidate.is_dir() {
-                return candidate;
+    #[cfg(debug_assertions)]
+    {
+        let mut cur = exe_dir().to_path_buf();
+        for _ in 0..4 {
+            for candidate in [
+                cur.join("dist").join("stage").join("zapret"),
+                cur.join("dist").join("zapret"),
+            ] {
+                if candidate.is_dir() {
+                    return candidate;
+                }
             }
-        }
-        if !cur.pop() {
-            break;
+            if !cur.pop() {
+                break;
+            }
         }
     }
     direct

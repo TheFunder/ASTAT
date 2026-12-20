@@ -21,12 +21,13 @@ pub type LogBuffer = Arc<Mutex<VecDeque<LogEntry>>>;
 
 pub fn redact_sensitive(input: &str) -> String {
     let mut out = mask_proxy_uris(input);
+    out = mask_http_userinfo(&out);
     out = mask_uuids(&out);
     out = mask_secret_kv(&out);
-    #[cfg(not(debug_assertions))]
-    {
-        out = mask_public_ipv4(&out);
-    }
+    out = mask_json_secrets(&out);
+    out = mask_user_home_paths(&out);
+    out = mask_ipv6(&out);
+    out = mask_public_ipv4(&out);
     out
 }
 
@@ -41,6 +42,8 @@ fn mask_proxy_uris(input: &str) -> String {
         "wireguard://",
         "wg://",
         "anytls://",
+        "socks5://",
+        "socks://",
     ];
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -61,6 +64,44 @@ fn mask_proxy_uris(input: &str) -> String {
                     .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')'))
                     .unwrap_or(tail.len());
                 rest = &tail[end..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Redacts credentials embedded in `http://user:pass@host` / `https://user:pass@host` URLs
+/// without mangling normal unauthenticated URLs.
+fn mask_http_userinfo(input: &str) -> String {
+    const SCHEMES: &[&str] = &["https://", "http://"];
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next = SCHEMES
+            .iter()
+            .filter_map(|&scheme| lower.find(scheme).map(|idx| (idx, scheme)))
+            .min_by_key(|&(idx, _)| idx);
+        match next {
+            Some((idx, scheme)) => {
+                let end_scheme = idx + scheme.len();
+                out.push_str(&rest[..end_scheme]);
+                let tail = &rest[end_scheme..];
+                let authority_end = tail
+                    .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>' | ')'))
+                    .unwrap_or(tail.len());
+                let authority = &tail[..authority_end];
+                if let Some(at_pos) = authority.rfind('@') {
+                    out.push_str("[REDACTED]@");
+                    out.push_str(&authority[at_pos + 1..]);
+                } else {
+                    out.push_str(authority);
+                }
+                rest = &tail[authority_end..];
             }
             None => {
                 out.push_str(rest);
@@ -110,12 +151,26 @@ fn is_uuid_at(slice: &[u8]) -> bool {
 fn mask_secret_kv(input: &str) -> String {
     const KEYS: &[&str] = &[
         "obfs-password=",
+        "obfs_password=",
+        "pre-shared-key=",
+        "pre_shared_key=",
         "private-key=",
         "private_key=",
+        "public-key=",
+        "public_key=",
+        "auth-str=",
+        "short-id=",
         "password=",
+        "username=",
         "secret=",
         "token=",
+        "x-hwid=",
+        "x-hwid: ",
+        "uuid=",
+        "auth=",
+        "psk=",
         "pbk=",
+        "sid=",
         "authorization: bearer ",
         "bearer ",
     ];
@@ -125,7 +180,19 @@ fn mask_secret_kv(input: &str) -> String {
         let lower = rest.to_ascii_lowercase();
         let next = KEYS
             .iter()
-            .filter_map(|&key| lower.find(key).map(|idx| (idx, key)))
+            .filter_map(|&key| {
+                let mut search_from = 0usize;
+                while let Some(rel) = lower[search_from..].find(key) {
+                    let idx = search_from + rel;
+                    let boundary_ok = idx == 0
+                        || !lower.as_bytes()[idx - 1].is_ascii_alphanumeric();
+                    if boundary_ok {
+                        return Some((idx, key));
+                    }
+                    search_from = idx + 1;
+                }
+                None
+            })
             .min_by_key(|&(idx, _)| idx);
         match next {
             Some((idx, key)) => {
@@ -134,7 +201,7 @@ fn mask_secret_kv(input: &str) -> String {
                 out.push_str("[REDACTED]");
                 let tail = &rest[end_key..];
                 let end_val = tail
-                    .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | '"' | '\'' | '}'))
+                    .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | '"' | '\'' | '}' | ')' | '#'))
                     .unwrap_or(tail.len());
                 rest = &tail[end_val..];
             }
@@ -147,7 +214,165 @@ fn mask_secret_kv(input: &str) -> String {
     out
 }
 
-#[cfg(not(debug_assertions))]
+fn mask_json_secrets(input: &str) -> String {
+    const JSON_KEYS: &[&str] = &[
+        "\"password\"",
+        "\"uuid\"",
+        "\"secret\"",
+        "\"token\"",
+        "\"private-key\"",
+        "\"private_key\"",
+        "\"pre-shared-key\"",
+        "\"public-key\"",
+        "\"short-id\"",
+        "\"obfs-password\"",
+        "\"auth-str\"",
+        "\"auth\"",
+        "\"psk\"",
+        "\"authorization\"",
+        "\"x-hwid\"",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next = JSON_KEYS
+            .iter()
+            .filter_map(|&key| lower.find(key).map(|idx| (idx, key)))
+            .min_by_key(|&(idx, _)| idx);
+        match next {
+            Some((idx, key)) => {
+                let after_key = idx + key.len();
+                let tail = &rest[after_key..];
+                let ws_len = tail.bytes().take_while(|b| b.is_ascii_whitespace()).count();
+                if tail.as_bytes().get(ws_len) != Some(&b':') {
+                    out.push_str(&rest[..after_key]);
+                    rest = tail;
+                    continue;
+                }
+                let after_colon_rel = ws_len + 1;
+                let after_colon = &tail[after_colon_rel..];
+                let ws2_len = after_colon.bytes().take_while(|b| b.is_ascii_whitespace()).count();
+                let val_start = &after_colon[ws2_len..];
+                if let Some(quoted) = val_start.strip_prefix('"') {
+                    let mut end_q = 0usize;
+                    let mut escaped = false;
+                    for (i, b) in quoted.bytes().enumerate() {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            end_q = i;
+                            break;
+                        }
+                    }
+                    let closed = quoted.as_bytes().get(end_q) == Some(&b'"');
+                    let consume = if closed { end_q + 1 } else { quoted.len() };
+                    out.push_str(&rest[..after_key + after_colon_rel + ws2_len]);
+                    out.push_str("\"[REDACTED]\"");
+                    rest = &quoted[consume..];
+                } else {
+                    out.push_str(&rest[..after_key + after_colon_rel]);
+                    rest = after_colon;
+                }
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn mask_user_home_paths(input: &str) -> String {
+    let mut out = input.to_string();
+    for (prefix, replacement) in [
+        ("c:\\users\\", "C:\\Users\\[USER]\\"),
+        ("c:/users/", "C:/Users/[USER]/"),
+        ("/home/", "/home/[USER]/"),
+    ] {
+        let sep = if prefix.contains('\\') { '\\' } else { '/' };
+        let mut built = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while !rest.is_empty() {
+            let lower = rest.to_ascii_lowercase();
+            let Some(pos) = lower.find(prefix) else {
+                built.push_str(rest);
+                break;
+            };
+            built.push_str(&rest[..pos]);
+            let after_prefix = &rest[pos + prefix.len()..];
+            if let Some(user_end) = after_prefix.find(|c: char| c == sep || c.is_whitespace() || matches!(c, '"' | '\'' | ')')) {
+                let user_seg = &after_prefix[..user_end];
+                if !user_seg.is_empty() && user_seg != "[USER]" {
+                    let delim = after_prefix[user_end..].chars().next();
+                    if delim == Some(sep) {
+                        built.push_str(replacement);
+                        rest = &after_prefix[user_end + sep.len_utf8()..];
+                        continue;
+                    }
+                    let trimmed = replacement.trim_end_matches(sep);
+                    built.push_str(trimmed);
+                    rest = &after_prefix[user_end..];
+                    continue;
+                }
+            }
+            built.push_str(&rest[pos..pos + prefix.len()]);
+            rest = after_prefix;
+        }
+        out = built;
+    }
+    out
+}
+
+fn mask_ipv6(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let can_start = (b.is_ascii_hexdigit() || b == b':')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+        if can_start {
+            let mut j = i;
+            let mut colon_count = 0usize;
+            while j < bytes.len() && (bytes[j].is_ascii_hexdigit() || bytes[j] == b':') {
+                if bytes[j] == b':' {
+                    colon_count += 1;
+                }
+                j += 1;
+            }
+            // Strip trailing single colon (e.g. `addr:` punctuation).
+            let mut cand_end = j;
+            while cand_end > i + 1 && bytes[cand_end - 1] == b':' && bytes.get(cand_end - 2) != Some(&b':') {
+                cand_end -= 1;
+                colon_count = colon_count.saturating_sub(1);
+            }
+            let cand = &input[i..cand_end];
+            if colon_count >= 2 && cand.len() >= 3 {
+                if let Ok(ip) = cand.parse::<std::net::Ipv6Addr>() {
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        out.push_str("[IPv6]");
+                        i = cand_end;
+                        continue;
+                    }
+                }
+            }
+            if j > i {
+                out.push_str(&input[i..j]);
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn mask_public_ipv4(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -170,7 +395,6 @@ fn mask_public_ipv4(input: &str) -> String {
     out
 }
 
-#[cfg(not(debug_assertions))]
 fn parse_ipv4_at(slice: &[u8]) -> Option<([u8; 4], usize)> {
     let mut octets = [0u8; 4];
     let mut idx = 0;
@@ -194,11 +418,11 @@ fn parse_ipv4_at(slice: &[u8]) -> Option<([u8; 4], usize)> {
     Some((octets, idx))
 }
 
-#[cfg(not(debug_assertions))]
 fn is_private_or_reserved_ipv4(ip: [u8; 4]) -> bool {
     ip[0] == 0
         || ip[0] == 10
         || ip[0] == 127
+        || (ip[0] == 100 && (64..=127).contains(&ip[1]))
         || (ip[0] == 172 && (16..=31).contains(&ip[1]))
         || (ip[0] == 192 && ip[1] == 168)
         || (ip[0] == 198 && (ip[1] == 18 || ip[1] == 19))
@@ -242,6 +466,7 @@ pub struct ProcessRunner {
     job: Arc<ProcessJob>,
     citrus: Option<Child>,
     zapret: Option<Child>,
+    last_zapret_exit: Option<String>,
     logs: LogBuffer,
 }
 
@@ -251,8 +476,13 @@ impl ProcessRunner {
             job,
             citrus: None,
             zapret: None,
+            last_zapret_exit: None,
             logs,
         }
+    }
+
+    pub fn take_zapret_exit_reason(&mut self) -> Option<String> {
+        self.last_zapret_exit.take()
     }
 
     pub fn is_citrus_running(&mut self) -> bool {
@@ -272,7 +502,18 @@ impl ProcessRunner {
         if let Some(child) = self.zapret.as_mut() {
             match child.try_wait() {
                 Ok(None) => return true,
-                Ok(Some(_)) | Err(_) => {
+                Ok(Some(status)) => {
+                    self.last_zapret_exit = Some(
+                        status
+                            .code()
+                            .map(|c| format!("код {c}"))
+                            .unwrap_or_else(|| "сигнал".to_string()),
+                    );
+                    self.zapret = None;
+                    crate::win_sys::set_tracked_zapret_pid(0);
+                }
+                Err(e) => {
+                    self.last_zapret_exit = Some(format!("ошибка ожидания: {e}"));
                     self.zapret = None;
                     crate::win_sys::set_tracked_zapret_pid(0);
                 }
@@ -320,9 +561,9 @@ impl ProcessRunner {
 
         let mut child = cmd.spawn().map_err(|e| {
             let msg = if e.raw_os_error() == Some(740) {
-                "Для запуска ядра требуются права администратора (UAC)".to_string()
+                "Для запуска ядра требуются права администратора".to_string()
             } else {
-                format!("Не удалось запустить citrus.exe: {e}")
+                redact_sensitive(&format!("Не удалось запустить citrus.exe: {e}"))
             };
             push_log(&self.logs, "citrus", LogLevel::Error, &msg);
             msg
@@ -361,12 +602,13 @@ impl ProcessRunner {
 
     pub fn start_zapret(&mut self, preset_id: &str, game_filter: bool, telegram_dpi: bool) -> Result<(), String> {
         self.stop_zapret();
+        self.last_zapret_exit = None;
         if !crate::win_sys::is_elevated() {
-            return Err("Для запуска Zapret 2.0.0 требуются права администратора (UAC)".to_string());
+            return Err("Для запуска Zapret 2.0.0 требуются права администратора".to_string());
         }
         let zdir = paths::zapret_dir();
         let winws = find_winws_exe(&zdir).ok_or_else(|| {
-            format!("Zapret (winws2.exe/winws.exe) не найден в {}", zdir.display())
+            redact_sensitive(&format!("Zapret (winws2.exe/winws.exe) не найден в {}", zdir.display()))
         })?;
 
         let presets = discover_zapret_presets();
@@ -398,9 +640,9 @@ impl ProcessRunner {
 
         let mut child = cmd.spawn().map_err(|e| {
             if e.raw_os_error() == Some(740) {
-                "Для запуска Zapret 2.0.0 требуются права администратора (UAC)".to_string()
+                "Для запуска Zapret 2.0.0 требуются права администратора".to_string()
             } else {
-                format!("Не удалось запустить {}: {e}", winws.display())
+                redact_sensitive(&format!("Не удалось запустить {}: {e}", winws.display()))
             }
         })?;
 
@@ -804,5 +1046,33 @@ start "zapret: general" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTC
         assert!(!redacted.contains("supersecret"));
         assert!(redacted.contains("vless://[REDACTED]"));
         assert!(redacted.contains("password=[REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_extended_secrets_urls_paths_and_ips() {
+        let sample = concat!(
+            "socks5://alice:s3cr3t@1.2.3.4:1080 ",
+            "https://bob:pass99@proxy.example.com:8443/ok ",
+            "https://public.example.com/path ",
+            "uuid=abc123 auth=myauth psk=mypsk pre-shared-key=k1 short-id=deadbeef sid=cafebabe public-key=pkval ",
+            "{\"password\":\"jsonpw\",\"uuid\":\"11111111-2222-3333-4444-555555555555\"} ",
+            "C:\\Users\\Alice\\AppData\\Roaming\\RemontyashConnect\\citrus.json ",
+            "ipv6=2001:db8::42 pub=8.8.8.8 priv=192.168.1.5 local=127.0.0.1"
+        );
+        let redacted = redact_sensitive(sample);
+        for secret in [
+            "s3cr3t", "pass99", "abc123", "myauth", "mypsk", "k1",
+            "deadbeef", "cafebabe", "pkval", "jsonpw", "Alice", "2001:db8::42", "8.8.8.8",
+        ] {
+            assert!(!redacted.contains(secret), "leaked `{secret}` in `{redacted}`");
+        }
+        assert!(redacted.contains("socks5://[REDACTED]"));
+        assert!(redacted.contains("https://[REDACTED]@proxy.example.com:8443/ok"));
+        assert!(redacted.contains("https://public.example.com/path"));
+        assert!(redacted.contains("C:\\Users\\[USER]\\AppData"));
+        assert!(redacted.contains("[IPv6]"));
+        assert!(redacted.contains("8.8.*.*"));
+        assert!(redacted.contains("192.168.1.5"));
+        assert!(redacted.contains("127.0.0.1"));
     }
 }

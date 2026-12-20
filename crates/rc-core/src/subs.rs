@@ -12,45 +12,132 @@ use crate::{
     ObfsParams, Protocol, RealityParams, ServerNode, StoredConfig, Subscription, TransportParams,
 };
 
-/// Loads `config.json`, running a safe one-time migration from legacy plaintext profiles
-/// if `%APPDATA%\RemontyashConnect\config.json` does not exist yet.
-/// Returns `(config, optional_migration_notice)`.
-pub fn load_or_migrate_config() -> (StoredConfig, Option<String>) {
-    let cfg_path = paths::config_path();
+pub fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку настроек: {e}"))?;
+    }
+    let tmp_name = format!(
+        "{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    {
+        let mut f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("Не удалось создать временный файл: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("Не удалось записать временный файл: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("Не удалось синхронизировать временный файл: {e}"))?;
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Не удалось заменить файл {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn config_backup_path(cfg_path: &std::path::Path) -> std::path::PathBuf {
+    let bak_name = format!(
+        "{}.bak",
+        cfg_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json")
+    );
+    cfg_path.with_file_name(bak_name)
+}
+
+fn sanitize_loaded_config(mut cfg: StoredConfig) -> (StoredConfig, bool) {
+    let mut touched = false;
+    for node in &mut cfg.nodes {
+        if node.country_code.is_none() {
+            let detected = detect_country_code(&node.name);
+            if detected.is_some() {
+                node.country_code = detected;
+                touched = true;
+            }
+        }
+        let cleaned = crate::clean_node_display_name(&node.name, node.country_code.as_deref());
+        if cleaned != node.name {
+            node.name = cleaned;
+            touched = true;
+        }
+        if node.skip_cert_verify && !node.insecure {
+            node.insecure = true;
+            touched = true;
+        }
+    }
+    if cfg.settings.last_seen_version.is_none() {
+        cfg.settings.last_seen_version = Some(
+            cfg.settings
+                .seen_announcement_id
+                .clone()
+                .unwrap_or_else(|| "2.1.2".to_string()),
+        );
+        touched = true;
+    }
+    (cfg, touched)
+}
+
+pub fn load_config_from_path(cfg_path: &std::path::Path) -> (StoredConfig, Option<String>) {
+    let bak_path = config_backup_path(cfg_path);
     if cfg_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&cfg_path) {
-            if let Ok(mut cfg) = serde_json::from_str::<StoredConfig>(&raw) {
-                let mut touched = false;
-                for node in &mut cfg.nodes {
-                    if node.country_code.is_none() {
-                        let detected = detect_country_code(&node.name);
-                        if detected.is_some() {
-                            node.country_code = detected;
-                            touched = true;
-                        }
-                    }
-                    let cleaned = crate::clean_node_display_name(
-                        &node.name,
-                        node.country_code.as_deref(),
-                    );
-                    if cleaned != node.name {
-                        node.name = cleaned;
-                        touched = true;
-                    }
-                }
-                if cfg.settings.last_seen_version.is_none() {
-                    cfg.settings.last_seen_version = Some(
-                        cfg.settings
-                            .seen_announcement_id
-                            .clone()
-                            .unwrap_or_else(|| "2.1.2".to_string()),
-                    );
-                    touched = true;
-                }
+        match fs::read_to_string(cfg_path).map(|raw| serde_json::from_str::<StoredConfig>(&raw)) {
+            Ok(Ok(parsed)) => {
+                let (cfg, touched) = sanitize_loaded_config(parsed);
                 if touched {
-                    let _ = save_config(&cfg);
+                    let _ = save_config_to_path(&cfg, cfg_path);
                 }
                 return (cfg, None);
+            }
+            _ => {
+                // Corrupt primary config.json: try .bak backup, and NEVER silently overwrite corrupt file!
+                if bak_path.is_file() {
+                    if let Ok(bak_raw) = fs::read_to_string(&bak_path) {
+                        if let Ok(parsed) = serde_json::from_str::<StoredConfig>(&bak_raw) {
+                            let (cfg, _) = sanitize_loaded_config(parsed);
+                            let corrupt_path = cfg_path.with_file_name(format!(
+                                "config.json.corrupt-{}",
+                                Local::now().timestamp()
+                            ));
+                            let _ = fs::copy(cfg_path, &corrupt_path);
+                            let _ = save_config_to_path(&cfg, cfg_path);
+                            return (
+                                cfg,
+                                Some("Файл настроек был повреждён — восстановлена резервная копия (.bak).".to_string()),
+                            );
+                        }
+                    }
+                }
+                let corrupt_path = cfg_path.with_file_name(format!(
+                    "config.json.corrupt-{}",
+                    Local::now().timestamp()
+                ));
+                let _ = fs::copy(cfg_path, &corrupt_path);
+                let cfg = StoredConfig {
+                    migrated_legacy: true,
+                    ..Default::default()
+                };
+                return (
+                    cfg,
+                    Some("Файл настроек повреждён и сохранён как копия config.json.corrupt-*. Создана временная пустая конфигурация без перезаписи исходного файла.".to_string()),
+                );
+            }
+        }
+    }
+
+    if bak_path.is_file() {
+        if let Ok(bak_raw) = fs::read_to_string(&bak_path) {
+            if let Ok(parsed) = serde_json::from_str::<StoredConfig>(&bak_raw) {
+                let (cfg, _) = sanitize_loaded_config(parsed);
+                let _ = save_config_to_path(&cfg, cfg_path);
+                return (
+                    cfg,
+                    Some("Восстановлена резервная копия настроек (.bak).".to_string()),
+                );
             }
         }
     }
@@ -59,18 +146,31 @@ pub fn load_or_migrate_config() -> (StoredConfig, Option<String>) {
         migrated_legacy: true,
         ..Default::default()
     };
-    let _ = save_config(&cfg);
+    let _ = save_config_to_path(&cfg, cfg_path);
     (cfg, None)
 }
 
-pub fn save_config(cfg: &StoredConfig) -> Result<(), String> {
-    let path = paths::config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку настроек: {e}"))?;
-    }
+/// Loads `config.json` with `.bak` recovery so a corrupt file is never silently wiped.
+/// Returns `(config, optional_migration_notice)`.
+pub fn load_or_migrate_config() -> (StoredConfig, Option<String>) {
+    load_config_from_path(&paths::config_path())
+}
+
+pub fn save_config_to_path(cfg: &StoredConfig, path: &std::path::Path) -> Result<(), String> {
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("Ошибка сериализации конфигурации: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("Не удалось сохранить config.json: {e}"))
+    if path.is_file() {
+        if let Ok(existing) = fs::read_to_string(path) {
+            if serde_json::from_str::<StoredConfig>(&existing).is_ok() {
+                let _ = atomic_write_bytes(&config_backup_path(path), existing.as_bytes());
+            }
+        }
+    }
+    atomic_write_bytes(path, json.as_bytes())
+}
+
+pub fn save_config(cfg: &StoredConfig) -> Result<(), String> {
+    save_config_to_path(cfg, &paths::config_path())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -116,7 +216,8 @@ fn read_windows_registry_value(subkey: &str, value_name: &str) -> Option<String>
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = std::process::Command::new("reg")
+        let reg = crate::win_sys::system32_exe("reg.exe");
+        let out = std::process::Command::new(&reg)
             .args(["query", subkey, "/v", value_name])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -185,21 +286,73 @@ fn device_identity() -> &'static DeviceIdentity {
     })
 }
 
+fn is_https_url(raw: &str) -> bool {
+    raw.trim()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn validate_web_page_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !is_valid_server_host(host) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn build_subscription_client(origin_https: bool) -> Result<reqwest::Client, String> {
+    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        let target = attempt.url();
+        if origin_https && target.scheme() != "https" {
+            return attempt.error("blocked HTTPS to HTTP downgrade");
+        }
+        if !matches!(target.scheme(), "https" | "http") {
+            return attempt.error("unsupported redirect scheme");
+        }
+        if !target.host_str().is_some_and(is_valid_server_host) {
+            return attempt.error("blocked redirect to private/loopback host");
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .redirect(redirect)
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("Не удалось создать HTTP-клиент подписки: {e}"))
+}
+
 async fn fetch_url_with_ua(
     client: &reqwest::Client,
     url: &str,
     user_agent: &str,
     include_mikan_headers: bool,
+    send_device_identity: bool,
 ) -> Result<(reqwest::header::HeaderMap, String), String> {
-    let dev = device_identity();
-    let mut req = client
-        .get(url)
-        .header("User-Agent", user_agent)
-        .header("x-hwid", &dev.hwid)
-        .header("x-device-os", dev.os)
-        .header("x-ver-os", &dev.ver_os)
-        .header("x-device-model", &dev.model)
-        .header("x-device-locale", "ru");
+    let mut req = client.get(url).header("User-Agent", user_agent);
+    // NEVER send x-hwid or COMPUTERNAME over cleartext http:// or when disabled by user.
+    if send_device_identity && is_https_url(url) {
+        let dev = device_identity();
+        req = req
+            .header("x-hwid", &dev.hwid)
+            .header("x-device-os", dev.os)
+            .header("x-ver-os", &dev.ver_os)
+            .header("x-device-model", &dev.model)
+            .header("x-device-locale", "ru");
+    }
     if include_mikan_headers {
         req = req
             .header("X-Mikan-App", "kabosu/0.2.1-beta.1")
@@ -256,8 +409,7 @@ fn build_fetch_result(
     let web_page_url = headers
         .get("profile-web-page-url")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .and_then(validate_web_page_url);
     let (used_bytes, total_bytes, expire_ts) = headers
         .get("subscription-userinfo")
         .and_then(|v| v.to_str().ok())
@@ -283,11 +435,21 @@ fn build_fetch_result(
 }
 
 /// Fetches a remote subscription URL (Mikan, Clash/Mihomo, Sing-Box, 3X-UI, Marzban, Remnawave,
-/// V2RayN Base64, JSON/YAML/URI) with automatic User-Agent fallback, or imports from local disk.
+/// V2RayN Base64, JSON/YAML/URI) with automatic User-Agent fallback.
 pub async fn fetch_subscription_nodes(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     sub: &Subscription,
     user_agent: &str,
+    send_device_identity: bool,
+) -> Result<SubscriptionFetchResult, String> {
+    fetch_subscription_nodes_impl(sub, user_agent, send_device_identity, false).await
+}
+
+async fn fetch_subscription_nodes_impl(
+    sub: &Subscription,
+    user_agent: &str,
+    send_device_identity: bool,
+    allow_loopback_for_test: bool,
 ) -> Result<SubscriptionFetchResult, String> {
     let url = sub.url.trim();
     if url.is_empty() {
@@ -303,6 +465,20 @@ pub async fn fetch_subscription_nodes(
     if !is_http {
         return Err("Ссылка подписки должна начинаться с http:// или https://".to_string());
     }
+    let parsed_url = Url::parse(url)
+        .map_err(|_| "Некорректная ссылка подписки".to_string())?;
+    let host = parsed_url
+        .host_str()
+        .ok_or_else(|| "В ссылке подписки не указан хост".to_string())?;
+    let host_allowed = is_valid_server_host(host)
+        || (allow_loopback_for_test
+            && cfg!(test)
+            && host.trim_matches(['[', ']']) == "127.0.0.1");
+    if !host_allowed {
+        return Err("Ссылка подписки указывает на недопустимый локальный или служебный адрес".to_string());
+    }
+    let origin_https = is_https_url(url);
+    let client = build_subscription_client(origin_https)?;
 
     // The selected mask is always tried first. Generic fallbacks are only used by the Native
     // preset; an explicit mask is never silently replaced by another identity.
@@ -315,7 +491,7 @@ pub async fn fetch_subscription_nodes(
     }
     let mut last_err: Option<String> = None;
     for (ua, mikan_hdrs) in attempts.iter().copied() {
-        match fetch_url_with_ua(client, url, ua, mikan_hdrs).await {
+        match fetch_url_with_ua(&client, url, ua, mikan_hdrs, send_device_identity).await {
             Ok((headers, text)) => {
                 if let Some(res) = build_fetch_result(&headers, &text, &sub.name) {
                     return Ok(res);
@@ -364,23 +540,42 @@ fn parse_subscription_userinfo(raw: &str) -> (Option<u64>, Option<u64>, Option<i
     (used, total, expire)
 }
 
+fn sanitize_profile_title(raw: &str) -> Option<String> {
+    let filtered: String = raw
+        .chars()
+        .filter_map(|c| {
+            if matches!(c, '\r' | '\n' | '\t') {
+                Some(' ')
+            } else if c.is_control()
+                || matches!(
+                    c,
+                    '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                )
+            {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
+    let collapsed = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
+    let capped: String = collapsed.chars().take(80).collect();
+    let clean = capped.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
 fn decode_profile_title(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if let Some(b64) = trimmed.strip_prefix("base64:") {
         let bytes = decode_b64_any(b64.trim())?;
         let s = String::from_utf8(bytes).ok()?;
-        let s = s.trim();
-        if !s.is_empty() {
-            return Some(s.to_string());
-        }
+        sanitize_profile_title(&s)
     } else if !trimmed.is_empty() {
         let dec = percent_decode_str(trimmed);
-        let clean = dec.trim();
-        if !clean.is_empty() {
-            return Some(clean.to_string());
-        }
+        sanitize_profile_title(&dec)
+    } else {
+        None
     }
-    None
 }
 
 fn classify_http_error(err: &reqwest::Error) -> String {
@@ -396,11 +591,53 @@ fn classify_http_error(err: &reqwest::Error) -> String {
 const MAX_PARSED_NODES: usize = 2000;
 const MAX_JSON_DEPTH: usize = 16;
 
-fn is_valid_server_host(host: &str) -> bool {
-    let trimmed = host.trim();
-    !trimmed.is_empty()
-        && !trimmed.contains('%')
-        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+fn is_valid_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    !(v4.is_loopback()
+        || v4.is_unspecified()
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_broadcast())
+}
+
+pub(crate) fn is_valid_server_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    if trimmed.is_empty()
+        || trimmed.contains('%')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "metadata.google.internal"
+    {
+        return false;
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                if !is_valid_ipv4(v4) {
+                    return false;
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    return is_valid_ipv4(mapped);
+                }
+                let seg0 = v6.segments()[0];
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                if v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || is_link_local
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Parses raw URI text, Base64 blobs, JSON arrays (`mikan-external-subs`),
@@ -680,6 +917,28 @@ fn parse_yaml_scalar_depth(raw: &str, depth: usize) -> Value {
     }
 }
 
+fn value_is_truthy(v: &Value) -> bool {
+    v.as_bool()
+        .unwrap_or_else(|| {
+            v.as_u64()
+                .map(|n| n != 0)
+                .unwrap_or_else(|| {
+                    v.as_str()
+                        .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+                })
+        })
+}
+
+fn detect_json_insecure(val: &Value) -> bool {
+    val.get("tls")
+        .and_then(|t| t.get("insecure"))
+        .is_some_and(value_is_truthy)
+        || val.get("skip-cert-verify").is_some_and(value_is_truthy)
+        || val.get("allowInsecure").is_some_and(value_is_truthy)
+        || val.get("allow_insecure").is_some_and(value_is_truthy)
+        || val.get("insecure").is_some_and(value_is_truthy)
+}
+
 fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
     let ty = val.get("type")?.as_str()?.to_ascii_lowercase();
     if ty == "vmess" {
@@ -796,6 +1055,7 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 })
                 .map(str::to_string)
                 .or_else(|| Some("chrome".to_string()));
+            let skip_cert_verify = detect_json_insecure(val);
             let id = stable_id("vless", &format!("{server}:{port}:{uuid}:{name}"));
             Some(ServerNode {
                 id,
@@ -813,10 +1073,8 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 sni,
                 alpn: Vec::new(),
                 fingerprint: fp,
-                skip_cert_verify: tls_obj
-                    .and_then(|t| t.get("insecure").and_then(Value::as_bool))
-                    .or_else(|| val.get("skip-cert-verify").and_then(Value::as_bool))
-                    .unwrap_or(false),
+                skip_cert_verify,
+                insecure: skip_cert_verify,
                 pin_sha256: None,
                 reality,
                 obfs: None,
@@ -863,6 +1121,7 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 .and_then(|t| t.get("server_name").and_then(Value::as_str))
                 .or_else(|| val.get("sni").and_then(Value::as_str))
                 .map(str::to_string);
+            let skip_cert_verify = detect_json_insecure(val);
             let id = stable_id("hy2", &format!("{server}:{port}:{password}:{name}"));
             Some(ServerNode {
                 id,
@@ -883,11 +1142,8 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 sni,
                 alpn: vec!["h3".to_string()],
                 fingerprint: None,
-                skip_cert_verify: val
-                    .get("tls")
-                    .and_then(|t| t.get("insecure").and_then(Value::as_bool))
-                    .or_else(|| val.get("skip-cert-verify").and_then(Value::as_bool))
-                    .unwrap_or(false),
+                skip_cert_verify,
+                insecure: skip_cert_verify,
                 pin_sha256: val.get("fingerprint").and_then(Value::as_str).map(str::to_string),
                 reality: None,
                 obfs,
@@ -925,7 +1181,8 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 sni,
                 alpn: Vec::new(),
                 fingerprint: None,
-                skip_cert_verify: val.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(false),
+                skip_cert_verify: detect_json_insecure(val),
+                insecure: detect_json_insecure(val),
                 pin_sha256: None,
                 reality: None,
                 obfs: None,
@@ -968,6 +1225,7 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 alpn: Vec::new(),
                 fingerprint: None,
                 skip_cert_verify: false,
+                insecure: false,
                 pin_sha256: None,
                 reality: None,
                 obfs: None,
@@ -1009,11 +1267,8 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 sni,
                 alpn: vec!["h3".to_string()],
                 fingerprint: None,
-                skip_cert_verify: val
-                    .get("tls")
-                    .and_then(|t| t.get("insecure").and_then(Value::as_bool))
-                    .or_else(|| val.get("skip-cert-verify").and_then(Value::as_bool))
-                    .unwrap_or(false),
+                skip_cert_verify: detect_json_insecure(val),
+                insecure: detect_json_insecure(val),
                 pin_sha256: None,
                 reality: None,
                 obfs: None,
@@ -1080,6 +1335,7 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 alpn: Vec::new(),
                 fingerprint: None,
                 skip_cert_verify: false,
+                insecure: false,
                 pin_sha256: None,
                 reality: (!pub_k.is_empty()).then(|| RealityParams {
                     public_key: pub_k,
@@ -1124,7 +1380,8 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 sni,
                 alpn: Vec::new(),
                 fingerprint: val.get("client-fingerprint").and_then(Value::as_str).map(str::to_string),
-                skip_cert_verify: val.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(false),
+                skip_cert_verify: detect_json_insecure(val),
+                insecure: detect_json_insecure(val),
                 pin_sha256: None,
                 reality: None,
                 obfs: None,
@@ -1162,6 +1419,7 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 alpn: Vec::new(),
                 fingerprint: None,
                 skip_cert_verify: false,
+                insecure: false,
                 pin_sha256: None,
                 reality: None,
                 obfs: None,
@@ -1199,6 +1457,7 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 alpn: Vec::new(),
                 fingerprint: None,
                 skip_cert_verify: false,
+                insecure: false,
                 pin_sha256: None,
                 reality: None,
                 obfs: None,
@@ -1316,6 +1575,7 @@ fn parse_vless_uri(raw: &str, group: &str) -> Option<ServerNode> {
         alpn,
         fingerprint: fp.or_else(|| Some("chrome".to_string())),
         skip_cert_verify,
+        insecure: skip_cert_verify,
         pin_sha256: None,
         reality,
         obfs: None,
@@ -1402,6 +1662,7 @@ fn parse_hy2_uri(raw: &str, group: &str) -> Option<ServerNode> {
         alpn,
         fingerprint: None,
         skip_cert_verify,
+        insecure: skip_cert_verify,
         pin_sha256,
         reality: None,
         obfs,
@@ -1474,6 +1735,7 @@ fn parse_trojan_uri(raw: &str, group: &str) -> Option<ServerNode> {
         alpn,
         fingerprint: fp,
         skip_cert_verify,
+        insecure: skip_cert_verify,
         pin_sha256: None,
         reality: None,
         obfs: None,
@@ -1556,6 +1818,7 @@ fn parse_ss_uri(raw: &str, group: &str) -> Option<ServerNode> {
         alpn: Vec::new(),
         fingerprint: None,
         skip_cert_verify: false,
+        insecure: false,
         pin_sha256: None,
         reality: None,
         obfs: None,
@@ -1625,6 +1888,7 @@ fn parse_tuic_uri(raw: &str, group: &str) -> Option<ServerNode> {
         alpn,
         fingerprint: None,
         skip_cert_verify,
+        insecure: skip_cert_verify,
         pin_sha256: None,
         reality: None,
         obfs: None,
@@ -1709,6 +1973,7 @@ fn parse_wireguard_uri(raw: &str, group: &str) -> Option<ServerNode> {
         alpn: Vec::new(),
         fingerprint: None,
         skip_cert_verify: false,
+        insecure: false,
         pin_sha256: None,
         reality: (!pub_k.is_empty()).then(|| RealityParams {
             public_key: pub_k,
@@ -1770,6 +2035,7 @@ fn parse_anytls_uri(raw: &str, group: &str) -> Option<ServerNode> {
         alpn: Vec::new(),
         fingerprint: fp,
         skip_cert_verify,
+        insecure: skip_cert_verify,
         pin_sha256: None,
         reality: None,
         obfs: None,
@@ -1818,6 +2084,7 @@ fn parse_socks_uri(raw: &str, group: &str) -> Option<ServerNode> {
         alpn: Vec::new(),
         fingerprint: None,
         skip_cert_verify: false,
+        insecure: false,
         pin_sha256: None,
         reality: None,
         obfs: None,
@@ -1867,6 +2134,7 @@ fn parse_http_proxy_uri(raw: &str, group: &str) -> Option<ServerNode> {
         alpn: Vec::new(),
         fingerprint: None,
         skip_cert_verify: false,
+        insecure: false,
         pin_sha256: None,
         reality: None,
         obfs: None,
@@ -2149,6 +2417,9 @@ proxies:
             let req_str = String::from_utf8_lossy(&req_buf[..n]).to_ascii_lowercase();
             assert!(req_str.contains("x-mikan-app: kabosu/0.2.1-beta.1"));
             assert!(req_str.contains("x-mikan-features: groups, conn"));
+            // Device identity MUST NEVER be sent over cleartext http://
+            assert!(!req_str.contains("x-hwid:"));
+            assert!(!req_str.contains("x-device-model:"));
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nprofile-title: base64:{title_b64}\r\nprofile-update-interval: 12\r\nsubscription-userinfo: upload=1024; download=2048; total=1048576; expire=1900000000\r\nx-mikan-conn: 1700000000000.0123456789abcdef\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 b64_body.len(),
@@ -2165,8 +2436,7 @@ proxies:
             ..Default::default()
         };
 
-        let client = reqwest::Client::new();
-        let res = fetch_subscription_nodes(&client, &sub, crate::ua::UA_PRESETS[0].user_agent)
+        let res = fetch_subscription_nodes_impl(&sub, crate::ua::UA_PRESETS[0].user_agent, true, true)
             .await
             .expect("subscription fetch");
         server_task.await.unwrap();
@@ -2298,13 +2568,13 @@ proxy-groups:
             ua_preset: None,
             ua_custom: None,
         };
-        assert!(fetch_subscription_nodes(&client, &unc, "Native").await.is_err());
+        assert!(fetch_subscription_nodes(&client, &unc, "Native", true).await.is_err());
 
         let local = Subscription {
             url: r"C:\Windows\win.ini".into(),
             ..unc
         };
-        assert!(fetch_subscription_nodes(&client, &local, "Native").await.is_err());
+        assert!(fetch_subscription_nodes(&client, &local, "Native", true).await.is_err());
 
         assert!(parse_uri("tuic://11111111-2222-3333-4444-555555555555:pw@ex.com:0#Bad", "G").is_none());
         assert!(parse_uri("wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@ex.com:0#Bad", "G").is_none());
@@ -2355,5 +2625,101 @@ proxy-groups:
         let raw = n.raw_proxy_config.as_ref().expect("raw_proxy_config");
         assert_eq!(raw["alpn"], serde_json::json!(["h3"]));
         assert_eq!(raw["obfs"], serde_json::json!("gecko"));
+    }
+
+    #[test]
+    fn validates_hosts_urls_titles_and_insecure_flag() {
+        assert!(!is_valid_server_host("127.0.0.1"));
+        assert!(!is_valid_server_host("localhost"));
+        assert!(!is_valid_server_host("0.0.0.0"));
+        assert!(!is_valid_server_host("169.254.169.254"));
+        assert!(!is_valid_server_host("::1"));
+        assert!(!is_valid_server_host("fe80::1"));
+        assert!(!is_valid_server_host("::ffff:127.0.0.1"));
+        assert!(!is_valid_server_host("::ffff:169.254.169.254"));
+        assert!(!is_valid_server_host("::ffff:0.0.0.0"));
+        assert!(!is_valid_server_host("metadata.google.internal"));
+        assert!(is_valid_server_host("edge.example.com"));
+        assert!(is_valid_server_host("1.1.1.1"));
+
+        assert!(validate_web_page_url("https://panel.example.com/user").is_some());
+        assert!(validate_web_page_url("http://panel.example.com/user").is_none());
+        assert!(validate_web_page_url("javascript:alert(1)").is_none());
+        assert!(validate_web_page_url("https://127.0.0.1/admin").is_none());
+
+        let title = decode_profile_title("  Evil\u{202E}Title\r\nHere  ").unwrap();
+        assert!(!title.contains('\u{202E}'));
+        assert!(!title.contains('\r'));
+        assert_eq!(title, "EvilTitle Here");
+
+        let long_title = decode_profile_title(&"A".repeat(200)).unwrap();
+        assert_eq!(long_title.len(), 80);
+
+        let insecure_node = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@ex.example.com:443?security=tls&allowInsecure=1#Insec",
+            "G",
+        )
+        .unwrap();
+        assert!(insecure_node.skip_cert_verify);
+        assert!(insecure_node.insecure);
+    }
+
+    #[test]
+    fn atomic_config_recovers_from_backup_and_preserves_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!("astat-cfg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let mut cfg = StoredConfig::default();
+        cfg.settings.dns_preset = "quad9".to_string();
+        save_config_to_path(&cfg, &cfg_path).unwrap();
+        cfg.settings.dns_preset = "cloudflare".to_string();
+        save_config_to_path(&cfg, &cfg_path).unwrap();
+
+        // Corrupt primary config.json; loader must recover .bak ("quad9") and keep corrupt copy.
+        fs::write(&cfg_path, "{broken json").unwrap();
+        let (recovered, notice) = load_config_from_path(&cfg_path);
+        assert!(notice.is_some());
+        assert_eq!(recovered.settings.dns_preset, "quad9");
+        let has_corrupt_copy = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("config.json.corrupt-"));
+        assert!(has_corrupt_copy);
+
+        // Corrupt both primary and .bak: must NOT overwrite primary with empty default!
+        fs::write(&cfg_path, "{still broken").unwrap();
+        fs::write(config_backup_path(&cfg_path), "{bak broken").unwrap();
+        let (_, notice2) = load_config_from_path(&cfg_path);
+        assert!(notice2.is_some());
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "{still broken");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rejects_ssrf_initial_subscription_urls() {
+        let client = reqwest::Client::new();
+        for bad_url in [
+            "https://127.0.0.1/sub",
+            "https://localhost/sub",
+            "https://[::ffff:127.0.0.1]/sub",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://metadata.google.internal/sub",
+        ] {
+            let sub = Subscription {
+                id: "s-ssrf".into(),
+                name: "SSRF".into(),
+                url: bad_url.into(),
+                ..Default::default()
+            };
+            assert!(
+                fetch_subscription_nodes(&client, &sub, crate::ua::UA_PRESETS[0].user_agent, false)
+                    .await
+                    .is_err(),
+                "expected SSRF rejection for {bad_url}"
+            );
+        }
     }
 }

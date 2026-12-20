@@ -6,6 +6,10 @@ export type ConnectionState =
 
 export type ConnectionMode = "Local" | "SystemProxy" | "VpnTun";
 export type RoutingMode = "AllExceptRu" | "Global" | "OnlyRu";
+export type DnsPreset = "yandex_doh" | "cloudflare" | "quad9" | "adguard" | "custom";
+export type TunStack = "gvisor" | "system" | "mixed";
+export type ClientFingerprint = "" | "chrome" | "firefox" | "safari" | "random";
+export type UaPreset = "native" | "flclash" | "happ" | "koala" | "kabosu" | "mihomo" | "custom";
 export type BackdropPreset =
   | "SpotifyWrapped"
   | "GraphiteCore"
@@ -80,6 +84,7 @@ export interface ServerNode {
   extra_params?: Record<string, unknown> | null;
   delay_ms: number | null;
   raw_uri: string | null;
+  insecure?: boolean;
 }
 
 export interface Subscription {
@@ -96,6 +101,8 @@ export interface Subscription {
   total_bytes: number | null;
   expire_ts: number | null;
   web_page_url: string | null;
+  ua_preset?: string | null;
+  ua_custom?: string | null;
 }
 
 export interface AppSettings {
@@ -119,6 +126,18 @@ export interface AppSettings {
   seen_announcement_id: string | null;
   telegram_dpi_enabled: boolean;
   last_seen_version: string | null;
+  ua_preset: string;
+  ua_custom: string;
+  dns_preset: string;
+  custom_dns_url: string;
+  fake_ip_enabled: boolean;
+  tun_stack: string;
+  reject_insecure_tls: boolean;
+  send_device_identity: boolean;
+  client_fingerprint: string;
+  auto_fastest_enabled: boolean;
+  custom_rules: string[];
+  adblock_enabled: boolean;
 }
 
 export type PulseStage =
@@ -273,6 +292,7 @@ export type Action =
   | { SetBackdropSaturation: number }
   | { SetBackdropSpeed: number }
   | { SetBackdropAnimated: boolean }
+  | "ResetBackdropTuning"
   | { SetAutoConnect: boolean }
   | { SetStartMinimized: boolean }
   | { SetAutoStart: boolean }
@@ -280,6 +300,18 @@ export type Action =
   | { ToggleZapret: boolean }
   | { SelectZapretPreset: string }
   | { SetTelegramDpiEnabled: boolean }
+  | { SetUaMask: { preset: string; custom: string } }
+  | { SetSubscriptionUa: { id: string; preset: string | null; custom: string } }
+  | { SetDnsPreset: string }
+  | { SetCustomDnsUrl: string }
+  | { SetFakeIpEnabled: boolean }
+  | { SetTunStack: string }
+  | { SetRejectInsecureTls: boolean }
+  | { SetSendDeviceIdentity: boolean }
+  | { SetClientFingerprint: string }
+  | { SetAutoFastestEnabled: boolean }
+  | { SetCustomRules: string[] }
+  | { SetAdblockEnabled: boolean }
   | { MarkAnnouncementRead: string }
   | { MarkVersionSeen: string }
   | { RunPulseBaseline: { force_refresh: boolean } }
@@ -294,11 +326,6 @@ export interface AppMeta {
   mixedProxyPort: number;
   clashApiAddr: string;
   githubRepo: string;
-}
-
-export interface MinigameRecords {
-  block_blast_best: number;
-  snake_best: number;
 }
 
 export type Tab =
@@ -335,4 +362,36 @@ export const ROUTING_MODES: Array<{ id: RoutingMode; label: string }> = [
   { id: "AllExceptRu", label: "Всё кроме РФ" },
   { id: "Global", label: "Глобальный" },
   { id: "OnlyRu", label: "Только РФ" },
+];
+
+export const DNS_PRESETS: Array<{ id: DnsPreset; label: string; desc: string }> = [
+  { id: "yandex_doh", label: "Яндекс DoH", desc: "common.dot.dns.yandex.net" },
+  { id: "cloudflare", label: "Cloudflare DoH", desc: "1.1.1.1" },
+  { id: "quad9", label: "Quad9 DoH", desc: "dns.quad9.net" },
+  { id: "adguard", label: "AdGuard DoH", desc: "dns.adguard-dns.com" },
+  { id: "custom", label: "Свой DoH URL", desc: "https://..." },
+];
+
+export const TUN_STACKS: Array<{ id: TunStack; label: string }> = [
+  { id: "gvisor", label: "gVisor" },
+  { id: "system", label: "System" },
+  { id: "mixed", label: "Mixed" },
+];
+
+export const CLIENT_FINGERPRINTS: Array<{ id: ClientFingerprint; label: string }> = [
+  { id: "", label: "По умолчанию" },
+  { id: "chrome", label: "Chrome" },
+  { id: "firefox", label: "Firefox" },
+  { id: "safari", label: "Safari" },
+  { id: "random", label: "Случайный" },
+];
+
+export const UA_PRESETS: Array<{ id: UaPreset; label: string }> = [
+  { id: "native", label: "ASTAT (родной)" },
+  { id: "flclash", label: "FlClash" },
+  { id: "happ", label: "Happ" },
+  { id: "koala", label: "Koala Clash" },
+  { id: "kabosu", label: "Kabosu" },
+  { id: "mihomo", label: "Mihomo" },
+  { id: "custom", label: "Свой" },
 ];

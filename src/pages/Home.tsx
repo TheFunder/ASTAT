@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Action, AppSettings, AppTrafficRow, ServerNode, UiSnapshot } from "../types";
+import type { Action, AppTrafficRow, ServerNode } from "../types";
 import type { PageProps } from "./types";
 import {
+  connectionLabel,
   formatBytes,
   formatDuration,
   formatRate,
@@ -19,20 +20,6 @@ export interface HomeProps extends PageProps {
 }
 
 const SPARKLINE_LEN = 36;
-
-function connectionLabel(
-  connection: UiSnapshot["connection"],
-  mode: AppSettings["connection_mode"],
-): string {
-  if (connection === "Disconnected") return "Отключено";
-  if (connection === "Connecting") return "Подключение...";
-  if (connection === "Connected") {
-    const label =
-      mode === "VpnTun" ? "TUN Mode" : mode === "SystemProxy" ? "System proxy" : "Local";
-    return `Подключено · ${label}`;
-  }
-  return connection.Error;
-}
 
 function useSmoothNumber(target: number, rate = 8.5, paused = false): number {
   const [value, setValue] = useState(target);
@@ -91,6 +78,15 @@ export function HomePage({
   const [rippleKey, setRippleKey] = useState(0);
   const prevConnRef = useRef(snapshot.connection);
   const powerWrapRef = useRef<HTMLDivElement | null>(null);
+  const lastNonTunModeRef = useRef<"Local" | "SystemProxy">(
+    settings.connection_mode === "Local" ? "Local" : "SystemProxy",
+  );
+
+  useEffect(() => {
+    if (settings.connection_mode === "Local" || settings.connection_mode === "SystemProxy") {
+      lastNonTunModeRef.current = settings.connection_mode;
+    }
+  }, [settings.connection_mode]);
 
   const [rateHistory, setRateHistory] = useState<Array<{ d: number; u: number }>>(() =>
     Array.from({ length: SPARKLINE_LEN }, () => ({ d: 0, u: 0 })),
@@ -220,10 +216,10 @@ export function HomePage({
               className="btn btn-glass h-[28px] px-2.5 text-[11px]"
               style={{ color: "var(--warn)" }}
               onClick={() => act("RelaunchElevated")}
-              title="Для TUN Mode и Local DPI требуются права администратора"
+              title="Для системного туннеля и Local DPI требуются права администратора"
             >
               <Icon name="shield" size={12} />
-              UAC Admin
+              Права адм.
             </button>
           ) : (
             <span className="chip tabular-nums" style={{ color: "var(--text-2)" }}>
@@ -250,7 +246,7 @@ export function HomePage({
                 className="text-[12.5px] font-semibold truncate flex-1"
                 style={{ color: isErrored ? "var(--danger)" : "var(--text-2)" }}
               >
-                {connectionLabel(snapshot.connection, settings.connection_mode)}
+                {connectionLabel(snapshot.connection, settings)}
               </span>
               <span
                 className="font-mono text-[12px] tabular-nums"
@@ -420,9 +416,13 @@ export function HomePage({
               <CompactSwitchRow
                 label="TUN Mode"
                 subtitle="Системный перехват трафика"
-                tag={tunOn ? "Wintun" : "Proxy"}
+                tag={tunOn ? "Wintun" : settings.connection_mode === "Local" ? "Local" : "Proxy"}
                 on={tunOn}
-                onToggle={() => act({ SetConnectionMode: tunOn ? "SystemProxy" : "VpnTun" })}
+                onToggle={() =>
+                  act({
+                    SetConnectionMode: tunOn ? lastNonTunModeRef.current : "VpnTun",
+                  })
+                }
                 onGear={() => navigate("settings")}
               />
               <div className="divider mx-4" />
@@ -464,7 +464,7 @@ export function HomePage({
                       className="btn btn-accent min-h-[30px] px-3 text-[12px]"
                       onClick={() => act("RelaunchElevated")}
                     >
-                      Права (UAC)
+                      Права адм.
                     </button>
                   ) : null}
                   {snapshot.nodes.length > 0 ? (
@@ -578,8 +578,12 @@ export function HomePage({
                 </span>
               </div>
 
-              <div className="mt-3" onClick={() => act("TestAllDelays")}>
-                <DelayScale delay={delay} />
+              <div className="mt-3">
+                <DelayScale
+                  delay={delay}
+                  disabled={snapshot.testing_delays}
+                  onTest={() => act("TestAllDelays")}
+                />
               </div>
             </div>
 
@@ -760,7 +764,15 @@ function CompactSwitchRow({
   );
 }
 
-function DelayScale({ delay }: { delay: number | null }) {
+function DelayScale({
+  delay,
+  disabled,
+  onTest,
+}: {
+  delay: number | null;
+  disabled?: boolean;
+  onTest: () => void;
+}) {
   const segments = 16;
   const active =
     delay === null ? 0 : Math.max(1, Math.min(segments, Math.round(segments - delay / 22)));
@@ -773,7 +785,14 @@ function DelayScale({ delay }: { delay: number | null }) {
           ? "var(--warn)"
           : "var(--danger)";
   return (
-    <div className="segments" title="Нажмите для замера пинга">
+    <button
+      type="button"
+      className="segments"
+      disabled={disabled}
+      onClick={onTest}
+      aria-label={delay === null ? "Замерить задержку сервера" : `Задержка ${delay} мс — нажать для повторного замера`}
+      title={disabled ? "Выполняется замер…" : "Нажмите для замера пинга"}
+    >
       {Array.from({ length: segments }, (_, i) => (
         <span
           key={i}
@@ -785,7 +804,7 @@ function DelayScale({ delay }: { delay: number | null }) {
           }}
         />
       ))}
-    </div>
+    </button>
   );
 }
 

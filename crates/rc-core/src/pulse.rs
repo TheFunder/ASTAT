@@ -202,7 +202,10 @@ async fn measure_ping_jitter_loss(
             .send()
             .await
         {
-            Ok(resp) => resp.status().as_u16() < 500,
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                code < 500 && !matches!(code, 403 | 451)
+            }
             Err(_) => false,
         };
         if ok {
@@ -337,6 +340,10 @@ async fn measure_upload_mbps(client: &reqwest::Client) -> Option<f64> {
     None
 }
 
+fn is_http_service_reachable(code: u16) -> bool {
+    code < 500 && !matches!(code, 403 | 451)
+}
+
 async fn check_http_service(
     client: &reqwest::Client,
     id: &str,
@@ -353,14 +360,19 @@ async fn check_http_service(
     {
         Ok(resp) => {
             let code = resp.status().as_u16();
-            let reachable = code < 500;
+            let reachable = is_http_service_reachable(code);
+            let detail = match code {
+                403 => "Заблокировано (HTTP 403)".to_string(),
+                451 => "Ограничено (HTTP 451)".to_string(),
+                _ => format!("HTTP {code}"),
+            };
             ServiceCheck {
                 id: id.to_string(),
                 label: label.to_string(),
                 category: category.to_string(),
                 reachable,
                 latency_ms: reachable.then(|| start.elapsed().as_millis().max(1) as u32),
-                detail: format!("HTTP {code}"),
+                detail,
             }
         }
         Err(e) => ServiceCheck {
@@ -856,5 +868,16 @@ mod tests {
         assert!(verdict.hints.iter().any(|h| h.action_kind == "enable_smart_ru"));
         assert!(verdict.hints.iter().any(|h| h.action_kind == "enable_telegram_dpi"));
         assert!(!verdict.anonymized_report.contains("192."));
+    }
+
+    #[test]
+    fn treats_403_and_451_as_unreachable() {
+        assert!(is_http_service_reachable(200));
+        assert!(is_http_service_reachable(204));
+        assert!(is_http_service_reachable(302));
+        assert!(is_http_service_reachable(401));
+        assert!(!is_http_service_reachable(403));
+        assert!(!is_http_service_reachable(451));
+        assert!(!is_http_service_reachable(502));
     }
 }

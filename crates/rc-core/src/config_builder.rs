@@ -3,23 +3,155 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    CLASH_API_ADDR, clash_api_secret, ConnectionMode, MIXED_PROXY_PORT, Protocol, RoutingMode,
-    ServerNode,
+    AppSettings, CLASH_API_ADDR, ConnectionMode, MIXED_PROXY_PORT, Protocol, RoutingMode,
+    ServerNode, clash_api_secret,
 };
 
+pub const YANDEX_DOH_URL: &str = "https://common.dot.dns.yandex.net/dns-query";
+
+/// Validates a custom DoH URL (`https://` only, no userinfo/control chars/whitespace, valid host).
+pub fn validate_doh_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !crate::subs::is_valid_server_host(host) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Validates a user routing rule (`DOMAIN-SUFFIX`/`DOMAIN`/`IP-CIDR`/`PROCESS-NAME` -> `DIRECT`/`PROXY`/`REJECT`).
+pub fn validate_custom_rule(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    if parts.len() < 3 || parts.len() > 4 {
+        return None;
+    }
+    let kind = parts[0].to_ascii_uppercase();
+    let value = parts[1];
+    let target = parts[2].to_ascii_uppercase();
+    if !matches!(kind.as_str(), "DOMAIN-SUFFIX" | "DOMAIN" | "IP-CIDR" | "PROCESS-NAME") {
+        return None;
+    }
+    if !matches!(target.as_str(), "DIRECT" | "PROXY" | "REJECT") {
+        return None;
+    }
+    if value.is_empty() || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let extra = if parts.len() == 4 {
+        if kind == "IP-CIDR" && parts[3].eq_ignore_ascii_case("no-resolve") {
+            ",no-resolve"
+        } else {
+            return None;
+        }
+    } else {
+        ""
+    };
+    match kind.as_str() {
+        "DOMAIN-SUFFIX" | "DOMAIN" => {
+            if !value.contains('.')
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            {
+                return None;
+            }
+        }
+        "IP-CIDR" => {
+            let (addr_s, prefix_s) = value.split_once('/')?;
+            let ip: std::net::IpAddr = addr_s.parse().ok()?;
+            let prefix: u8 = prefix_s.parse().ok()?;
+            let max_prefix = if ip.is_ipv4() { 32 } else { 128 };
+            if prefix > max_prefix {
+                return None;
+            }
+        }
+        "PROCESS-NAME" => {
+            if value.contains('/') || value.contains('\\') || value.contains("..") {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(format!("{kind},{value},{target}{extra}"))
+}
+
+fn resolve_dns_nameservers(settings: &AppSettings) -> Vec<&'static str> {
+    match settings.dns_preset.as_str() {
+        "cloudflare" => vec!["https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query"],
+        "quad9" => vec!["https://dns.quad9.net/dns-query", "https://9.9.9.9/dns-query"],
+        "adguard" => vec![
+            "https://dns.adguard-dns.com/dns-query",
+            "https://94.140.14.14/dns-query",
+        ],
+        _ => vec![YANDEX_DOH_URL, "https://1.1.1.1/dns-query"],
+    }
+}
+
+pub fn normalize_tun_stack(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "system" => "system",
+        "mixed" => "mixed",
+        _ => "gvisor",
+    }
+}
+
+pub fn normalize_client_fingerprint(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "chrome" => Some("chrome"),
+        "firefox" => Some("firefox"),
+        "safari" => Some("safari"),
+        "random" => Some("random"),
+        _ => None,
+    }
+}
+
 /// Generates a clean, hardened Citrus (`getmikan/Citrus` / mihomo JSON schema) configuration
-/// containing all available nodes in `PROXY` (selected node first) for hot-switching and API delay probes.
-/// Returns `(config_json, node_id_to_citrus_proxy_name)`.
+/// using default settings (kept for backwards compatibility and unit tests).
 pub fn build_citrus_config(
     selected: &ServerNode,
     all_nodes: &[ServerNode],
     mode: ConnectionMode,
     routing: RoutingMode,
 ) -> (Value, HashMap<String, String>) {
+    let settings = AppSettings {
+        connection_mode: mode,
+        routing_mode: routing,
+        ..Default::default()
+    };
+    build_citrus_config_with_settings(selected, all_nodes, &settings)
+}
+
+/// Generates a clean, hardened Citrus (`getmikan/Citrus` / mihomo JSON schema) configuration
+/// honoring all user security, DNS, TUN, fingerprint, adblock, auto-fastest, and custom rules settings.
+/// Returns `(config_json, node_id_to_citrus_proxy_name)`.
+pub fn build_citrus_config_with_settings(
+    selected: &ServerNode,
+    all_nodes: &[ServerNode],
+    settings: &AppSettings,
+) -> (Value, HashMap<String, String>) {
+    let mode = settings.connection_mode;
+    let routing = settings.routing_mode;
+    let reject_insecure = settings.reject_insecure_tls;
+
     let mut proxies_json = Vec::new();
     let mut proxy_names = Vec::new();
     let mut used_names_lower: HashSet<String> = [
         "proxy",
+        "auto",
         "direct",
         "reject",
         "reject-drop",
@@ -45,11 +177,17 @@ pub fn build_citrus_config(
         if id_to_name.contains_key(&node.id) {
             continue;
         }
+        if reject_insecure && (node.skip_cert_verify || node.insecure) {
+            continue;
+        }
         if node.raw_proxy_config.as_ref().is_some_and(|v| {
             v.get("type")
                 .and_then(Value::as_str)
-                .is_some_and(|t| t.eq_ignore_ascii_case("vmess"))
+                .is_some_and(|t| t.eq_ignore_ascii_case("vmess") || t.eq_ignore_ascii_case("direct") || t.eq_ignore_ascii_case("reject"))
         }) {
+            continue;
+        }
+        if !crate::subs::is_valid_server_host(&node.server) {
             continue;
         }
         let base_name = if node.name.trim().is_empty() {
@@ -63,20 +201,33 @@ pub fn build_citrus_config(
             candidate = format!("{base_name} #{suffix}");
             suffix += 1;
         }
-        proxies_json.push(node_to_citrus_proxy_named(node, &candidate));
+        proxies_json.push(node_to_citrus_proxy_named_opts(node, &candidate, reject_insecure));
         proxy_names.push(candidate.clone());
         id_to_name.insert(node.id.clone(), candidate);
     }
 
     let tun_enable = mode == ConnectionMode::VpnTun;
 
-    let rules = &mut vec![
+    let mut rules = vec![
         Value::String("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".to_string()),
         Value::String("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".to_string()),
+        Value::String("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve".to_string()),
+        Value::String("IP-CIDR,169.254.0.0/16,DIRECT,no-resolve".to_string()),
         Value::String("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve".to_string()),
         Value::String("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_string()),
+        Value::String("IP-CIDR,224.0.0.0/4,DIRECT,no-resolve".to_string()),
         Value::String("IP-CIDR6,::/0,REJECT,no-resolve".to_string()),
     ];
+
+    for raw_rule in &settings.custom_rules {
+        if let Some(valid) = validate_custom_rule(raw_rule) {
+            rules.push(Value::String(valid));
+        }
+    }
+
+    if settings.adblock_enabled {
+        rules.push(Value::String("GEOSITE,category-ads-all,REJECT".to_string()));
+    }
 
     match routing {
         RoutingMode::AllExceptRu => {
@@ -100,19 +251,63 @@ pub fn build_citrus_config(
     if routing == RoutingMode::AllExceptRu {
         nameserver_policy.insert(
             "geosite:category-ru".to_string(),
-            json!(["77.88.8.8", "77.88.8.1"]),
+            json!([YANDEX_DOH_URL]),
         );
     }
 
-    let cfg = json!({
+    let nameservers: Vec<String> = if settings.dns_preset == "custom" {
+        if let Some(custom) = validate_doh_url(&settings.custom_dns_url) {
+            vec![custom, "https://1.1.1.1/dns-query".to_string()]
+        } else {
+            resolve_dns_nameservers(settings)
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        }
+    } else {
+        resolve_dns_nameservers(settings)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    };
+
+    let enhanced_mode = if settings.fake_ip_enabled {
+        "fake-ip"
+    } else {
+        "redir-host"
+    };
+    let tun_stack = normalize_tun_stack(&settings.tun_stack);
+
+    let mut proxy_groups = Vec::new();
+    let mut select_proxies = proxy_names.clone();
+    if settings.auto_fastest_enabled && !proxy_names.is_empty() {
+        proxy_groups.push(json!({
+            "name": "AUTO",
+            "type": "url-test",
+            "url": "https://cp.cloudflare.com/generate_204",
+            "interval": 300,
+            "tolerance": 50,
+            "proxies": proxy_names
+        }));
+        select_proxies.insert(0, "AUTO".to_string());
+    }
+    proxy_groups.push(json!({
+        "name": "PROXY",
+        "type": "select",
+        "proxies": select_proxies
+    }));
+
+    let mut cfg = json!({
         "mixed-port": MIXED_PROXY_PORT,
         "allow-lan": false,
         "mode": "rule",
         "log-level": if cfg!(debug_assertions) { "info" } else { "warning" },
         "ipv6": false,
+        "unified-delay": true,
         "external-controller": CLASH_API_ADDR,
         "secret": clash_api_secret(),
         "geodata-mode": true,
+        "geodata-loader": "memconservative",
         "geo-auto-update": false,
         "find-process-mode": "always",
         "profile": {
@@ -121,6 +316,7 @@ pub fn build_citrus_config(
         },
         "sniffer": {
             "enable": true,
+            "force-dns-mapping": true,
             "parse-pure-ip": true,
             "override-destination": true,
             "sniff": {
@@ -134,7 +330,7 @@ pub fn build_citrus_config(
             "listen": "127.0.0.1:1053",
             "ipv6": false,
             "respect-rules": true,
-            "enhanced-mode": "fake-ip",
+            "enhanced-mode": enhanced_mode,
             "fake-ip-range": "198.18.0.1/16",
             "fake-ip-filter-mode": "blacklist",
             "fake-ip-filter": [
@@ -152,40 +348,45 @@ pub fn build_citrus_config(
                 "tls://1.1.1.1:853"
             ],
             "default-nameserver": [
-                "1.1.1.1",
-                "9.9.9.9"
+                "https://1.1.1.1/dns-query",
+                "https://9.9.9.9/dns-query"
             ],
-            "nameserver": [
-                "https://dns.quad9.net/dns-query",
-                "https://1.1.1.1/dns-query"
-            ],
+            "nameserver": nameservers,
             "nameserver-policy": nameserver_policy
         },
         "tun": {
             "enable": tun_enable,
             "device": "ASTAT",
-            "stack": "gvisor",
+            "stack": tun_stack,
             "inet6-address": [
                 "fdfe:dcba:9876::1/126"
             ],
             "auto-route": true,
             "auto-detect-interface": true,
             "strict-route": true,
+            "route-exclude-address": [
+                "10.0.0.0/8",
+                "100.64.0.0/10",
+                "169.254.0.0/16",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "224.0.0.0/4"
+            ],
             "dns-hijack": [
                 "any:53",
                 "tcp://any:53"
             ]
         },
         "proxies": proxies_json,
-        "proxy-groups": [
-            {
-                "name": "PROXY",
-                "type": "select",
-                "proxies": proxy_names
-            }
-        ],
+        "proxy-groups": proxy_groups,
         "rules": rules
     });
+
+    if let Some(fp) = normalize_client_fingerprint(&settings.client_fingerprint) {
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert("global-client-fingerprint".to_string(), json!(fp));
+        }
+    }
 
     (cfg, id_to_name)
 }
@@ -259,16 +460,79 @@ fn is_allowed_raw_proxy_key(key: &str) -> bool {
     )
 }
 
+fn sanitize_raw_json_value(v: &Value, depth: usize) -> Option<Value> {
+    if depth > 6 {
+        return None;
+    }
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => Some(v.clone()),
+        Value::String(s) => {
+            if s.len() > 4096 || s.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+                None
+            } else {
+                Some(Value::String(s.clone()))
+            }
+        }
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len().min(64));
+            for item in arr.iter().take(64) {
+                if let Some(clean) = sanitize_raw_json_value(item, depth + 1) {
+                    out.push(clean);
+                }
+            }
+            Some(Value::Array(out))
+        }
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, val) in map.iter().take(64) {
+                if k.chars().any(|c| c.is_control()) {
+                    continue;
+                }
+                if let Some(clean) = sanitize_raw_json_value(val, depth + 1) {
+                    out.insert(k.clone(), clean);
+                }
+            }
+            Some(Value::Object(out))
+        }
+    }
+}
+
 pub fn node_to_citrus_proxy(node: &ServerNode) -> Value {
     node_to_citrus_proxy_named(node, &node.name)
 }
 
 pub fn node_to_citrus_proxy_named(node: &ServerNode, unique_name: &str) -> Value {
+    node_to_citrus_proxy_named_opts(node, unique_name, false)
+}
+
+pub fn node_to_citrus_proxy_named_opts(
+    node: &ServerNode,
+    unique_name: &str,
+    reject_insecure_tls: bool,
+) -> Value {
     if let Some(Value::Object(raw_map)) = &node.raw_proxy_config {
         let mut cloned = Map::new();
         for (k, v) in raw_map {
-            if is_allowed_raw_proxy_key(k) {
-                cloned.insert(k.clone(), v.clone());
+            if !is_allowed_raw_proxy_key(k) {
+                continue;
+            }
+            if reject_insecure_tls && k == "skip-cert-verify" {
+                continue;
+            }
+            if k == "server" {
+                if !v.as_str().is_some_and(crate::subs::is_valid_server_host) {
+                    cloned.insert(k.clone(), json!(node.server));
+                    continue;
+                }
+            }
+            if k == "port" {
+                if !v.as_u64().is_some_and(|p| p > 0 && p <= 65535) {
+                    cloned.insert(k.clone(), json!(node.port));
+                    continue;
+                }
+            }
+            if let Some(clean) = sanitize_raw_json_value(v, 0) {
+                cloned.insert(k.clone(), clean);
             }
         }
         cloned.insert("name".into(), json!(unique_name));
@@ -277,6 +541,8 @@ pub fn node_to_citrus_proxy_named(node: &ServerNode, unique_name: &str) -> Value
         }
         return Value::Object(cloned);
     }
+
+    let allow_skip = node.skip_cert_verify && !reject_insecure_tls;
 
     let mut m = Map::new();
     m.insert("name".into(), json!(unique_name));
@@ -315,7 +581,7 @@ pub fn node_to_citrus_proxy_named(node: &ServerNode, unique_name: &str) -> Value
             if !node.alpn.is_empty() {
                 m.insert("alpn".into(), json!(node.alpn));
             }
-            if node.skip_cert_verify {
+            if allow_skip {
                 m.insert("skip-cert-verify".into(), json!(true));
             }
             if let Some(pin) = &node.pin_sha256 {
@@ -335,7 +601,7 @@ pub fn node_to_citrus_proxy_named(node: &ServerNode, unique_name: &str) -> Value
             if let Some(fp) = &node.fingerprint {
                 m.insert("client-fingerprint".into(), json!(fp));
             }
-            if node.skip_cert_verify {
+            if allow_skip {
                 m.insert("skip-cert-verify".into(), json!(true));
             }
             if !node.alpn.is_empty() {
@@ -394,7 +660,7 @@ pub fn node_to_citrus_proxy_named(node: &ServerNode, unique_name: &str) -> Value
             if let Some(fp) = &node.fingerprint {
                 m.insert("client-fingerprint".into(), json!(fp));
             }
-            if node.skip_cert_verify {
+            if allow_skip {
                 m.insert("skip-cert-verify".into(), json!(true));
             }
             if !node.alpn.is_empty() {
@@ -442,7 +708,7 @@ pub fn node_to_citrus_proxy_named(node: &ServerNode, unique_name: &str) -> Value
             if !node.alpn.is_empty() {
                 m.insert("alpn".into(), json!(node.alpn));
             }
-            if node.skip_cert_verify {
+            if allow_skip {
                 m.insert("skip-cert-verify".into(), json!(true));
             }
             m.insert("congestion-controller".into(), json!("bbr"));
@@ -470,7 +736,7 @@ pub fn node_to_citrus_proxy_named(node: &ServerNode, unique_name: &str) -> Value
             if let Some(fp) = &node.fingerprint {
                 m.insert("client-fingerprint".into(), json!(fp));
             }
-            if node.skip_cert_verify {
+            if allow_skip {
                 m.insert("skip-cert-verify".into(), json!(true));
             }
             if !node.alpn.is_empty() {
@@ -488,7 +754,7 @@ pub fn node_to_citrus_proxy_named(node: &ServerNode, unique_name: &str) -> Value
             if node.tls {
                 m.insert("tls".into(), json!(true));
             }
-            if node.skip_cert_verify {
+            if allow_skip {
                 m.insert("skip-cert-verify".into(), json!(true));
             }
         }
@@ -506,7 +772,7 @@ pub fn node_to_citrus_proxy_named(node: &ServerNode, unique_name: &str) -> Value
             if let Some(sni) = &node.sni {
                 m.insert("sni".into(), json!(sni));
             }
-            if node.skip_cert_verify {
+            if allow_skip {
                 m.insert("skip-cert-verify".into(), json!(true));
             }
         }
@@ -514,8 +780,13 @@ pub fn node_to_citrus_proxy_named(node: &ServerNode, unique_name: &str) -> Value
 
     if let Some(extra) = &node.extra_params {
         for (k, v) in extra {
-            if is_allowed_raw_proxy_key(k) && !m.contains_key(k) {
-                m.insert(k.clone(), v.clone());
+            if is_allowed_raw_proxy_key(k)
+                && !(reject_insecure_tls && k == "skip-cert-verify")
+                && !m.contains_key(k)
+            {
+                if let Some(clean) = sanitize_raw_json_value(v, 0) {
+                    m.insert(k.clone(), clean);
+                }
             }
         }
     }
@@ -636,5 +907,80 @@ mod tests {
 
         let (cfg_ru, _) = build_citrus_config(&p1, std::slice::from_ref(&p1), ConnectionMode::VpnTun, RoutingMode::OnlyRu);
         assert!(cfg_ru["dns"]["nameserver-policy"].get("geosite:category-ru").is_none());
+    }
+
+    #[test]
+    fn honors_v340_dns_tun_fingerprint_adblock_auto_rules_and_reject_insecure() {
+        let safe = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@safe.example.com:443?security=tls&sni=safe.example.com#Safe",
+            "G",
+        )
+        .unwrap();
+        let insecure = parse_uri(
+            "trojan://pw@bad.example.com:443?sni=bad.example.com&allowInsecure=1#Bad",
+            "G",
+        )
+        .unwrap();
+        assert!(insecure.insecure);
+
+        let settings = AppSettings {
+            connection_mode: ConnectionMode::VpnTun,
+            routing_mode: RoutingMode::AllExceptRu,
+            dns_preset: "custom".to_string(),
+            custom_dns_url: "https://dns.example.org/dns-query".to_string(),
+            fake_ip_enabled: false,
+            tun_stack: "mixed".to_string(),
+            reject_insecure_tls: true,
+            client_fingerprint: "firefox".to_string(),
+            auto_fastest_enabled: true,
+            adblock_enabled: true,
+            custom_rules: vec![
+                "domain-suffix,example.com,direct".to_string(),
+                "IP-CIDR,198.51.100.0/24,PROXY,no-resolve".to_string(),
+                "INVALID,bad.com,REJECT".to_string(),
+                "DOMAIN,evil\r\n.com,DIRECT".to_string(),
+            ],
+            ..Default::default()
+        };
+
+        let (cfg, _) = build_citrus_config_with_settings(&safe, &[safe.clone(), insecure], &settings);
+        assert_eq!(cfg["unified-delay"], true);
+        assert_eq!(cfg["geodata-loader"], "memconservative");
+        assert_eq!(cfg["global-client-fingerprint"], "firefox");
+        assert_eq!(cfg["dns"]["enhanced-mode"], "redir-host");
+        assert_eq!(cfg["dns"]["nameserver"][0], "https://dns.example.org/dns-query");
+        assert_eq!(cfg["dns"]["default-nameserver"][0], "https://1.1.1.1/dns-query");
+        assert_eq!(cfg["dns"]["nameserver-policy"]["geosite:category-ru"], json!([YANDEX_DOH_URL]));
+        assert_eq!(cfg["tun"]["stack"], "mixed");
+        assert_eq!(cfg["tun"]["strict-route"], true);
+        assert_eq!(cfg["proxies"].as_array().unwrap().len(), 1);
+        let groups = cfg["proxy-groups"].as_array().unwrap();
+        assert_eq!(groups[0]["name"], "AUTO");
+        assert_eq!(groups[0]["type"], "url-test");
+        assert_eq!(groups[1]["proxies"][0], "AUTO");
+        let rules = cfg["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r == "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"));
+        assert!(rules.iter().any(|r| r == "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"));
+        assert!(rules.iter().any(|r| r == "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve"));
+        assert!(rules.iter().any(|r| r == "DOMAIN-SUFFIX,example.com,DIRECT"));
+        assert!(rules.iter().any(|r| r == "IP-CIDR,198.51.100.0/24,PROXY,no-resolve"));
+        assert!(rules.iter().any(|r| r == "GEOSITE,category-ads-all,REJECT"));
+        assert!(!rules.iter().any(|r| r.as_str().unwrap_or("").contains("INVALID")));
+    }
+
+    #[test]
+    fn validates_doh_urls_and_custom_rules() {
+        assert!(validate_doh_url("https://dns.quad9.net/dns-query").is_some());
+        assert!(validate_doh_url("http://1.1.1.1/dns-query").is_none());
+        assert!(validate_doh_url("https://127.0.0.1/dns-query").is_none());
+        assert!(validate_doh_url("https://user:pw@dns.example.com/q").is_none());
+
+        assert_eq!(
+            validate_custom_rule("process-name,Telegram.exe,proxy"),
+            Some("PROCESS-NAME,Telegram.exe,PROXY".to_string())
+        );
+        assert!(validate_custom_rule("IP-CIDR,999.0.0.1/24,DIRECT").is_none());
+        assert!(validate_custom_rule("DOMAIN,example.com,ALLOW").is_none());
+        assert!(validate_custom_rule("PROCESS-NAME,..\\evil.exe,DIRECT").is_none());
     }
 }

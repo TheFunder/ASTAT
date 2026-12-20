@@ -316,13 +316,60 @@ pub async fn graceful_disable_tun(client: &reqwest::Client, api_addr: &str) {
     close_citrus_connections(client, api_addr).await;
 }
 
-fn is_allowed_release_asset_url(url: &str) -> bool {
-    if url.contains("..") {
+const ALLOWED_UPDATE_API_REDIRECT_HOSTS: &[&str] = &["api.github.com"];
+const ALLOWED_UPDATE_DOWNLOAD_REDIRECT_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+fn is_allowed_update_redirect_url(url: &url::Url, allowed_hosts: &[&str]) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.host_str().is_some_and(|h| {
+            let lower = h.to_ascii_lowercase();
+            allowed_hosts.iter().any(|&ok| lower == ok)
+        })
+}
+
+fn build_update_http_client(allowed_hosts: &'static [&'static str]) -> Result<reqwest::Client, String> {
+    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many update redirects");
+        }
+        if is_allowed_update_redirect_url(attempt.url(), allowed_hosts) {
+            attempt.follow()
+        } else {
+            attempt.error("blocked redirect to untrusted host")
+        }
+    });
+    reqwest::Client::builder()
+        .redirect(redirect)
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|e| format!("Не удалось инициализировать HTTP-клиент обновлений: {e}"))
+}
+
+fn is_allowed_release_asset_url(raw: &str) -> bool {
+    if raw.contains("..") {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("github.com")
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         return false;
     }
     [GITHUB_REPO, LEGACY_GITHUB_REPO]
         .iter()
-        .any(|repo| url.starts_with(&format!("https://github.com/{repo}/releases/download/")))
+        .any(|repo| raw.starts_with(&format!("https://github.com/{repo}/releases/download/")))
 }
 
 fn parse_sha256_digest(raw: Option<&str>) -> Option<String> {
@@ -342,6 +389,37 @@ fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+pub(crate) fn verify_pe_and_sha256_sync(path: &std::path::Path) -> Result<String, std::io::Error> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut first = true;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if first {
+            if n < 2 || &buf[..2] != b"MZ" {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid PE header",
+                ));
+            }
+            first = false;
+        }
+        hasher.update(&buf[..n]);
+    }
+    if first {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "empty installer file",
+        ));
+    }
+    Ok(sha256_hex(&hasher.finalize()))
 }
 
 async fn file_sha256_hex(path: &std::path::Path) -> Result<String, std::io::Error> {
@@ -408,7 +486,8 @@ struct GhAsset {
 
 /// Checks GitHub Releases (`TheFunder/RemontyashConnect`) for a newer version,
 /// returning clean localized status errors instead of raw HTTP/TLS error dumps.
-pub async fn check_github_updates(client: &reqwest::Client) -> Result<UpdateInfo, String> {
+pub async fn check_github_updates(_client: &reqwest::Client) -> Result<UpdateInfo, String> {
+    let client = build_update_http_client(ALLOWED_UPDATE_API_REDIRECT_HOSTS)?;
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
     let resp = client
         .get(&url)
@@ -467,7 +546,7 @@ pub async fn check_github_updates(client: &reqwest::Client) -> Result<UpdateInfo
     })
 }
 
-fn parse_semver(tag: &str) -> (u32, u32, u32) {
+pub fn parse_semver(tag: &str) -> (u32, u32, u32) {
     let clean = tag.trim().trim_start_matches('v');
     let mut parts = clean.split('.').map(|p| {
         p.chars()
@@ -485,9 +564,9 @@ fn parse_semver(tag: &str) -> (u32, u32, u32) {
 
 /// Streams a release installer `.exe` to `%APPDATA%\RemontyashConnect\runtime\updates\`,
 /// reporting `(downloaded_bytes, total_bytes)` progress, validating the PE header (`MZ`),
-/// and verifying SHA-256 `digest` when provided by GitHub Releases.
+/// enforcing `tag > APP_VERSION`, restricting redirect hosts, and fail-closed verifying SHA-256 `digest`.
 pub async fn download_update_installer<F>(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     tag: &str,
     url: &str,
     expected_sha256: Option<&str>,
@@ -496,9 +575,17 @@ pub async fn download_update_installer<F>(
 where
     F: FnMut(u64, u64),
 {
+    if parse_semver(tag) <= parse_semver(APP_VERSION) {
+        return Err("Загрузка устаревшей или текущей версии заблокирована.".to_string());
+    }
     if !is_allowed_release_asset_url(url) {
         return Err("Недопустимый источник загрузки установщика обновления.".to_string());
     }
+    let expected = expected_sha256
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| "В релизе отсутствует обязательная контрольная сумма SHA-256.".to_string())?;
+    let client = build_update_http_client(ALLOWED_UPDATE_DOWNLOAD_REDIRECT_HOSTS)?;
 
     let updates_dir = paths::runtime_dir().join("updates");
     tokio::fs::create_dir_all(&updates_dir)
@@ -512,7 +599,7 @@ where
     let final_path = updates_dir.join(format!("ASTAT-{safe_tag}-Setup.exe"));
     let part_path = updates_dir.join(format!("ASTAT-{safe_tag}-Setup.exe.part"));
 
-    // Reuse cached verified download if already downloaded for this tag
+    // Reuse cached verified download if already downloaded for this tag and SHA-256 matches
     if let Ok(meta) = tokio::fs::metadata(&final_path).await {
         if meta.len() > 1_000_000 {
             let mut hdr_ok = false;
@@ -522,12 +609,9 @@ where
                 hdr_ok = f.read_exact(&mut hdr).await.is_ok() && &hdr == b"MZ";
             }
             if hdr_ok {
-                let sha_ok = match expected_sha256 {
-                    Some(exp) => file_sha256_hex(&final_path)
-                        .await
-                        .is_ok_and(|actual| actual.eq_ignore_ascii_case(exp)),
-                    None => true,
-                };
+                let sha_ok = file_sha256_hex(&final_path)
+                    .await
+                    .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected));
                 if sha_ok {
                     on_progress(meta.len(), meta.len());
                     return Ok(final_path);
@@ -598,12 +682,10 @@ where
         return Err("Скачанный файл обновления повреждён или неполный.".to_string());
     }
 
-    if let Some(expected) = expected_sha256 {
-        let actual = sha256_hex(&hasher.finalize());
-        if !actual.eq_ignore_ascii_case(expected) {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err("Контрольная сумма SHA-256 установщика не совпадает.".to_string());
-        }
+    let actual = sha256_hex(&hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected) {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err("Контрольная сумма SHA-256 установщика не совпадает.".to_string());
     }
 
     let _ = tokio::fs::remove_file(&final_path).await;
@@ -729,5 +811,54 @@ mod tests {
             ))
         );
         assert_eq!(parse_sha256_digest(Some("sha256:short")), None);
+    }
+
+    #[tokio::test]
+    async fn updater_rejects_missing_digest_downgrade_and_bad_redirects() {
+        let client = reqwest::Client::new();
+        let res_no_sha = download_update_installer(
+            &client,
+            "v9.9.9",
+            "https://github.com/TheFunder/ASTAT/releases/download/v9.9.9/ASTAT-9.9.9-Setup-windows-x64.exe",
+            None,
+            |_, _| {},
+        )
+        .await;
+        assert!(res_no_sha.is_err());
+
+        let res_downgrade = download_update_installer(
+            &client,
+            "v1.0.0",
+            "https://github.com/TheFunder/ASTAT/releases/download/v1.0.0/ASTAT-1.0.0-Setup-windows-x64.exe",
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            |_, _| {},
+        )
+        .await;
+        assert!(res_downgrade.is_err());
+
+        assert!(is_allowed_update_redirect_url(
+            &url::Url::parse("https://api.github.com/repositories/123/releases/latest").unwrap(),
+            ALLOWED_UPDATE_API_REDIRECT_HOSTS,
+        ));
+        assert!(!is_allowed_update_redirect_url(
+            &url::Url::parse("https://api.github.com/evil").unwrap(),
+            ALLOWED_UPDATE_DOWNLOAD_REDIRECT_HOSTS,
+        ));
+        assert!(is_allowed_update_redirect_url(
+            &url::Url::parse("https://objects.githubusercontent.com/abc").unwrap(),
+            ALLOWED_UPDATE_DOWNLOAD_REDIRECT_HOSTS,
+        ));
+        assert!(is_allowed_update_redirect_url(
+            &url::Url::parse("https://release-assets.githubusercontent.com/abc").unwrap(),
+            ALLOWED_UPDATE_DOWNLOAD_REDIRECT_HOSTS,
+        ));
+        assert!(!is_allowed_update_redirect_url(
+            &url::Url::parse("http://objects.githubusercontent.com/abc").unwrap(),
+            ALLOWED_UPDATE_DOWNLOAD_REDIRECT_HOSTS,
+        ));
+        assert!(!is_allowed_update_redirect_url(
+            &url::Url::parse("https://evil.example.com/setup.exe").unwrap(),
+            ALLOWED_UPDATE_DOWNLOAD_REDIRECT_HOSTS,
+        ));
     }
 }
