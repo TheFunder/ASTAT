@@ -317,13 +317,16 @@ function NetworkBasicCard({
         />
       </FieldRow>
 
-      <FieldRow title="Правила маршрутизации">
-        <PillSwitch
-          options={ROUTING_MODES.map((mode) => ({ value: mode.id, label: mode.label }))}
-          value={settings.routing_mode}
-          onChange={(next) => act({ SetRoutingMode: next })}
-        />
-      </FieldRow>
+      <div className="flex flex-col gap-2 py-1">
+        <div className="text-[13px] font-semibold text-t1">Правила маршрутизации</div>
+        <div className="flex flex-wrap">
+          <PillSwitch
+            options={ROUTING_MODES.map((mode) => ({ value: mode.id, label: mode.label }))}
+            value={settings.routing_mode}
+            onChange={(next) => act({ SetRoutingMode: next })}
+          />
+        </div>
+      </div>
 
       <SwitchRow
         title="Авто-выбор быстрого сервера"

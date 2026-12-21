@@ -358,11 +358,12 @@ export function HomePage({
 
                 <button
                   type="button"
-                  className="btn btn-glass h-[36px] px-3 text-[12px] shrink-0"
-                  title="Автоматически подобрать более стабильный сервер или TCP-резерв"
+                  className="btn btn-glass w-[38px] h-[38px] p-0 shrink-0"
+                  title="Не грузит? Автоматически подобрать более стабильный сервер или TCP-резерв"
+                  aria-label="Не грузит?"
                   onClick={() => act("RunAutoFix")}
                 >
-                  Не грузит?
+                  <Icon name="shield" size={16} />
                 </button>
 
                 <button
