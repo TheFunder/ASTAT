@@ -232,7 +232,7 @@ export function HomePage({
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3 flex-[1.08] min-h-[248px]">
           {/* Left Hero Connection Panel */}
           <div
-            className={`glass glass-reactive liquid-lens hero-rim md:col-span-7 relative overflow-hidden flex flex-col justify-between ${isConnected ? "connected" : ""}`}
+            className={`glass glass-reactive hero-rim md:col-span-7 relative overflow-hidden flex flex-col justify-between ${isConnected ? "connected" : ""}`}
             style={{ borderRadius: 24, padding: 18 }}
           >
 

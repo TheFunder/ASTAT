@@ -298,7 +298,7 @@ export function CommandPalette({
       }}
     >
       <div
-        className="command-palette glass-reactive liquid-lens"
+        className="command-palette glass-reactive"
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div

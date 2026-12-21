@@ -2549,7 +2549,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rc-core"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2636,7 +2636,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "remontyash-relay"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "parking_lot",
  "rc-core",

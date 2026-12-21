@@ -22,7 +22,6 @@ import {
   runViewTransition,
   type EffectiveQuality,
 } from "./lib/perf";
-import { useGlassPointer } from "./lib/useGlassPointer";
 import { Sidebar } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
 import { CommandPalette } from "./components/CommandPalette";
@@ -175,7 +174,6 @@ export default function App() {
     snapshot?.settings.graphics_quality,
     detectedQuality,
   );
-  useGlassPointer(effectiveQuality !== "lite" && !paused);
 
   useEffect(() => {
     let alive = true;
@@ -454,16 +452,6 @@ export default function App() {
 
   return (
     <div className="app-root" onPointerDown={handleRootPointerDown}>
-      {/* Localized Liquid Glass 2.0 SVG lens refraction filter (used strictly on dock, hero & palette) */}
-      <svg width="0" height="0" style={{ position: "absolute", pointerEvents: "none" }} aria-hidden="true">
-        <defs>
-          <filter id="astat-liquid-lens" x="-2%" y="-2%" width="104%" height="104%">
-            <feTurbulence type="fractalNoise" baseFrequency="0.015 0.025" numOctaves="2" seed="7" result="noise" />
-            <feDisplacementMap in="SourceGraphic" in2="noise" scale="2.2" xChannelSelector="R" yChannelSelector="G" />
-          </filter>
-        </defs>
-      </svg>
-
       {!paused ? (
         <GlassBackdrop
           dark={settings.dark_mode}

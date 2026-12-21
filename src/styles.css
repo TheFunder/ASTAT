@@ -1767,52 +1767,28 @@ html.theme-morphing .card-title {
   white-space: nowrap;
 }
 
-/* ===== Liquid Glass 2.0 (v4.0 Apex) ===== */
+/* ===== Liquid Glass 2.0 (v4.0.1 — crisp, zero DOM warping, zero glare over text) ===== */
 
 .glass-reactive {
   position: relative;
+  transition: border-color 180ms ease, box-shadow 180ms ease;
 }
 
-.glass-reactive::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  pointer-events: none;
-  z-index: 2;
-  opacity: var(--lg-active, 0);
-  transition: opacity 260ms ease;
-  background: radial-gradient(
-    280px circle at var(--mx, 50%) var(--my, 50%),
-    color-mix(in srgb, #ffffff 15%, var(--accent) 8%) 0%,
-    rgba(255, 255, 255, 0.04) 34%,
-    transparent 68%
-  );
-  mix-blend-mode: screen;
+.glass-reactive:hover {
+  box-shadow:
+    var(--glass-shadow),
+    0 0 0 1px color-mix(in srgb, rgba(255, 255, 255, 0.22) 55%, var(--accent) 18%);
 }
 
-:root[data-theme="light"] .glass-reactive::after {
-  background: radial-gradient(
-    260px circle at var(--mx, 50%) var(--my, 50%),
-    rgba(255, 255, 255, 0.56) 0%,
-    color-mix(in srgb, var(--accent) 10%, transparent) 38%,
-    transparent 70%
-  );
-  mix-blend-mode: soft-light;
-}
-
-/* Subtle localized SVG refraction strictly on dock, hero, and Ctrl+K palette on HIGH tier */
-:root[data-quality="high"] .liquid-lens {
-  filter: url(#astat-liquid-lens);
+:root[data-theme="light"] .glass-reactive:hover {
+  box-shadow:
+    var(--glass-shadow),
+    0 0 0 1px color-mix(in srgb, rgba(15, 23, 42, 0.14) 70%, var(--accent) 22%);
 }
 
 :root[data-quality="lite"] .glass {
   backdrop-filter: blur(8px) saturate(120%);
   -webkit-backdrop-filter: blur(8px) saturate(120%);
-}
-
-:root[data-quality="lite"] .glass-reactive::after {
-  display: none !important;
 }
 
 :root[data-quality="lite"] .breath-ring,
@@ -1894,8 +1870,5 @@ html.theme-morphing .card-title {
   ::view-transition-old(root),
   ::view-transition-new(root) {
     animation-duration: 1ms;
-  }
-  .glass-reactive::after {
-    display: none;
   }
 }

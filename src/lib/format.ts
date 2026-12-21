@@ -1,6 +1,6 @@
 import type { AppSettings, ConnectionState } from "../types";
 
-export const APP_VERSION = "4.0.0";
+export const APP_VERSION = "4.0.1";
 
 export function isPrivateOrLoopbackHost(rawHost: string): boolean {
   const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");

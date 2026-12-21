@@ -30,7 +30,7 @@ export function Sidebar({
     ("Downloading" in updateState || "Downloaded" in updateState);
 
   return (
-    <aside className="sidebar glass glass-reactive liquid-lens">
+    <aside className="sidebar glass glass-reactive">
       <Tooltip tip="ASTAT" placement="right">
         <button
           type="button"
