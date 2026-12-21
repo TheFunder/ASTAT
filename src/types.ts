@@ -10,6 +10,42 @@ export type DnsPreset = "yandex_doh" | "cloudflare" | "quad9" | "adguard" | "cus
 export type TunStack = "gvisor" | "system" | "mixed";
 export type ClientFingerprint = "" | "chrome" | "firefox" | "safari" | "random";
 export type UaPreset = "native" | "flclash" | "happ" | "koala" | "kabosu" | "mihomo" | "custom";
+export type GraphicsQuality = "auto" | "high" | "balanced" | "lite";
+export type PerfProfile = "balanced" | "low_latency" | "throughput";
+
+export interface ProxyChain {
+  id: string;
+  name: string;
+  entry_node_id: string;
+  exit_node_id: string;
+}
+
+export interface ConnectionItem {
+  id: string;
+  host: string;
+  destination_ip: string;
+  port: string;
+  network: string;
+  process: string;
+  rule: string;
+  rule_payload: string;
+  chains: string[];
+  download_bytes: number;
+  upload_bytes: number;
+  start: string;
+}
+
+export interface LeakAuditResult {
+  ipv4: string | null;
+  ipv6: string | null;
+  stun_ips: string[];
+  dns_leak_warning: boolean;
+  webrtc_risk: boolean;
+  has_leak: boolean;
+  summary: string;
+  services: ServiceCheck[];
+  checked_at: number;
+}
 export type BackdropPreset =
   | "SpotifyWrapped"
   | "GraphiteCore"
@@ -138,6 +174,11 @@ export interface AppSettings {
   auto_fastest_enabled: boolean;
   custom_rules: string[];
   adblock_enabled: boolean;
+  graphics_quality: GraphicsQuality;
+  perf_profile: PerfProfile;
+  use_mrs_rules: boolean;
+  kill_switch_enabled: boolean;
+  proxy_chains: ProxyChain[];
 }
 
 export type PulseStage =
@@ -234,7 +275,7 @@ export type UpdateState =
         total: number;
       };
     }
-  | { Downloaded: { tag: string; installer_path: string; notes: string } }
+  | { Downloaded: { tag: string; installer_path: string; notes: string; sha256?: string | null } }
   | { Installing: { tag: string } }
   | { Failed: string };
 
@@ -260,6 +301,11 @@ export interface UiSnapshot {
   update_state: UpdateState;
   migration_notice: string | null;
   pulse: PulseState;
+  connections: ConnectionItem[];
+  leak_audit: LeakAuditResult | null;
+  leak_audit_running: boolean;
+  helper_available: boolean;
+  last_backup_notice: string | null;
 }
 
 export type Action =
@@ -312,6 +358,17 @@ export type Action =
   | { SetAutoFastestEnabled: boolean }
   | { SetCustomRules: string[] }
   | { SetAdblockEnabled: boolean }
+  | { SetGraphicsQuality: string }
+  | { SetPerfProfile: string }
+  | { SetUseMrsRules: boolean }
+  | { SetKillSwitchEnabled: boolean }
+  | { AddProxyChain: { name: string; entry_node_id: string; exit_node_id: string } }
+  | { DeleteProxyChain: string }
+  | { CloseConnection: string }
+  | "CloseAllConnections"
+  | "RunLeakAudit"
+  | { ExportBackup: { path: string; passphrase: string } }
+  | { ImportBackup: { path: string; passphrase: string } }
   | { MarkAnnouncementRead: string }
   | { MarkVersionSeen: string }
   | { RunPulseBaseline: { force_refresh: boolean } }
@@ -331,6 +388,7 @@ export interface AppMeta {
 export type Tab =
   | "home"
   | "servers"
+  | "connections"
   | "zapret"
   | "traffic"
   | "logs"
@@ -394,4 +452,17 @@ export const UA_PRESETS: Array<{ id: UaPreset; label: string }> = [
   { id: "kabosu", label: "Kabosu" },
   { id: "mihomo", label: "Mihomo" },
   { id: "custom", label: "Свой" },
+];
+
+export const GRAPHICS_QUALITIES: Array<{ id: GraphicsQuality; label: string }> = [
+  { id: "auto", label: "Авто" },
+  { id: "high", label: "Высокое" },
+  { id: "balanced", label: "Баланс" },
+  { id: "lite", label: "Лайт" },
+];
+
+export const PERF_PROFILES: Array<{ id: PerfProfile; label: string; desc: string }> = [
+  { id: "balanced", label: "Баланс", desc: "MTU 1420 · оптимальная стабильность" },
+  { id: "low_latency", label: "Низкая задержка", desc: "System stack · быстрый отклик для игр" },
+  { id: "throughput", label: "Макс. скорость", desc: "MTU 9000 + GSO · высокий поток" },
 ];

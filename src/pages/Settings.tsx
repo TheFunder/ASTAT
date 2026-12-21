@@ -4,6 +4,8 @@ import {
   CLIENT_FINGERPRINTS,
   CONNECTION_MODES,
   DNS_PRESETS,
+  GRAPHICS_QUALITIES,
+  PERF_PROFILES,
   ROUTING_MODES,
   TUN_STACKS,
   UA_PRESETS,
@@ -12,6 +14,12 @@ import {
   type ZapretPreset,
 } from "../types";
 import type { PageProps } from "./types";
+import { validateCustomDnsUrl, validateCustomRuleInput } from "../lib/format";
+import {
+  EFFECTIVE_QUALITY_LABELS,
+  runViewTransition,
+  type EffectiveQuality,
+} from "../lib/perf";
 import {
   FieldRow,
   GlassCard,
@@ -21,6 +29,7 @@ import {
   SectionLabel,
   Toggle,
 } from "../components/ui";
+import { BackupModal } from "../components/BackupModal";
 import { Icon, type IconName } from "../components/Icons";
 import { PALETTE_LIST } from "../lib/themes";
 
@@ -36,8 +45,17 @@ type RuleKind = (typeof RULE_KINDS)[number];
 const RULE_ACTIONS = ["DIRECT", "PROXY", "REJECT"] as const;
 type RuleAction = (typeof RULE_ACTIONS)[number];
 
-export function SettingsPage({ snapshot, meta, act, navigate, onOpenPulse }: PageProps) {
+export function SettingsPage({
+  snapshot,
+  meta,
+  act,
+  navigate,
+  onOpenPulse,
+  detectedQuality = "balanced",
+  effectiveQuality = "balanced",
+}: PageProps) {
   const [tier, setTier] = useState<SettingsTier>("basic");
+  const [backupModal, setBackupModal] = useState<"export" | "import" | null>(null);
   const settings = snapshot.settings;
 
   return (
@@ -55,10 +73,19 @@ export function SettingsPage({ snapshot, meta, act, navigate, onOpenPulse }: Pag
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
             <div className="flex flex-col gap-3 min-w-0">
               <NetworkBasicCard settings={settings} meta={meta} act={act} />
-              <PrivacyCard settings={settings} act={act} />
+              <PrivacyCard
+                settings={settings}
+                helperAvailable={snapshot.helper_available}
+                act={act}
+              />
             </div>
             <div className="flex flex-col gap-3 min-w-0">
-              <AppearanceCard settings={settings} act={act} />
+              <AppearanceCard
+                settings={settings}
+                detectedQuality={detectedQuality}
+                effectiveQuality={effectiveQuality}
+                act={act}
+              />
               <StartupCard settings={settings} isAdmin={snapshot.is_admin} act={act} />
             </div>
           </div>
@@ -78,21 +105,36 @@ export function SettingsPage({ snapshot, meta, act, navigate, onOpenPulse }: Pag
               <DiagnosticsCard
                 meta={meta}
                 isAdmin={snapshot.is_admin}
+                backupNotice={snapshot.last_backup_notice}
                 act={act}
                 onNavigate={navigate}
                 onOpenPulse={onOpenPulse}
+                onOpenBackup={setBackupModal}
               />
             </div>
           </div>
         )}
       </div>
+
+      <BackupModal
+        open={backupModal !== null}
+        mode={backupModal ?? "export"}
+        onClose={() => setBackupModal(null)}
+        onSubmit={(path, passphrase) => {
+          if (backupModal === "export") {
+            act({ ExportBackup: { path, passphrase } });
+          } else if (backupModal === "import") {
+            act({ ImportBackup: { path, passphrase } });
+          }
+        }}
+      />
     </div>
   );
 }
 
 function SettingsCard({ label, icon, children }: { label: string; icon?: IconName; children: ReactNode }) {
   return (
-    <GlassCard radius={22}>
+    <GlassCard radius={22} className="glass-reactive">
       <div className="flex items-center gap-2">
         {icon ? <Icon name={icon} size={13} style={{ color: "var(--accent)" }} /> : null}
         <SectionLabel>{label}</SectionLabel>
@@ -272,9 +314,11 @@ function NetworkBasicCard({
 
 function PrivacyCard({
   settings,
+  helperAvailable,
   act,
 }: {
   settings: AppSettings;
+  helperAvailable: boolean;
   act: PageProps["act"];
 }) {
   const [uaCustomDraft, setUaCustomDraft] = useState(settings.ua_custom ?? "");
@@ -388,15 +432,30 @@ function PrivacyCard({
         checked={Boolean(settings.adblock_enabled)}
         onChange={(next) => act({ SetAdblockEnabled: next })}
       />
+
+      <SwitchRow
+        title="Защита от обрыва сети (Kill Switch)"
+        subtitle={
+          helperAvailable
+            ? "Системный помощник активен — блокирует трафик при падении туннеля"
+            : "Требует установленного системного помощника (astat-helper)"
+        }
+        checked={Boolean(settings.kill_switch_enabled)}
+        onChange={(next) => act({ SetKillSwitchEnabled: next })}
+      />
     </SettingsCard>
   );
 }
 
 function AppearanceCard({
   settings,
+  detectedQuality,
+  effectiveQuality,
   act,
 }: {
   settings: AppSettings;
+  detectedQuality: EffectiveQuality;
+  effectiveQuality: EffectiveQuality;
   act: PageProps["act"];
 }) {
   const tuningDirty =
@@ -414,7 +473,30 @@ function AppearanceCard({
             { value: false, label: "Светлая" },
           ]}
           value={settings.dark_mode}
-          onChange={(next) => act({ SetDarkMode: next })}
+          onChange={(next) =>
+            runViewTransition(() => act({ SetDarkMode: next }), effectiveQuality !== "lite")
+          }
+        />
+      </FieldRow>
+
+      <FieldRow
+        title="Качество графики"
+        subtitle={
+          settings.graphics_quality === "auto"
+            ? `Автоопределение: ${EFFECTIVE_QUALITY_LABELS[detectedQuality]}`
+            : `Выбран режим: ${EFFECTIVE_QUALITY_LABELS[effectiveQuality]}`
+        }
+      >
+        <PillSwitch
+          options={GRAPHICS_QUALITIES.map((q) => ({
+            value: q.id,
+            label:
+              q.id === "auto"
+                ? `Авто · ${EFFECTIVE_QUALITY_LABELS[detectedQuality]}`
+                : q.label,
+          }))}
+          value={settings.graphics_quality || "auto"}
+          onChange={(next) => act({ SetGraphicsQuality: next })}
         />
       </FieldRow>
 
@@ -436,7 +518,12 @@ function AppearanceCard({
                 type="button"
                 className={`palette-chip ${active ? "active" : ""}`}
                 aria-pressed={active}
-                onClick={() => act({ SetBackdropPreset: pal.preset })}
+                onClick={() =>
+                  runViewTransition(
+                    () => act({ SetBackdropPreset: pal.preset }),
+                    effectiveQuality !== "lite",
+                  )
+                }
               >
                 <span
                   className="palette-swatch"
@@ -620,19 +707,9 @@ function DnsNetworkAdvancedCard({
 
   const saveCustomDns = () => {
     const trimmed = customDnsDraft.trim();
-    if (!trimmed) {
-      setDnsError("Введите DoH URL");
-      return;
-    }
-    if (!/^https:\/\//i.test(trimmed)) {
-      setDnsError("Требуется защищённый адрес https://...");
-      return;
-    }
-    try {
-      const parsed = new URL(trimmed);
-      if (!parsed.hostname) throw new Error("no host");
-    } catch {
-      setDnsError("Некорректный формат URL");
+    const check = validateCustomDnsUrl(trimmed);
+    if (!check.ok) {
+      setDnsError(check.error ?? "Некорректный DoH URL");
       return;
     }
     setDnsError(null);
@@ -731,6 +808,27 @@ function DnsNetworkAdvancedCard({
       </FieldRow>
 
       <FieldRow
+        title="Профиль производительности"
+        subtitle={
+          PERF_PROFILES.find((p) => p.id === (settings.perf_profile || "balanced"))?.desc ??
+          "Тонкая настройка MTU, GSO и задержек"
+        }
+      >
+        <PillSwitch
+          options={PERF_PROFILES.map((p) => ({ value: p.id, label: p.label }))}
+          value={settings.perf_profile || "balanced"}
+          onChange={(next) => act({ SetPerfProfile: next })}
+        />
+      </FieldRow>
+
+      <SwitchRow
+        title="Бинарные правила .mrs"
+        subtitle="Ускоренная загрузка и меньше RAM (с откатом на .dat при отсутствии)"
+        checked={settings.use_mrs_rules !== false}
+        onChange={(next) => act({ SetUseMrsRules: next })}
+      />
+
+      <FieldRow
         title="TLS Fingerprint (uTLS)"
         subtitle="Имитация отпечатка браузера для исходящих TLS-соединений"
       >
@@ -768,16 +866,9 @@ function CustomRulesCard({
 
   const addRule = () => {
     const target = value.trim();
-    if (!target) {
-      setError("Укажите домен, IP-CIDR или имя процесса");
-      return;
-    }
-    if (/[,\r\n\t]/.test(target) || target.length > 160) {
-      setError("Значение содержит недопустимые символы");
-      return;
-    }
-    if (kind === "IP-CIDR" && !/^[\d.:a-fA-F]+\/\d{1,3}$/.test(target)) {
-      setError("Формат IP-CIDR, например: 192.168.10.0/24");
+    const check = validateCustomRuleInput(kind, target);
+    if (!check.ok) {
+      setError(check.error ?? "Некорректное правило");
       return;
     }
     const formatted = `${kind},${target},${action}`;
@@ -1031,28 +1122,50 @@ function CoreCard({
 function DiagnosticsCard({
   meta,
   isAdmin,
+  backupNotice,
   act,
   onNavigate,
   onOpenPulse,
+  onOpenBackup,
 }: {
   meta: PageProps["meta"];
   isAdmin: boolean;
+  backupNotice: string | null;
   act: PageProps["act"];
   onNavigate: PageProps["navigate"];
   onOpenPulse?: () => void;
+  onOpenBackup: (mode: "export" | "import") => void;
 }) {
   return (
     <SettingsCard label="ДИАГНОСТИКА И ДАННЫЕ" icon="gauge">
       {onOpenPulse ? (
         <FieldRow
           title="Диагностика ASTAT Pulse"
-          subtitle="Сравнение канала «До / После» и доступности сервисов"
+          subtitle="Сравнение канала «До / После» и проверка утечек"
         >
           <ActionButton icon="gauge" accent onClick={onOpenPulse}>
             Открыть
           </ActionButton>
         </FieldRow>
       ) : null}
+
+      <FieldRow
+        title="Шифрованная резервная копия"
+        subtitle={
+          backupNotice
+            ? backupNotice
+            : "Формат .astatbak (AES-256-GCM + PBKDF2-HMAC-SHA256)"
+        }
+      >
+        <div className="flex items-center gap-1.5 shrink-0">
+          <ActionButton icon="download" onClick={() => onOpenBackup("export")}>
+            Экспорт
+          </ActionButton>
+          <ActionButton icon="upload" onClick={() => onOpenBackup("import")}>
+            Импорт
+          </ActionButton>
+        </div>
+      </FieldRow>
 
       <FieldRow
         title="Папка конфигурации и логов"

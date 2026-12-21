@@ -23,7 +23,7 @@ import {
   protoBadge,
   protocolChip,
 } from "../lib/format";
-import { UA_PRESETS, type ServerNode, type Subscription } from "../types";
+import { UA_PRESETS, type ProxyChain, type ServerNode, type Subscription } from "../types";
 import type { PageProps } from "./types";
 
 type SortMode = "default" | "ping" | "name" | "protocol";
@@ -583,7 +583,7 @@ export function ServersPage({ snapshot, act }: PageProps) {
 
         <GlassCard
           radius={24}
-          className="flex min-h-[220px] flex-1 flex-col overflow-hidden"
+          className="glass-reactive flex min-h-[220px] flex-1 flex-col overflow-hidden"
         >
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5">
             <div className="flex min-w-0 items-center gap-2.5">
@@ -825,8 +825,203 @@ export function ServersPage({ snapshot, act }: PageProps) {
             )}
           </div>
         </GlassCard>
+
+        <ChainBuilderCard
+          nodes={snapshot.nodes}
+          chains={snapshot.settings.proxy_chains ?? []}
+          dark={snapshot.settings.dark_mode}
+          onAdd={(name, entry_node_id, exit_node_id) =>
+            act({ AddProxyChain: { name, entry_node_id, exit_node_id } })
+          }
+          onDelete={(id) => act({ DeleteProxyChain: id })}
+        />
       </div>
     </div>
+  );
+}
+
+function ChainBuilderCard({
+  nodes,
+  chains,
+  dark,
+  onAdd,
+  onDelete,
+}: {
+  nodes: ServerNode[];
+  chains: ProxyChain[];
+  dark: boolean;
+  onAdd: (name: string, entryId: string, exitId: string) => void;
+  onDelete: (id: string) => void;
+}) {
+  const [name, setName] = useState("");
+  const [entryId, setEntryId] = useState("");
+  const [exitId, setExitId] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const safeEntry = nodes.some((n) => n.id === entryId) ? entryId : (nodes[0]?.id ?? "");
+  const safeExit =
+    nodes.some((n) => n.id === exitId) && exitId !== safeEntry
+      ? exitId
+      : (nodes.find((n) => n.id !== safeEntry)?.id ?? "");
+
+  const labelOf = (id: string) => {
+    const n = nodes.find((x) => x.id === id);
+    return n ? cleanNodeName(n.name, n.country_code) : "Удалён";
+  };
+
+  const handleAdd = () => {
+    if (nodes.length < 2) {
+      setError("Для цепочки нужны минимум 2 сервера");
+      return;
+    }
+    if (!safeEntry || !safeExit || safeEntry === safeExit) {
+      setError("Входной и выходной серверы должны отличаться");
+      return;
+    }
+    // Simple 2-hop cycle guard against existing inverse chains
+    const hasCycle = chains.some(
+      (c) => c.entry_node_id === safeExit && c.exit_node_id === safeEntry,
+    );
+    if (hasCycle) {
+      setError("Обнаружен цикл: обратная цепочка уже существует");
+      return;
+    }
+    const cleanName = name.trim() || `${labelOf(safeEntry)} → ${labelOf(safeExit)}`;
+    setError(null);
+    onAdd(cleanName, safeEntry, safeExit);
+    setName("");
+  };
+
+  return (
+    <GlassCard radius={24} className="glass-reactive shrink-0">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Icon name="git-branch" size={14} style={{ color: "var(--accent)" }} />
+          <SectionLabel>Цепочки Multi-hop ({chains.length})</SectionLabel>
+        </div>
+        <span className="font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+          Вход → Выход (dialer-proxy)
+        </span>
+      </div>
+
+      {nodes.length < 2 ? (
+        <div
+          className="mt-2.5 rounded-[10px] border border-dashed px-3 py-2 text-[11.5px]"
+          style={{
+            borderColor: "var(--glass-border)",
+            background: "var(--item)",
+            color: "var(--text-muted)",
+          }}
+        >
+          Добавьте минимум 2 сервера, чтобы создавать многопереходные цепочки.
+        </div>
+      ) : (
+        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+          <input
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              if (error) setError(null);
+            }}
+            className="input w-[150px] shrink-0"
+            placeholder="Название (опц.)"
+            spellCheck={false}
+          />
+          <div className="relative flex-1 min-w-[140px]">
+            <select
+              aria-label="Входной сервер"
+              className="input w-full appearance-none cursor-pointer"
+              style={{ colorScheme: dark ? "dark" : "light", paddingRight: 28 }}
+              value={safeEntry}
+              onChange={(e) => {
+                setEntryId(e.target.value);
+                if (error) setError(null);
+              }}
+            >
+              {nodes.map((n) => (
+                <option key={n.id} value={n.id}>
+                  Вход: {cleanNodeName(n.name, n.country_code)}
+                </option>
+              ))}
+            </select>
+            <Icon
+              name="chevron-down"
+              size={12}
+              className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2"
+              style={{ color: "var(--text-muted)" }}
+            />
+          </div>
+          <Icon name="chevron-right" size={14} style={{ color: "var(--text-muted)" }} />
+          <div className="relative flex-1 min-w-[140px]">
+            <select
+              aria-label="Выходной сервер"
+              className="input w-full appearance-none cursor-pointer"
+              style={{ colorScheme: dark ? "dark" : "light", paddingRight: 28 }}
+              value={safeExit}
+              onChange={(e) => {
+                setExitId(e.target.value);
+                if (error) setError(null);
+              }}
+            >
+              {nodes
+                .filter((n) => n.id !== safeEntry)
+                .map((n) => (
+                  <option key={n.id} value={n.id}>
+                    Выход: {cleanNodeName(n.name, n.country_code)}
+                  </option>
+                ))}
+            </select>
+            <Icon
+              name="chevron-down"
+              size={12}
+              className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2"
+              style={{ color: "var(--text-muted)" }}
+            />
+          </div>
+          <button
+            type="button"
+            className="btn btn-accent shrink-0 px-4"
+            onClick={handleAdd}
+          >
+            <Icon name="plus" size={13} />
+            Создать
+          </button>
+        </div>
+      )}
+
+      {error ? (
+        <div className="mt-1.5 text-[11px]" style={{ color: "var(--danger)" }}>
+          {error}
+        </div>
+      ) : null}
+
+      {chains.length > 0 ? (
+        <div className="mt-2.5 flex flex-col gap-1.5">
+          {chains.map((chain) => (
+            <Nested key={chain.id} radius={10} className="px-3 py-2 flex items-center gap-2.5">
+              <Icon name="git-branch" size={13} style={{ color: "var(--accent)" }} />
+              <div className="min-w-0 flex-1">
+                <div className="text-[12.5px] font-semibold truncate" style={{ color: "var(--text-1)" }}>
+                  {chain.name}
+                </div>
+                <div className="text-[10.5px] font-mono truncate" style={{ color: "var(--text-muted)" }}>
+                  {labelOf(chain.entry_node_id)} → {labelOf(chain.exit_node_id)}
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label={`Удалить цепочку ${chain.name}`}
+                className="grid h-7 w-7 place-items-center rounded-[8px] hover:bg-[var(--close-hover)]"
+                style={{ color: "var(--text-muted)" }}
+                onClick={() => onDelete(chain.id)}
+              >
+                <Icon name="trash" size={13} />
+              </button>
+            </Nested>
+          ))}
+        </div>
+      ) : null}
+    </GlassCard>
   );
 }
 

@@ -47,6 +47,12 @@ fn core_send_action(state: State<'_, AppState>, action: UiAction) -> Result<(), 
         UiAction::AddSubscription { name, url } if url.len() > 8192 || name.len() > 512 => {
             return Err("Некорректная длина параметров подписки".to_string());
         }
+        UiAction::ExportBackup { path, passphrase }
+        | UiAction::ImportBackup { path, passphrase }
+            if path.len() > 1024 || passphrase.len() > 512 =>
+        {
+            return Err("Некорректная длина параметров резервной копии".to_string());
+        }
         _ => {}
     }
     state.core.send(action);

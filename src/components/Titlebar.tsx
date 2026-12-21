@@ -18,6 +18,7 @@ export function Titlebar({
   announcementOpen = false,
   onToggleTheme,
   onOpenAnnouncement,
+  onOpenPalette,
   onNavigate,
 }: {
   dark: boolean;
@@ -26,6 +27,7 @@ export function Titlebar({
   announcementOpen?: boolean;
   onToggleTheme: () => void;
   onOpenAnnouncement: () => void;
+  onOpenPalette?: () => void;
   onNavigate: (tab: Tab) => void;
 }) {
   const [maximized, setMaximized] = useState(false);
@@ -93,6 +95,23 @@ export function Titlebar({
       <div className="flex-1 min-w-4 h-full" aria-hidden="true" />
 
       <div className="flex items-center gap-2 ml-auto relative z-10 shrink-0">
+        {onOpenPalette ? (
+          <Tooltip tip="Палитра команд (Ctrl+K)" placement="bottom">
+            <button
+              type="button"
+              className="profile-pill px-2.5 gap-1.5"
+              style={{ minHeight: 30, height: 30 }}
+              onClick={onOpenPalette}
+              aria-label="Открыть палитру команд"
+            >
+              <Icon name="search" size={13} style={{ color: "var(--text-muted)" }} />
+              <span className="hide-narrow text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Поиск
+              </span>
+              <span className="kbd-hint">Ctrl+K</span>
+            </button>
+          </Tooltip>
+        ) : null}
         <Tooltip tip="Уведомления" placement="bottom">
           <button
             type="button"

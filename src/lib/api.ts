@@ -5,6 +5,8 @@ import type {
   AppMeta,
   AppSettings,
   ConnectionMode,
+  GraphicsQuality,
+  PerfProfile,
   RoutingMode,
   ServerNode,
   UiSnapshot,
@@ -113,6 +115,11 @@ const DEFAULT_SETTINGS: AppSettings = {
   auto_fastest_enabled: false,
   custom_rules: [],
   adblock_enabled: false,
+  graphics_quality: "auto",
+  perf_profile: "balanced",
+  use_mrs_rules: true,
+  kill_switch_enabled: false,
+  proxy_chains: [],
 };
 
 let demoSnapshot: UiSnapshot = {
@@ -184,6 +191,11 @@ let demoSnapshot: UiSnapshot = {
     active: null,
     verdict: null,
   },
+  connections: [],
+  leak_audit: null,
+  leak_audit_running: false,
+  helper_available: false,
+  last_backup_notice: null,
 };
 
 let demoTimer: ReturnType<typeof setInterval> | null = null;
@@ -256,6 +268,13 @@ export async function listenSnapshots(cb: (snap: UiSnapshot) => void): Promise<U
     };
   }
   return listen<UiSnapshot>("core://snapshot", (event) => cb(event.payload));
+}
+
+export async function listenTraySleep(cb: (sleeping: boolean) => void): Promise<UnlistenFn> {
+  if (!isTauri) {
+    return () => undefined;
+  }
+  return listen<boolean>("app://tray-sleep", (event) => cb(Boolean(event.payload)));
 }
 
 function setDemoSetting<K extends keyof AppSettings>(key: K, value: AppSettings[K]) {
@@ -355,6 +374,30 @@ function applyDemoAction(action: Action) {
           pulse: { ...demoSnapshot.pulse, stage: "RunningActive", progress_pct: 50, current_step: "Демо-режим: замер активного маршрута…" },
         };
         break;
+      case "CloseAllConnections":
+        demoSnapshot = { ...demoSnapshot, connections: [] };
+        break;
+      case "RunLeakAudit":
+        demoSnapshot = { ...demoSnapshot, leak_audit_running: true };
+        window.setTimeout(() => {
+          demoSnapshot = {
+            ...demoSnapshot,
+            leak_audit_running: false,
+            leak_audit: {
+              ipv4: "198.51.100.42",
+              ipv6: null,
+              stun_ips: ["198.51.100.42"],
+              dns_leak_warning: false,
+              webrtc_risk: false,
+              has_leak: false,
+              summary: "Демо: утечек DNS и WebRTC не обнаружено.",
+              services: [],
+              checked_at: Math.floor(Date.now() / 1000),
+            },
+          };
+          emitDemoSnapshot();
+        }, 700);
+        break;
       default:
         break;
     }
@@ -446,6 +489,34 @@ function applyDemoAction(action: Action) {
     setDemoSetting("custom_rules", action.SetCustomRules);
   } else if ("SetAdblockEnabled" in action) {
     setDemoSetting("adblock_enabled", action.SetAdblockEnabled);
+  } else if ("SetGraphicsQuality" in action) {
+    setDemoSetting("graphics_quality", action.SetGraphicsQuality as GraphicsQuality);
+  } else if ("SetPerfProfile" in action) {
+    setDemoSetting("perf_profile", action.SetPerfProfile as PerfProfile);
+  } else if ("SetUseMrsRules" in action) {
+    setDemoSetting("use_mrs_rules", action.SetUseMrsRules);
+  } else if ("SetKillSwitchEnabled" in action) {
+    setDemoSetting("kill_switch_enabled", action.SetKillSwitchEnabled);
+  } else if ("AddProxyChain" in action) {
+    const c = action.AddProxyChain;
+    setDemoSetting("proxy_chains", [
+      ...demoSnapshot.settings.proxy_chains,
+      { id: `chain-${Date.now()}`, name: c.name, entry_node_id: c.entry_node_id, exit_node_id: c.exit_node_id },
+    ]);
+  } else if ("DeleteProxyChain" in action) {
+    setDemoSetting(
+      "proxy_chains",
+      demoSnapshot.settings.proxy_chains.filter((x) => x.id !== action.DeleteProxyChain),
+    );
+  } else if ("CloseConnection" in action) {
+    demoSnapshot = {
+      ...demoSnapshot,
+      connections: demoSnapshot.connections.filter((c) => c.id !== action.CloseConnection),
+    };
+  } else if ("ExportBackup" in action) {
+    demoSnapshot = { ...demoSnapshot, last_backup_notice: `Демо: копия сохранена (${action.ExportBackup.path})` };
+  } else if ("ImportBackup" in action) {
+    demoSnapshot = { ...demoSnapshot, last_backup_notice: `Демо: копия загружена (${action.ImportBackup.path})` };
   } else if ("RunPulseBaseline" in action) {
     demoSnapshot = {
       ...demoSnapshot,

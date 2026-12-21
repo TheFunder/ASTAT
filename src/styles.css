@@ -1,5 +1,17 @@
 @import "tailwindcss";
 
+@property --lg-scale {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 1;
+}
+
+@property --accent-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 145deg;
+}
+
 @font-face {
   font-family: "Unbounded";
   src: url("../assets/fonts/Unbounded-SemiBold.ttf") format("truetype");
@@ -1753,4 +1765,137 @@ html.theme-morphing .card-title {
   font-weight: 700;
   line-height: 1.25;
   white-space: nowrap;
+}
+
+/* ===== Liquid Glass 2.0 (v4.0 Apex) ===== */
+
+.glass-reactive {
+  position: relative;
+}
+
+.glass-reactive::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 2;
+  opacity: var(--lg-active, 0);
+  transition: opacity 260ms ease;
+  background: radial-gradient(
+    280px circle at var(--mx, 50%) var(--my, 50%),
+    color-mix(in srgb, #ffffff 15%, var(--accent) 8%) 0%,
+    rgba(255, 255, 255, 0.04) 34%,
+    transparent 68%
+  );
+  mix-blend-mode: screen;
+}
+
+:root[data-theme="light"] .glass-reactive::after {
+  background: radial-gradient(
+    260px circle at var(--mx, 50%) var(--my, 50%),
+    rgba(255, 255, 255, 0.56) 0%,
+    color-mix(in srgb, var(--accent) 10%, transparent) 38%,
+    transparent 70%
+  );
+  mix-blend-mode: soft-light;
+}
+
+/* Subtle localized SVG refraction strictly on dock, hero, and Ctrl+K palette on HIGH tier */
+:root[data-quality="high"] .liquid-lens {
+  filter: url(#astat-liquid-lens);
+}
+
+:root[data-quality="lite"] .glass {
+  backdrop-filter: blur(8px) saturate(120%);
+  -webkit-backdrop-filter: blur(8px) saturate(120%);
+}
+
+:root[data-quality="lite"] .glass-reactive::after {
+  display: none !important;
+}
+
+:root[data-quality="lite"] .breath-ring,
+:root[data-quality="lite"] .power-bloom {
+  animation: none !important;
+}
+
+.hero-rim {
+  border: 1px solid var(--glass-border);
+  transition: --accent-angle 600ms ease, border-color 240ms ease;
+}
+
+.hero-rim.connected {
+  box-shadow:
+    var(--glass-shadow),
+    0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+/* Command Palette (Ctrl+K) */
+.command-palette-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: var(--overlay);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: min(12vh, 96px) 20px 24px;
+  animation: overlay-in 130ms ease both;
+}
+
+.command-palette {
+  width: 600px;
+  max-width: 100%;
+  max-height: min(72vh, 520px);
+  border-radius: 22px;
+  background: var(--modal);
+  border: 1px solid color-mix(in srgb, var(--glass-border) 90%, rgba(255, 255, 255, 0.18));
+  backdrop-filter: blur(28px) saturate(165%);
+  -webkit-backdrop-filter: blur(28px) saturate(165%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 28px 64px -20px rgba(0, 0, 0, 0.58);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: modal-in 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+:root[data-theme="light"] .command-palette {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.8),
+    0 28px 64px -20px rgba(15, 23, 42, 0.18);
+}
+
+.kbd-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--item);
+  border: 1px solid var(--glass-border);
+  line-height: 1.2;
+}
+
+/* View Transitions API smooth crossfade */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 180ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation-duration: 1ms;
+  }
+  .glass-reactive::after {
+    display: none;
+  }
 }

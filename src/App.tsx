@@ -4,7 +4,9 @@ import {
   DEFAULT_META,
   getAppMeta,
   getSnapshot,
+  isTauri,
   listenSnapshots,
+  listenTraySleep,
   sanitizeError,
   sendAction,
   windowIsMinimized,
@@ -13,8 +15,17 @@ import {
   windowStartResize,
 } from "./lib/api";
 import { APP_VERSION } from "./lib/format";
+import {
+  detectDeviceQuality,
+  getInitialQualityEstimate,
+  resolveEffectiveQuality,
+  runViewTransition,
+  type EffectiveQuality,
+} from "./lib/perf";
+import { useGlassPointer } from "./lib/useGlassPointer";
 import { Sidebar } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
+import { CommandPalette } from "./components/CommandPalette";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { PulseModal } from "./components/PulseModal";
 import { GlassBackdrop, type RippleOrigin } from "./components/GlassBackdrop";
@@ -27,6 +38,7 @@ import {
 } from "./components/Modals";
 import { HomePage } from "./pages/Home";
 import { ServersPage } from "./pages/Servers";
+import { ConnectionsPage } from "./pages/Connections";
 import { ZapretPage } from "./pages/Zapret";
 import { TrafficPage } from "./pages/Traffic";
 import { LogsPage } from "./pages/Logs";
@@ -116,15 +128,12 @@ function useRenderPause(): boolean {
     window.addEventListener("focus", onVisibility);
     void update();
 
-    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-      import("@tauri-apps/api/event")
-        .then(({ listen }) =>
-          listen<boolean>("app://tray-sleep", (event) => {
-            reqSeq += 1;
-            traySleeping = Boolean(event.payload);
-            applySleep(traySleeping || document.hidden);
-          }),
-        )
+    if (isTauri) {
+      void listenTraySleep((sleeping) => {
+        reqSeq += 1;
+        traySleeping = sleeping;
+        applySleep(traySleeping || document.hidden);
+      })
         .then((unlisten) => {
           if (alive) {
             unlistenTray = unlisten;
@@ -153,11 +162,45 @@ export default function App() {
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [announcementOpen, setAnnouncementOpen] = useState(false);
   const [pulseOpen, setPulseOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
   const [tabKey, setTabKey] = useState(0);
   const [rippleOrigin, setRippleOrigin] = useState<RippleOrigin>({ x: 0.48, y: 0.29 });
   const [rippleSeq, setRippleSeq] = useState(0);
+  const [detectedQuality, setDetectedQuality] = useState<EffectiveQuality>(() =>
+    getInitialQualityEstimate(),
+  );
   const paused = useRenderPause();
+  const effectiveQuality = resolveEffectiveQuality(
+    snapshot?.settings.graphics_quality,
+    detectedQuality,
+  );
+  useGlassPointer(effectiveQuality !== "lite" && !paused);
+
+  useEffect(() => {
+    let alive = true;
+    void detectDeviceQuality().then((tier) => {
+      if (alive) setDetectedQuality(tier);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.quality = effectiveQuality;
+  }, [effectiveQuality]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
   const versionModalChecked = useRef(false);
   const prevConnectionRef = useRef<UiSnapshot["connection"] | null>(null);
   const prevThemeKeyRef = useRef<string | null>(null);
@@ -255,12 +298,20 @@ export default function App() {
     prevConnectionRef.current = conn;
   }, [snapshot?.connection]);
 
-  const navigate = useCallback((next: Tab) => {
-    setTab((prev) => {
-      if (prev !== next) setTabKey((k) => k + 1);
-      return next;
-    });
-  }, []);
+  const navigate = useCallback(
+    (next: Tab) => {
+      runViewTransition(
+        () => {
+          setTab((prev) => {
+            if (prev !== next) setTabKey((k) => k + 1);
+            return next;
+          });
+        },
+        effectiveQuality !== "lite" && !paused,
+      );
+    },
+    [effectiveQuality, paused],
+  );
 
   const closeAnnouncement = useCallback(() => {
     setAnnouncementOpen(false);
@@ -374,6 +425,8 @@ export default function App() {
         );
       case "servers":
         return <ServersPage snapshot={snapshot} meta={meta} act={act} navigate={navigate} />;
+      case "connections":
+        return <ConnectionsPage snapshot={snapshot} meta={meta} act={act} navigate={navigate} />;
       case "zapret":
         return <ZapretPage snapshot={snapshot} meta={meta} act={act} navigate={navigate} />;
       case "traffic":
@@ -390,6 +443,8 @@ export default function App() {
             act={act}
             navigate={navigate}
             onOpenPulse={() => setPulseOpen(true)}
+            detectedQuality={detectedQuality}
+            effectiveQuality={effectiveQuality}
           />
         );
       default:
@@ -399,15 +454,25 @@ export default function App() {
 
   return (
     <div className="app-root" onPointerDown={handleRootPointerDown}>
+      {/* Localized Liquid Glass 2.0 SVG lens refraction filter (used strictly on dock, hero & palette) */}
+      <svg width="0" height="0" style={{ position: "absolute", pointerEvents: "none" }} aria-hidden="true">
+        <defs>
+          <filter id="astat-liquid-lens" x="-2%" y="-2%" width="104%" height="104%">
+            <feTurbulence type="fractalNoise" baseFrequency="0.015 0.025" numOctaves="2" seed="7" result="noise" />
+            <feDisplacementMap in="SourceGraphic" in2="noise" scale="2.2" xChannelSelector="R" yChannelSelector="G" />
+          </filter>
+        </defs>
+      </svg>
+
       {!paused ? (
         <GlassBackdrop
           dark={settings.dark_mode}
           preset={settings.backdrop_preset}
-          intensity={settings.backdrop_intensity}
+          intensity={effectiveQuality === "lite" ? Math.min(settings.backdrop_intensity, 65) : settings.backdrop_intensity}
           hueShift={settings.backdrop_hue_shift ?? 0}
           saturation={settings.backdrop_saturation ?? 105}
-          speed={settings.backdrop_speed ?? 100}
-          animated={settings.backdrop_animated}
+          speed={effectiveQuality === "lite" ? 0 : (settings.backdrop_speed ?? 100)}
+          animated={effectiveQuality !== "lite" && settings.backdrop_animated}
           connected={snapshot.connection === "Connected"}
           rippleOrigin={rippleOrigin}
           rippleSeq={rippleSeq}
@@ -424,8 +489,14 @@ export default function App() {
             unread={unreadAnnouncement}
             announcementOpen={announcementOpen}
             dark={settings.dark_mode}
-            onToggleTheme={() => act({ SetDarkMode: !settings.dark_mode })}
+            onToggleTheme={() =>
+              runViewTransition(
+                () => act({ SetDarkMode: !settings.dark_mode }),
+                effectiveQuality !== "lite",
+              )
+            }
             onOpenAnnouncement={() => setAnnouncementOpen((prev) => !prev)}
+            onOpenPalette={() => setPaletteOpen(true)}
             onNavigate={navigate}
           />
           <main className="page-shell" key={tabKey}>
@@ -467,12 +538,23 @@ export default function App() {
       <PulseModal
         open={pulseOpen}
         pulse={snapshot.pulse}
+        leakAudit={snapshot.leak_audit}
+        leakAuditRunning={snapshot.leak_audit_running}
         isConnected={snapshot.connection === "Connected"}
         zapretRunning={snapshot.zapret_running}
         routingMode={settings.routing_mode}
         act={act}
         onOpenServers={() => navigate("servers")}
         onClose={() => setPulseOpen(false)}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        snapshot={snapshot}
+        act={act}
+        navigate={navigate}
+        onOpenPulse={() => setPulseOpen(true)}
+        onClose={() => setPaletteOpen(false)}
       />
 
       {downloaded && dismissedUpdate !== downloaded.Downloaded.tag ? (

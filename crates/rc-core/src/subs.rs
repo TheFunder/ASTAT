@@ -50,7 +50,7 @@ fn config_backup_path(cfg_path: &std::path::Path) -> std::path::PathBuf {
     cfg_path.with_file_name(bak_name)
 }
 
-fn sanitize_loaded_config(mut cfg: StoredConfig) -> (StoredConfig, bool) {
+pub(crate) fn sanitize_loaded_config(mut cfg: StoredConfig) -> (StoredConfig, bool) {
     let mut touched = false;
     for node in &mut cfg.nodes {
         if node.country_code.is_none() {

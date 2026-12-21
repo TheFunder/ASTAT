@@ -359,9 +359,55 @@ def compile_rust_binary() -> Path:
     return exe_path
 
 
+def compile_helper_binary() -> Path | None:
+    helper_manifest = ROOT / "crates" / "astat-helper" / "Cargo.toml"
+    if not helper_manifest.is_file():
+        return None
+    cmd = ["cargo", "build", "--release", "-p", "astat-helper", "--bin", "astat-helper"]
+    print("[cargo]", " ".join(cmd))
+    subprocess.run(cmd, cwd=ROOT, check=True)
+    helper_exe = ROOT / "target" / "release" / "astat-helper.exe"
+    return helper_exe if helper_exe.is_file() else None
+
+
+def generate_signed_manifest(setup_exe: Path) -> None:
+    import hashlib
+    signing_dir = Path(os.environ.get("ASTAT_SIGNING_DIR", str(Path.home() / ".astat-signing")))
+    sign_script = signing_dir / "sign_manifest.py"
+    counter_file = signing_dir / "counter.txt"
+    if not sign_script.is_file():
+        print("[sign] sign_manifest.py not found; skipping manifest signing")
+        return
+    h = hashlib.sha256()
+    with setup_exe.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    digest = h.hexdigest()
+    cur_counter = int(counter_file.read_text(encoding="utf-8").strip()) if counter_file.is_file() else 40000
+    counter = cur_counter + 1 if os.environ.get("ASTAT_BUMP_COUNTER", "1") == "1" else cur_counter
+    manifest = {
+        "schema": 1,
+        "version": APP_VERSION,
+        "counter": counter,
+        "platform": "windows-x64",
+        "asset_name": setup_exe.name,
+        "asset_url": f"https://github.com/TheFunder/ASTAT/releases/download/v{APP_VERSION}/{setup_exe.name}",
+        "sha256": digest,
+        "size": setup_exe.stat().st_size,
+        "notes": "",
+    }
+    manifest_path = DIST_DIR / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    subprocess.run([sys.executable, str(sign_script), str(manifest_path)], check=True)
+    if counter > cur_counter:
+        counter_file.write_text(str(counter), encoding="utf-8")
+    print(f"[sign] Signed manifest written: {manifest_path} (+ .sig, counter={counter})")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--no-zip", action="store_true", help="Build installer without zip bundle")
+    parser.add_argument("--no-zip", action="store_true", help="(Default) Skip portable zip bundle")
+    parser.add_argument("--zip", action="store_true", help="Also build portable zip archive")
     args = parser.parse_args()
 
     ensure_ico()
@@ -391,6 +437,11 @@ def main() -> int:
     shutil.copy2(built_exe, STAGE_DIR / EXE_NAME)
     print(f"[stage] {EXE_NAME} -> {STAGE_DIR}")
 
+    helper_exe = compile_helper_binary()
+    if helper_exe is not None:
+        shutil.copy2(helper_exe, STAGE_DIR / "astat-helper.exe")
+        print(f"[stage] astat-helper.exe -> {STAGE_DIR}")
+
     iscc = find_iscc()
     iss_path = ROOT / "installer" / "RemontyashRelay.iss"
     print(f"[inno] Compiling {iss_path}")
@@ -400,8 +451,9 @@ def main() -> int:
     if not setup_exe.is_file():
         raise FileNotFoundError(f"Installer missing at {setup_exe}")
     print(f"[done] Installer ready: {setup_exe} ({setup_exe.stat().st_size:,} B)")
+    generate_signed_manifest(setup_exe)
 
-    if not args.no_zip:
+    if args.zip and not args.no_zip:
         zip_out = shutil.make_archive(str(DIST_DIR / PORTABLE_NAME), "zip", STAGE_DIR)
         print(f"[done] Portable archive: {zip_out}")
 

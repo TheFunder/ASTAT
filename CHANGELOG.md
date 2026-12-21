@@ -1,5 +1,18 @@
 # Changelog — ASTAT (Windows)
 
+## [4.0.0] — 2026-12-20 — «Apex»
+
+### Архитектура, безопасность и целостность
+- **Ed25519-подписанные обновления (`manifest.rs`, `telemetry.rs`, `build.py`):** криптографическая проверка подписи `manifest.json.sig` (`ed25519:<base64>`) встроенным открытым ключом `ring` и защита от отката по монотонному счётчику (`counter >= 40000`). Сохранена строгая fail-closed проверка SHA-256 и TOCTOU-перепроверка перед запуском. `sha256` теперь передаётся непосредственно внутри `UpdateState::Downloaded`.
+- **Минимальный сервис `astat-helper.exe` (`crates/astat-helper`, `helper_client.rs`):** заложена архитектура наименьших привилегий — именованный канал `\\.\pipe\astat-helper` со строгим SDDL DACL и поддержкой динамического WFP Kill Switch (с безопасным fallback, если служба не запущена).
+- **Шифрованные резервные копии `.astatbak` (`backup.rs`, `controller.rs`):** формат `ASTATBAK1` (совместимый между платформами: PBKDF2-HMAC-SHA256 `210 000` итераций + AES-256-GCM с привязкой AAD-заголовка, атомарная запись без открытых секретов).
+- **Расширенный инсталлятор (`RemontyashRelay.iss`, `build.py`):** единый установщик `ASTAT-4.0.0-Setup-windows-x64.exe` с выбором папки установки (`DisableDirPage=no`), опциями ярлыков на рабочем столе и в меню «Пуск», опцией автозапуска при входе и установкой/остановкой/удалением службы `ASTATHelper`.
+
+### Новые возможности ядра и сети
+- **Инспектор живых соединений (`telemetry.rs`, `controller.rs`):** реальный список активных сокетов (`/connections`) с доменом/IP, процессом, правилом, цепочкой и объёмом трафика; закрытие отдельного соединения (`DELETE /connections/{id}`) и сброс всех.
+- **Аудит утечек STUN/IPv4/IPv6/DNS (`pulse.rs`):** встроенный 20-байтный клиент RFC 5389 STUN UDP Binding Request (`stun.cloudflare.com:3478`, `stun.l.google.com:19302`) с проверкой совпадения IPv4/IPv6 и предупреждением о WebRTC в режиме System Proxy.
+- **Профили производительности, `.mrs` и Multi-Hop (`config_builder.rs`, `lib.rs`):** профили `balanced` / `low_latency` / `throughput` (настройка MTU, `tun.gso`, `gso-max-size`, `keep-alive-interval`, `tcp-concurrent`), поддержка `.mrs` `rule-providers` с безопасным fallback на `.dat`, цепочки `ProxyChain` через `dialer-proxy` с защитой от циклов, и авто-режим `graphics_quality: "auto"`.
+
 ## [3.4.0] — 2026-12-20
 
 ### Безопасность и целостность

@@ -794,6 +794,169 @@ fn format_anonymized_report(
     crate::runner::redact_sensitive(&lines.join("\n"))
 }
 
+// ---------- RFC 5389 STUN UDP Binding Request + Leak Audit ----------
+
+const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
+const STUN_BINDING_REQUEST: u16 = 0x0001;
+const STUN_BINDING_SUCCESS: u16 = 0x0101;
+const STUN_ATTR_MAPPED_ADDRESS: u16 = 0x0001;
+const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
+
+/// Builds a minimal RFC 5389 20-byte STUN Binding Request with a random 12-byte transaction ID.
+pub fn build_stun_binding_request(tx_id: [u8; 12]) -> [u8; 20] {
+    let mut pkt = [0u8; 20];
+    pkt[0..2].copy_from_slice(&STUN_BINDING_REQUEST.to_be_bytes());
+    pkt[2..4].copy_from_slice(&0u16.to_be_bytes());
+    pkt[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    pkt[8..20].copy_from_slice(&tx_id);
+    pkt
+}
+
+/// Parses `XOR-MAPPED-ADDRESS` (or fallback `MAPPED-ADDRESS`) from an RFC 5389 STUN Binding Response.
+pub fn parse_stun_binding_response(pkt: &[u8], expected_tx_id: [u8; 12]) -> Option<std::net::IpAddr> {
+    if pkt.len() < 20 {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([pkt[0], pkt[1]]);
+    let msg_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    let cookie = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+    if msg_type != STUN_BINDING_SUCCESS || cookie != STUN_MAGIC_COOKIE || pkt[8..20] != expected_tx_id {
+        return None;
+    }
+    let end = (20 + msg_len).min(pkt.len());
+    let mut offset = 20usize;
+    let mut fallback: Option<std::net::IpAddr> = None;
+
+    while offset + 4 <= end {
+        let attr_type = u16::from_be_bytes([pkt[offset], pkt[offset + 1]]);
+        let attr_len = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]) as usize;
+        offset += 4;
+        if offset + attr_len > end {
+            break;
+        }
+        let val = &pkt[offset..offset + attr_len];
+        if attr_type == STUN_ATTR_XOR_MAPPED_ADDRESS && val.len() >= 8 {
+            match val[1] {
+                0x01 if val.len() >= 8 => {
+                    let cookie_bytes = STUN_MAGIC_COOKIE.to_be_bytes();
+                    let ip = std::net::Ipv4Addr::new(
+                        val[4] ^ cookie_bytes[0],
+                        val[5] ^ cookie_bytes[1],
+                        val[6] ^ cookie_bytes[2],
+                        val[7] ^ cookie_bytes[3],
+                    );
+                    return Some(std::net::IpAddr::V4(ip));
+                }
+                0x02 if val.len() >= 20 => {
+                    let mut octs = [0u8; 16];
+                    let mut mask = [0u8; 16];
+                    mask[0..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+                    mask[4..16].copy_from_slice(&expected_tx_id);
+                    for i in 0..16 {
+                        octs[i] = val[4 + i] ^ mask[i];
+                    }
+                    return Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(octs)));
+                }
+                _ => {}
+            }
+        } else if attr_type == STUN_ATTR_MAPPED_ADDRESS && val.len() >= 8 && val[1] == 0x01 {
+            let ip = std::net::Ipv4Addr::new(val[4], val[5], val[6], val[7]);
+            fallback = Some(std::net::IpAddr::V4(ip));
+        }
+        // Attributes are padded to 4-byte boundaries.
+        offset += (attr_len + 3) & !3;
+    }
+    fallback
+}
+
+async fn probe_stun_server(addr: &str) -> Option<String> {
+    let mut tx_id = [0u8; 12];
+    getrandom::fill(&mut tx_id).ok()?;
+    let req = build_stun_binding_request(tx_id);
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    tokio::time::timeout(Duration::from_millis(2000), sock.send_to(&req, addr))
+        .await
+        .ok()?
+        .ok()?;
+    let mut buf = [0u8; 512];
+    let (n, _) = tokio::time::timeout(Duration::from_millis(2200), sock.recv_from(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    parse_stun_binding_response(&buf[..n], tx_id).map(|ip| ip.to_string())
+}
+
+async fn fetch_egress_ip(client: &reqwest::Client, url: &str) -> Option<String> {
+    let resp = client.get(url).timeout(Duration::from_secs(4)).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    let trimmed = text.trim();
+    trimmed.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string())
+}
+
+pub async fn run_leak_audit(
+    mode: PulseProbeMode,
+    baseline_country: Option<String>,
+    is_system_proxy: bool,
+) -> Result<crate::LeakAuditResult, String> {
+    let client = build_probe_client(mode)?;
+    let (ipv4, ipv6, stun_cf, stun_g, services) = tokio::join!(
+        fetch_egress_ip(&client, "https://api.ipify.org"),
+        fetch_egress_ip(&client, "https://api64.ipify.org"),
+        probe_stun_server("stun.cloudflare.com:3478"),
+        probe_stun_server("stun.l.google.com:19302"),
+        check_all_services(&client, mode),
+    );
+    let ipv6_only = ipv6.filter(|ip| ip.contains(':'));
+    let mut stun_ips = Vec::new();
+    for ip in [stun_cf, stun_g].into_iter().flatten() {
+        if !stun_ips.contains(&ip) {
+            stun_ips.push(ip);
+        }
+    }
+    let stun_mismatch = ipv4
+        .as_deref()
+        .is_some_and(|v4| stun_ips.iter().any(|s| s != v4 && !s.contains(':')));
+    let webrtc_risk = is_system_proxy || stun_mismatch;
+    let (cur_cc, _) = detect_geo_isp(&client).await;
+    let dns_leak_warning = baseline_country.as_deref() == Some("RU")
+        && cur_cc.as_deref() == Some("RU")
+        && mode != PulseProbeMode::DirectBaseline;
+    let has_leak = stun_mismatch || dns_leak_warning || ipv6_only.is_some();
+
+    let summary = if has_leak {
+        let mut parts = Vec::new();
+        if stun_mismatch {
+            parts.push("STUN отличается от IPv4");
+        }
+        if ipv6_only.is_some() {
+            parts.push("обнаружен внешний IPv6");
+        }
+        if dns_leak_warning {
+            parts.push("выходной регион совпадает с эталонным (RU)");
+        }
+        format!("Внимание: {}.", parts.join(", "))
+    } else if is_system_proxy {
+        "System Proxy активен: UDP/WebRTC могут идти мимо прокси.".to_string()
+    } else {
+        "Утечек IPv4/IPv6/STUN не обнаружено.".to_string()
+    };
+
+    Ok(crate::LeakAuditResult {
+        ipv4,
+        ipv6: ipv6_only,
+        stun_ips,
+        dns_leak_warning,
+        webrtc_risk,
+        has_leak,
+        summary,
+        services,
+        checked_at: Local::now().timestamp(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,5 +1042,36 @@ mod tests {
         assert!(!is_http_service_reachable(403));
         assert!(!is_http_service_reachable(451));
         assert!(!is_http_service_reachable(502));
+    }
+
+    #[test]
+    fn builds_and_parses_rfc5389_stun_binding_packets() {
+        let tx = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let req = build_stun_binding_request(tx);
+        assert_eq!(req.len(), 20);
+        assert_eq!(&req[0..2], &[0x00, 0x01]);
+        assert_eq!(&req[4..8], &STUN_MAGIC_COOKIE.to_be_bytes());
+        assert_eq!(&req[8..20], &tx);
+
+        // Craft XOR-MAPPED-ADDRESS response for 203.0.113.42
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
+        resp.extend_from_slice(&12u16.to_be_bytes());
+        resp.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+        resp.extend_from_slice(&tx);
+        resp.extend_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+        resp.extend_from_slice(&8u16.to_be_bytes());
+        resp.push(0x00);
+        resp.push(0x01); // IPv4
+        resp.extend_from_slice(&[0x12, 0x34]); // XORed port
+        let cb = STUN_MAGIC_COOKIE.to_be_bytes();
+        resp.extend_from_slice(&[203 ^ cb[0], 0 ^ cb[1], 113 ^ cb[2], 42 ^ cb[3]]);
+
+        assert_eq!(
+            parse_stun_binding_response(&resp, tx),
+            Some("203.0.113.42".parse().unwrap())
+        );
+        // Wrong transaction ID rejected
+        assert_eq!(parse_stun_binding_response(&resp, [0u8; 12]), None);
     }
 }

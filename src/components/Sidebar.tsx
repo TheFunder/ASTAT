@@ -5,6 +5,7 @@ import { Tooltip } from "./ui";
 const TOP_NAV: Array<{ tab: Tab; icon: IconName; label: string }> = [
   { tab: "home", icon: "home", label: "Главная" },
   { tab: "servers", icon: "servers", label: "Серверы" },
+  { tab: "connections", icon: "activity", label: "Соединения" },
   { tab: "zapret", icon: "zapret", label: "Zapret 2.0" },
   { tab: "traffic", icon: "traffic", label: "Трафик приложений" },
   { tab: "logs", icon: "logs", label: "Логи" },
@@ -29,7 +30,7 @@ export function Sidebar({
     ("Downloading" in updateState || "Downloaded" in updateState);
 
   return (
-    <aside className="sidebar glass">
+    <aside className="sidebar glass glass-reactive liquid-lens">
       <Tooltip tip="ASTAT" placement="right">
         <button
           type="button"

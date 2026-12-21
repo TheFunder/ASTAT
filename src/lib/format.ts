@@ -1,6 +1,83 @@
 import type { AppSettings, ConnectionState } from "../types";
 
-export const APP_VERSION = "3.4.0";
+export const APP_VERSION = "4.0.0";
+
+export function isPrivateOrLoopbackHost(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost") || host === "metadata.google.internal") {
+    return true;
+  }
+  // Unwrap IPv4-mapped IPv6
+  const mapped = host.startsWith("::ffff:") ? host.slice(7) : host;
+  if (/^(127\.|10\.|0\.|169\.254\.|192\.168\.)/.test(mapped)) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(mapped)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(mapped)) return true;
+  if (host === "::1" || host === "::" || host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) {
+    return true;
+  }
+  return false;
+}
+
+export function validateCustomDnsUrl(raw: string): { ok: boolean; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, error: "Введите DoH URL" };
+  if (/\s/.test(trimmed)) return { ok: false, error: "URL не должен содержать пробелы" };
+  if (!/^https:\/\//i.test(trimmed)) {
+    return { ok: false, error: "Требуется защищённый адрес https://..." };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (!parsed.hostname) return { ok: false, error: "Не указан домен в URL" };
+    if (parsed.username || parsed.password) {
+      return { ok: false, error: "Логин/пароль в DoH URL запрещены" };
+    }
+    if (isPrivateOrLoopbackHost(parsed.hostname)) {
+      return { ok: false, error: "Локальные и служебные адреса запрещены" };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: "Некорректный формат URL" };
+  }
+}
+
+export function validateCustomRuleInput(
+  kind: "DOMAIN-SUFFIX" | "DOMAIN" | "IP-CIDR" | "PROCESS-NAME",
+  rawValue: string,
+): { ok: boolean; error?: string } {
+  const target = rawValue.trim();
+  if (!target) return { ok: false, error: "Укажите домен, IP-CIDR или имя процесса" };
+  if (/[,\r\n\t\s]/.test(target) || target.length > 160) {
+    return { ok: false, error: "Значение содержит пробелы или недопустимые символы" };
+  }
+  if (kind === "IP-CIDR") {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(target);
+    if (m) {
+      const octets = [m[1], m[2], m[3], m[4]].map(Number);
+      const mask = Number(m[5]);
+      if (octets.some((o) => o > 255) || mask > 32) {
+        return { ok: false, error: "Некорректный IPv4 CIDR (октеты 0–255, маска 0–32)" };
+      }
+      return { ok: true };
+    }
+    const v6 = /^([0-9a-fA-F:]+)\/(\d{1,3})$/.exec(target);
+    if (v6 && v6[1].includes(":") && Number(v6[2]) <= 128) {
+      return { ok: true };
+    }
+    return { ok: false, error: "Формат IP-CIDR, например: 192.168.10.0/24 или 2001:db8::/32" };
+  }
+  if (kind === "PROCESS-NAME") {
+    if (target.includes("..") || target.includes("/") || target.includes("\\")) {
+      return { ok: false, error: "Укажите только имя файла процесса (без пути)" };
+    }
+    return { ok: true };
+  }
+  // DOMAIN / DOMAIN-SUFFIX
+  if (target.includes("..") || target.includes("/") || target.includes("\\") || !target.includes(".")) {
+    return { ok: false, error: "Укажите корректный домен (например: example.com)" };
+  }
+  return { ok: true };
+}
 
 export function formatExpiry(expireTs: number | null): {
   label: string;

@@ -11,11 +11,13 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config_builder::{
-    build_citrus_config_with_settings, normalize_client_fingerprint, normalize_tun_stack,
-    validate_custom_rule, validate_doh_url,
+    build_citrus_config_with_settings, is_valid_proxy_chain, normalize_client_fingerprint,
+    normalize_graphics_quality, normalize_perf_profile, normalize_tun_stack, validate_custom_rule,
+    validate_doh_url,
 };
 use crate::pulse::{
-    PulseProbeMode, PulseSample, PulseStage, PulseState, compute_pulse_verdict, run_pulse_sample,
+    PulseProbeMode, PulseSample, PulseStage, PulseState, compute_pulse_verdict, run_leak_audit,
+    run_pulse_sample,
 };
 use crate::runner::{LogBuffer, ProcessRunner, discover_zapret_presets, push_log};
 use crate::subs::{
@@ -23,8 +25,9 @@ use crate::subs::{
     now_label, parse_subscription_payload, save_config, stable_id,
 };
 use crate::telemetry::{
-    TelemetryState, check_github_updates, close_citrus_connections, download_update_installer,
-    graceful_disable_tun, measure_citrus_proxy_delay, measure_tcp_delay, select_citrus_proxy,
+    TelemetryState, check_github_updates, close_citrus_connection, close_citrus_connections,
+    download_update_installer, graceful_disable_tun, measure_citrus_proxy_delay, measure_tcp_delay,
+    select_citrus_proxy,
 };
 use crate::win_sys::{
     ProcessJob, cleanup_stale_proxy_on_startup, disable_system_proxy, enable_system_proxy,
@@ -33,8 +36,8 @@ use crate::win_sys::{
     remove_runtime_citrus_config, set_autostart,
 };
 use crate::{
-    CLASH_API_ADDR, ConnectionMode, ConnectionState, LogLevel, ServerNode, StoredConfig,
-    Subscription, UiAction, UiSnapshot, UpdateState, paths,
+    CLASH_API_ADDR, ConnectionMode, ConnectionState, LeakAuditResult, LogLevel, ProxyChain,
+    ServerNode, StoredConfig, Subscription, UiAction, UiSnapshot, UpdateState, paths,
 };
 
 mod futures_bridge {
@@ -75,6 +78,7 @@ impl CoreHandle {
         let initial_snap = UiSnapshot {
             connection: ConnectionState::Disconnected,
             is_admin: admin,
+            helper_available: false,
             settings: stored.settings.clone(),
             subscriptions: stored.subscriptions.clone(),
             nodes: stored.nodes.clone(),
@@ -162,8 +166,13 @@ enum InternalEvent {
         tag: String,
         path: String,
         notes: String,
+        sha256: Option<String>,
     },
     UpdateFailed(String),
+    LeakAuditDone {
+        gen: u64,
+        res: Result<LeakAuditResult, String>,
+    },
     PulseProgress {
         gen: u64,
         pct: u8,
@@ -274,14 +283,21 @@ async fn run_backend_loop(
     let mut failover_in_flight = false;
     let mut failover_source_id: Option<String> = None;
     let mut subs_in_flight: usize = 0;
-    let mut downloaded_update_sha256: Option<String> = None;
     let mut pulse_gen: u64 = 0;
+    let mut leak_audit_gen: u64 = 0;
     let mut ui_sleeping = false;
     let mut consecutive_ping_failures: u32 = 0;
     let mut next_ping_at = tokio::time::Instant::now() + Duration::from_secs(12);
     let mut next_update_at = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut pulse_job: Option<tokio::task::JoinHandle<()>> = None;
     let mut recovery = RecoveryTracker::new(Local::now().timestamp());
+    {
+        let snap_helper = Arc::clone(&snapshot);
+        tokio::spawn(async move {
+            let avail = crate::helper_client::is_helper_available_async().await;
+            snap_helper.write().helper_available = avail;
+        });
+    }
 
     // Auto-start Zapret or Relay if enabled in settings
     if cfg.settings.zapret_enabled {
@@ -824,10 +840,13 @@ async fn run_backend_loop(
                                                 new_node.name
                                             ),
                                         );
-                                        connected_server = Some(new_node);
+                                        connected_server = Some(new_node.clone());
                                         consecutive_ping_failures = 0;
                                         next_ping_at =
                                             tokio::time::Instant::now() + Duration::from_secs(12);
+                                        if cfg.settings.kill_switch_enabled {
+                                            sync_kill_switch(&cfg, Some(&new_node), true, &logs, &snapshot).await;
+                                        }
                                         true
                                     } else {
                                         false
@@ -898,7 +917,6 @@ async fn run_backend_loop(
                                         snapshot.write().update_state = UpdateState::Failed(msg);
                                         continue;
                                     }
-                                    downloaded_update_sha256 = expected_sha.clone();
                                     snapshot.write().update_state = UpdateState::Downloading {
                                         tag: tag.clone(),
                                         progress_pct: 0,
@@ -939,6 +957,7 @@ async fn run_backend_loop(
                                                     tag,
                                                     path: path.to_string_lossy().to_string(),
                                                     notes,
+                                                    sha256: expected_sha,
                                                 });
                                             }
                                             Err(err) => {
@@ -970,7 +989,7 @@ async fn run_backend_loop(
                             total,
                         };
                     }
-                    InternalEvent::UpdateDownloaded { tag, path, notes } => {
+                    InternalEvent::UpdateDownloaded { tag, path, notes, sha256 } => {
                         push_log(
                             &logs,
                             "upd",
@@ -981,7 +1000,23 @@ async fn run_backend_loop(
                             tag,
                             installer_path: path,
                             notes,
+                            sha256,
                         };
+                    }
+                    InternalEvent::LeakAuditDone { gen, res } => {
+                        if gen == leak_audit_gen {
+                            let mut s = snapshot.write();
+                            s.leak_audit_running = false;
+                            match res {
+                                Ok(report) => {
+                                    push_log(&logs, "pulse", LogLevel::Info, format!("Аудит утечек: {}", report.summary));
+                                    s.leak_audit = Some(report);
+                                }
+                                Err(err) => {
+                                    push_log(&logs, "pulse", LogLevel::Warn, format!("Аудит утечек не удался: {err}"));
+                                }
+                            }
+                        }
                     }
                     InternalEvent::UpdateFailed(msg) => {
                         push_log(&logs, "upd", LogLevel::Warn, msg.clone());
@@ -1115,7 +1150,12 @@ async fn run_backend_loop(
                                 &mut active_proxy_map,
                                 &logs,
                             ) {
-                                Ok(()) => recovery.on_connecting_started(now_mono),
+                                Ok(()) => {
+                                    recovery.on_connecting_started(now_mono);
+                                    if cfg.settings.kill_switch_enabled {
+                                        sync_kill_switch(&cfg, Some(&node), true, &logs, &snapshot).await;
+                                    }
+                                }
                                 Err(err) => {
                                     recovery.connecting_since = None;
                                     let _ = recovery.schedule_retry(now_mono, &err);
@@ -1129,6 +1169,9 @@ async fn run_backend_loop(
                     UiAction::QuickConnect => {
                         if matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
                             recovery.on_user_disconnect();
+                            if cfg.settings.kill_switch_enabled {
+                                sync_kill_switch(&cfg, None, false, &logs, &snapshot).await;
+                            }
                             graceful_disable_tun_if_needed(
                                 &http,
                                 cfg.settings.connection_mode == ConnectionMode::VpnTun,
@@ -1152,7 +1195,12 @@ async fn run_backend_loop(
                                 &mut active_proxy_map,
                                 &logs,
                             ) {
-                                Ok(()) => recovery.on_connecting_started(now_mono),
+                                Ok(()) => {
+                                    recovery.on_connecting_started(now_mono);
+                                    if cfg.settings.kill_switch_enabled {
+                                        sync_kill_switch(&cfg, Some(&node), true, &logs, &snapshot).await;
+                                    }
+                                }
                                 Err(err) => {
                                     recovery.connecting_since = None;
                                     let _ = recovery.schedule_retry(now_mono, &err);
@@ -1165,6 +1213,9 @@ async fn run_backend_loop(
                     }
                     UiAction::Disconnect => {
                         recovery.on_user_disconnect();
+                        if cfg.settings.kill_switch_enabled {
+                            sync_kill_switch(&cfg, None, false, &logs, &snapshot).await;
+                        }
                         graceful_disable_tun_if_needed(
                             &http,
                             cfg.settings.connection_mode == ConnectionMode::VpnTun,
@@ -1192,6 +1243,9 @@ async fn run_backend_loop(
                                         ping_in_flight = true;
                                         next_ping_at = tokio::time::Instant::now() + Duration::from_secs(12);
                                         spawn_active_ping(&http, &ev_tx, &node, Some(proxy_name));
+                                        if cfg.settings.kill_switch_enabled {
+                                            sync_kill_switch(&cfg, Some(&node), true, &logs, &snapshot).await;
+                                        }
                                         push_log(
                                             &logs,
                                             "core",
@@ -1235,6 +1289,9 @@ async fn run_backend_loop(
                         }
                         cfg.nodes.retain(|n| n.id != id);
                         cfg.settings.favorite_server_ids.retain(|x| x != &id);
+                        cfg.settings
+                            .proxy_chains
+                            .retain(|c| c.entry_node_id != id && c.exit_node_id != id);
                         if cfg.settings.selected_server_id.as_deref() == Some(&id) {
                             cfg.settings.selected_server_id = cfg.nodes.first().map(|n| n.id.clone());
                         }
@@ -1535,6 +1592,10 @@ async fn run_backend_loop(
                             cfg.settings
                                 .favorite_server_ids
                                 .retain(|fid| cfg.nodes.iter().any(|n| &n.id == fid));
+                            cfg.settings.proxy_chains.retain(|c| {
+                                cfg.nodes.iter().any(|n| n.id == c.entry_node_id)
+                                    && cfg.nodes.iter().any(|n| n.id == c.exit_node_id)
+                            });
                             if let Some(active) = connected_server.as_ref() {
                                 if !cfg.nodes.iter().any(|n| n.id == active.id) {
                                     recovery.on_user_disconnect();
@@ -1855,6 +1916,199 @@ async fn run_backend_loop(
                             ).await;
                         }
                     }
+                    UiAction::SetGraphicsQuality(q) => {
+                        cfg.settings.graphics_quality = normalize_graphics_quality(&q).to_string();
+                        let _ = save_config(&cfg);
+                    }
+                    UiAction::SetPerfProfile(p) => {
+                        let clean = normalize_perf_profile(&p);
+                        let changed = cfg.settings.perf_profile != clean;
+                        cfg.settings.perf_profile = clean.to_string();
+                        let _ = save_config(&cfg);
+                        if changed && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
+                            let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                            restart_active_connection(
+                                is_tun, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                            ).await;
+                        }
+                    }
+                    UiAction::SetUseMrsRules(v) => {
+                        let changed = cfg.settings.use_mrs_rules != v;
+                        cfg.settings.use_mrs_rules = v;
+                        let _ = save_config(&cfg);
+                        if changed && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
+                            let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                            restart_active_connection(
+                                is_tun, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                            ).await;
+                        }
+                    }
+                    UiAction::SetKillSwitchEnabled(v) => {
+                        cfg.settings.kill_switch_enabled = v;
+                        let _ = save_config(&cfg);
+                        let is_active = matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting);
+                        sync_kill_switch(&cfg, connected_server.as_ref(), is_active, &logs, &snapshot).await;
+                    }
+                    UiAction::AddProxyChain { name, entry_node_id, exit_node_id } => {
+                        let chain = ProxyChain {
+                            id: stable_id("chain", &format!("{name}:{entry_node_id}:{exit_node_id}")),
+                            name: name.trim().to_string(),
+                            entry_node_id,
+                            exit_node_id,
+                        };
+                        if is_valid_proxy_chain(&chain, &cfg.nodes, &cfg.settings.proxy_chains) {
+                            let cname = chain.name.clone();
+                            cfg.settings.proxy_chains.push(chain);
+                            let _ = save_config(&cfg);
+                            push_log(&logs, "core", LogLevel::Info, format!("Добавлена цепочка «{cname}»"));
+                            if matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
+                                let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                                restart_active_connection(
+                                    is_tun, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                    &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                                ).await;
+                            }
+                        } else {
+                            push_log(&logs, "core", LogLevel::Warn, "Некорректная цепочка (совпадают серверы, цикл или дубликат)");
+                        }
+                    }
+                    UiAction::DeleteProxyChain(id) => {
+                        let prev = cfg.settings.proxy_chains.len();
+                        cfg.settings.proxy_chains.retain(|c| c.id != id);
+                        if cfg.settings.proxy_chains.len() != prev {
+                            let _ = save_config(&cfg);
+                            if matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
+                                let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                                restart_active_connection(
+                                    is_tun, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                    &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                                ).await;
+                            }
+                        }
+                    }
+                    UiAction::CloseConnection(id) => {
+                        if conn_state == ConnectionState::Connected {
+                            let ok = close_citrus_connection(&http, CLASH_API_ADDR, &id).await;
+                            if ok {
+                                if let Some(sm) = telemetry.poll(&http, CLASH_API_ADDR).await {
+                                    sync_snapshot(
+                                        &snapshot, &cfg, &conn_state, connected_since, &connected_server,
+                                        &mut runner, active_zapret.clone(), &logs, Some(sm),
+                                    );
+                                    wake();
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    UiAction::CloseAllConnections => {
+                        if conn_state == ConnectionState::Connected {
+                            close_citrus_connections(&http, CLASH_API_ADDR).await;
+                            snapshot.write().connections.clear();
+                            push_log(&logs, "core", LogLevel::Info, "Все активные соединения закрыты");
+                        }
+                    }
+                    UiAction::RunLeakAudit => {
+                        leak_audit_gen = leak_audit_gen.wrapping_add(1);
+                        let gen = leak_audit_gen;
+                        snapshot.write().leak_audit_running = true;
+                        let probe_mode = if conn_state == ConnectionState::Connected {
+                            match cfg.settings.connection_mode {
+                                ConnectionMode::VpnTun => PulseProbeMode::SystemTunOrZapret,
+                                ConnectionMode::SystemProxy | ConnectionMode::Local => PulseProbeMode::LocalProxy,
+                            }
+                        } else if active_zapret.is_some() {
+                            PulseProbeMode::SystemTunOrZapret
+                        } else {
+                            PulseProbeMode::DirectBaseline
+                        };
+                        let is_sys_proxy = conn_state == ConnectionState::Connected
+                            && cfg.settings.connection_mode == ConnectionMode::SystemProxy;
+                        let base_cc = snapshot
+                            .read()
+                            .pulse
+                            .baseline
+                            .as_ref()
+                            .and_then(|b| b.country_code.clone());
+                        let etx = ev_tx.clone();
+                        tokio::spawn(async move {
+                            let res = run_leak_audit(probe_mode, base_cc, is_sys_proxy).await;
+                            let _ = etx.send(InternalEvent::LeakAuditDone { gen, res });
+                        });
+                    }
+                    UiAction::ExportBackup { path, passphrase } => {
+                        match crate::backup::export_backup_to_file(&cfg, &path, &passphrase) {
+                            Ok(saved) => {
+                                let msg = format!("Резервная копия сохранена: {}", saved.file_name().and_then(|n| n.to_str()).unwrap_or("backup.astatbak"));
+                                snapshot.write().last_backup_notice = Some(msg.clone());
+                                push_log(&logs, "sys", LogLevel::Info, msg);
+                            }
+                            Err(e) => {
+                                snapshot.write().last_backup_notice = Some(format!("Ошибка экспорта: {e}"));
+                                push_log(&logs, "sys", LogLevel::Error, e);
+                            }
+                        }
+                    }
+                    UiAction::ImportBackup { path, passphrase } => {
+                        match crate::backup::import_backup_from_file(&path, &passphrase) {
+                            Ok(imported_raw) => {
+                                recovery.on_user_disconnect();
+                                if cfg.settings.kill_switch_enabled {
+                                    sync_kill_switch(&cfg, None, false, &logs, &snapshot).await;
+                                }
+                                graceful_disable_tun_if_needed(
+                                    &http,
+                                    cfg.settings.connection_mode == ConnectionMode::VpnTun,
+                                    &conn_state,
+                                )
+                                .await;
+                                stop_connection(
+                                    &mut runner,
+                                    &mut telemetry,
+                                    &mut conn_state,
+                                    &mut connected_since,
+                                    &mut connected_server,
+                                    &mut active_proxy_map,
+                                );
+                                let (mut imported, _) = crate::subs::sanitize_loaded_config(imported_raw);
+                                // Align OS-backed toggles to real local system state rather than blindly trusting imported flags.
+                                imported.settings.auto_start_with_windows = is_autostart_enabled();
+                                imported.settings.kill_switch_enabled = false;
+                                let sel_ok = imported
+                                    .settings
+                                    .selected_server_id
+                                    .as_deref()
+                                    .is_some_and(|id| imported.nodes.iter().any(|n| n.id == id));
+                                if !sel_ok {
+                                    imported.settings.selected_server_id =
+                                        imported.nodes.first().map(|n| n.id.clone());
+                                }
+                                let nodes_copy = imported.nodes.clone();
+                                imported.settings.proxy_chains.retain(|c| {
+                                    c.entry_node_id != c.exit_node_id
+                                        && nodes_copy.iter().any(|n| n.id == c.entry_node_id)
+                                        && nodes_copy.iter().any(|n| n.id == c.exit_node_id)
+                                });
+                                let node_cnt = imported.nodes.len();
+                                let sub_cnt = imported.subscriptions.len();
+                                if let Err(e) = save_config(&imported) {
+                                    snapshot.write().last_backup_notice = Some(format!("Ошибка сохранения: {e}"));
+                                    push_log(&logs, "sys", LogLevel::Error, e);
+                                } else {
+                                    cfg = imported;
+                                    let msg = format!("Резервная копия загружена: {sub_cnt} подп., {node_cnt} серв.");
+                                    snapshot.write().last_backup_notice = Some(msg.clone());
+                                    push_log(&logs, "sys", LogLevel::Info, msg);
+                                }
+                            }
+                            Err(e) => {
+                                snapshot.write().last_backup_notice = Some(format!("Ошибка импорта: {e}"));
+                                push_log(&logs, "sys", LogLevel::Error, e);
+                            }
+                        }
+                    }
                     UiAction::SetAutoConnect(v) => {
                         cfg.settings.auto_connect_on_start = v;
                         let _ = save_config(&cfg);
@@ -1972,6 +2226,7 @@ async fn run_backend_loop(
                         if let UpdateState::Downloaded {
                             tag,
                             installer_path,
+                            sha256,
                             ..
                         } = cur_upd
                         {
@@ -1997,7 +2252,7 @@ async fn run_backend_loop(
                             match launch_update_installer(
                                 &installer_path,
                                 &tag,
-                                downloaded_update_sha256.as_deref(),
+                                sha256.as_deref(),
                             ) {
                                 Ok(()) => {
                                     push_log(
@@ -2085,6 +2340,9 @@ async fn run_backend_loop(
                     }
                     UiAction::Shutdown => {
                         recovery.on_user_disconnect();
+                        if cfg.settings.kill_switch_enabled {
+                            sync_kill_switch(&cfg, None, false, &logs, &snapshot).await;
+                        }
                         graceful_disable_tun_if_needed(
                             &http,
                             cfg.settings.connection_mode == ConnectionMode::VpnTun,
@@ -2166,6 +2424,105 @@ fn pick_fastest_or_selected(cfg: &StoredConfig) -> Option<ServerNode> {
         .min_by_key(|n| n.delay_ms.unwrap_or(u32::MAX))
         .cloned()
         .or_else(|| select_node_for_connect(cfg))
+}
+
+async fn resolve_host_ips(host: &str) -> Vec<String> {
+    let clean = host.trim().trim_matches(['[', ']']);
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        return vec![ip.to_string()];
+    }
+    let mut out = Vec::new();
+    if let Ok(Ok(addrs)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::lookup_host((clean, 443)),
+    )
+    .await
+    {
+        for sa in addrs {
+            let s = sa.ip().to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+async fn sync_kill_switch(
+    cfg: &StoredConfig,
+    active_node: Option<&ServerNode>,
+    is_active: bool,
+    logs: &LogBuffer,
+    snapshot: &Arc<RwLock<UiSnapshot>>,
+) {
+    let avail = crate::helper_client::is_helper_available_async().await;
+    snapshot.write().helper_available = avail;
+    if !avail {
+        if cfg.settings.kill_switch_enabled {
+            push_log(
+                logs,
+                "sys",
+                LogLevel::Warn,
+                "Kill Switch сохранён, но фоновая служба helper не запущена",
+            );
+        }
+        return;
+    }
+
+    if !cfg.settings.kill_switch_enabled || !is_active {
+        let _ = crate::helper_client::apply_kill_switch_async(false, Vec::new()).await;
+        if cfg.settings.kill_switch_enabled && !is_active {
+            push_log(
+                logs,
+                "sys",
+                LogLevel::Info,
+                "Kill Switch переведён в режим ожидания (активируется при подключении)",
+            );
+        }
+        return;
+    }
+
+    let mut allowed_ips = Vec::new();
+    if let Some(node) = active_node {
+        for ip in resolve_host_ips(&node.server).await {
+            if !allowed_ips.contains(&ip) {
+                allowed_ips.push(ip);
+            }
+        }
+        // Include chain entry node IPs if any proxy chain exits via this node.
+        for chain in &cfg.settings.proxy_chains {
+            if chain.exit_node_id == node.id {
+                if let Some(entry) = cfg.nodes.iter().find(|n| n.id == chain.entry_node_id) {
+                    for ip in resolve_host_ips(&entry.server).await {
+                        if !allowed_ips.contains(&ip) && allowed_ips.len() < 32 {
+                            allowed_ips.push(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if allowed_ips.is_empty() {
+        push_log(
+            logs,
+            "sys",
+            LogLevel::Warn,
+            "Kill Switch не активирован: не удалось разрешить IP-адрес сервера (защита от полной блокировки сети)",
+        );
+        let _ = crate::helper_client::apply_kill_switch_async(false, Vec::new()).await;
+        return;
+    }
+
+    match crate::helper_client::apply_kill_switch_async(true, allowed_ips).await {
+        Ok(()) => push_log(logs, "sys", LogLevel::Info, "Kill Switch активирован"),
+        Err(e) => push_log(logs, "sys", LogLevel::Warn, e),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2391,12 +2748,14 @@ fn sync_snapshot(
         s.session_down = 0;
         s.session_up = 0;
         s.app_traffic.clear();
+        s.connections.clear();
     } else if let Some(sm) = sample {
         s.download_bps = sm.download_bps;
         s.upload_bps = sm.upload_bps;
         s.session_down = sm.session_down;
         s.session_up = sm.session_up;
         s.app_traffic = sm.app_traffic;
+        s.connections = sm.connections;
     }
 }
 

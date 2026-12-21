@@ -10,7 +10,7 @@ import {
   humanizeError,
   protocolChip,
 } from "../lib/format";
-import { CountryFlag, Icon } from "../components/Icons";
+import { CountryFlag, Icon, StatusGlyph } from "../components/Icons";
 import { StateCard, Toggle, useTicker } from "../components/ui";
 import type { RippleOrigin } from "../components/GlassBackdrop";
 
@@ -232,16 +232,18 @@ export function HomePage({
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3 flex-[1.08] min-h-[248px]">
           {/* Left Hero Connection Panel */}
           <div
-            className="glass md:col-span-7 relative overflow-hidden flex flex-col justify-between"
+            className={`glass glass-reactive liquid-lens hero-rim md:col-span-7 relative overflow-hidden flex flex-col justify-between ${isConnected ? "connected" : ""}`}
             style={{ borderRadius: 24, padding: 18 }}
           >
 
             {/* Status + Timer */}
             <div className="flex items-center gap-2 relative z-10">
-              <span
-                className={`dot ${isConnected ? "dot-live" : ""}`}
-                style={{ background: dotColor }}
-              />
+              <span style={{ color: dotColor }} className="shrink-0 grid place-items-center">
+                <StatusGlyph
+                  state={isConnected ? "connected" : isConnecting ? "connecting" : isErrored ? "error" : "off"}
+                  size={16}
+                />
+              </span>
               <span
                 className="text-[12.5px] font-semibold truncate flex-1"
                 style={{ color: isErrored ? "var(--danger)" : "var(--text-2)" }}
@@ -402,7 +404,7 @@ export function HomePage({
 
           {/* Right Mode Switches Panel */}
           <div
-            className="glass md:col-span-5 flex flex-col justify-between overflow-hidden"
+            className="glass glass-reactive md:col-span-5 flex flex-col justify-between overflow-hidden"
             style={{ borderRadius: 24 }}
           >
             <div className="px-4 pt-3.5 pb-1 flex items-center justify-between shrink-0">

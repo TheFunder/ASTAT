@@ -3,11 +3,55 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    AppSettings, CLASH_API_ADDR, ConnectionMode, MIXED_PROXY_PORT, Protocol, RoutingMode,
-    ServerNode, clash_api_secret,
+    AppSettings, CLASH_API_ADDR, ConnectionMode, MIXED_PROXY_PORT, Protocol, ProxyChain,
+    RoutingMode, ServerNode, clash_api_secret,
 };
 
 pub const YANDEX_DOH_URL: &str = "https://common.dot.dns.yandex.net/dns-query";
+
+pub fn normalize_perf_profile(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low_latency" => "low_latency",
+        "throughput" => "throughput",
+        _ => "balanced",
+    }
+}
+
+pub fn normalize_graphics_quality(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "high" => "high",
+        "balanced" => "balanced",
+        "lite" => "lite",
+        _ => "auto",
+    }
+}
+
+fn perf_tuning(profile: &str) -> (u16, u16) {
+    // Returns (tun_mtu, keep_alive_interval_secs)
+    match normalize_perf_profile(profile) {
+        "low_latency" => (1420, 15),
+        "throughput" => (9000, 60),
+        _ => (1500, 30),
+    }
+}
+
+/// Validates a multi-hop proxy chain (`entry != exit`, both exist, no duplicate/cycle).
+pub fn is_valid_proxy_chain(chain: &ProxyChain, nodes: &[ServerNode], existing: &[ProxyChain]) -> bool {
+    let name = chain.name.trim();
+    if name.is_empty() || name.len() > 80 || chain.entry_node_id == chain.exit_node_id {
+        return false;
+    }
+    if !nodes.iter().any(|n| n.id == chain.entry_node_id)
+        || !nodes.iter().any(|n| n.id == chain.exit_node_id)
+    {
+        return false;
+    }
+    // Reject duplicate chain edges or 2-node reverse cycles (`A->B` + `B->A`).
+    !existing.iter().any(|c| {
+        (c.entry_node_id == chain.entry_node_id && c.exit_node_id == chain.exit_node_id)
+            || (c.entry_node_id == chain.exit_node_id && c.exit_node_id == chain.entry_node_id)
+    })
+}
 
 /// Validates a custom DoH URL (`https://` only, no userinfo/control chars/whitespace, valid host).
 pub fn validate_doh_url(raw: &str) -> Option<String> {
@@ -207,6 +251,47 @@ pub fn build_citrus_config_with_settings(
     }
 
     let tun_enable = mode == ConnectionMode::VpnTun;
+    let (tun_mtu, keep_alive_interval) = perf_tuning(&settings.perf_profile);
+
+    // Emit multi-hop ProxyChain outbounds via `dialer-proxy` (cycle-guarded).
+    let nodes_by_id: HashMap<&str, &ServerNode> =
+        all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut chain_names = Vec::new();
+    for chain in &settings.proxy_chains {
+        if chain.entry_node_id == chain.exit_node_id {
+            continue;
+        }
+        let (Some(entry_name), Some(exit_node)) = (
+            id_to_name.get(&chain.entry_node_id).cloned(),
+            nodes_by_id.get(chain.exit_node_id.as_str()).copied(),
+        ) else {
+            continue;
+        };
+        if reject_insecure && (exit_node.skip_cert_verify || exit_node.insecure) {
+            continue;
+        }
+        if !crate::subs::is_valid_server_host(&exit_node.server) {
+            continue;
+        }
+        let base_chain = if chain.name.trim().is_empty() {
+            format!("Chain {}", exit_node.name)
+        } else {
+            format!("Chain: {}", chain.name.trim())
+        };
+        let mut candidate = base_chain.clone();
+        let mut suffix = 2usize;
+        while !used_names_lower.insert(candidate.to_ascii_lowercase()) {
+            candidate = format!("{base_chain} #{suffix}");
+            suffix += 1;
+        }
+        let mut chain_proxy = node_to_citrus_proxy_named_opts(exit_node, &candidate, reject_insecure);
+        if let Some(obj) = chain_proxy.as_object_mut() {
+            obj.insert("dialer-proxy".to_string(), json!(entry_name));
+        }
+        proxies_json.push(chain_proxy);
+        chain_names.push(candidate.clone());
+        id_to_name.insert(chain.id.clone(), candidate);
+    }
 
     let mut rules = vec![
         Value::String("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".to_string()),
@@ -280,6 +365,7 @@ pub fn build_citrus_config_with_settings(
 
     let mut proxy_groups = Vec::new();
     let mut select_proxies = proxy_names.clone();
+    select_proxies.extend(chain_names.iter().cloned());
     if settings.auto_fastest_enabled && !proxy_names.is_empty() {
         proxy_groups.push(json!({
             "name": "AUTO",
@@ -297,6 +383,66 @@ pub fn build_citrus_config_with_settings(
         "proxies": select_proxies
     }));
 
+    let mut rule_providers = Map::new();
+    if settings.use_mrs_rules {
+        let rules_dir = crate::paths::core_dir().join("rules");
+        let local_ru = rules_dir.join("category-ru.mrs");
+        let local_ads = rules_dir.join("category-ads-all.mrs");
+        if local_ru.is_file() {
+            rule_providers.insert(
+                "ru-direct".to_string(),
+                json!({
+                    "type": "file",
+                    "behavior": "domain",
+                    "format": "mrs",
+                    "path": "./rules/category-ru.mrs"
+                }),
+            );
+            if routing == RoutingMode::AllExceptRu {
+                rules.insert(0, Value::String("RULE-SET,ru-direct,DIRECT".to_string()));
+            } else if routing == RoutingMode::OnlyRu {
+                rules.insert(0, Value::String("RULE-SET,ru-direct,PROXY".to_string()));
+            }
+        } else {
+            rule_providers.insert(
+                "ru-direct".to_string(),
+                json!({
+                    "type": "http",
+                    "behavior": "domain",
+                    "format": "mrs",
+                    "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ru.mrs",
+                    "path": "./rules/category-ru.mrs",
+                    "interval": 86400
+                }),
+            );
+        }
+        if settings.adblock_enabled {
+            if local_ads.is_file() {
+                rule_providers.insert(
+                    "ads-reject".to_string(),
+                    json!({
+                        "type": "file",
+                        "behavior": "domain",
+                        "format": "mrs",
+                        "path": "./rules/category-ads-all.mrs"
+                    }),
+                );
+            } else {
+                rule_providers.insert(
+                    "ads-reject".to_string(),
+                    json!({
+                        "type": "http",
+                        "behavior": "domain",
+                        "format": "mrs",
+                        "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-all.mrs",
+                        "path": "./rules/category-ads-all.mrs",
+                        "interval": 86400
+                    }),
+                );
+            }
+        }
+    }
+
     let mut cfg = json!({
         "mixed-port": MIXED_PROXY_PORT,
         "allow-lan": false,
@@ -304,6 +450,8 @@ pub fn build_citrus_config_with_settings(
         "log-level": if cfg!(debug_assertions) { "info" } else { "warning" },
         "ipv6": false,
         "unified-delay": true,
+        "tcp-concurrent": true,
+        "keep-alive-interval": keep_alive_interval,
         "external-controller": CLASH_API_ADDR,
         "secret": clash_api_secret(),
         "geodata-mode": true,
@@ -358,6 +506,9 @@ pub fn build_citrus_config_with_settings(
             "enable": tun_enable,
             "device": "ASTAT",
             "stack": tun_stack,
+            "mtu": tun_mtu,
+            "gso": true,
+            "gso-max-size": 65536,
             "inet6-address": [
                 "fdfe:dcba:9876::1/126"
             ],
@@ -381,6 +532,12 @@ pub fn build_citrus_config_with_settings(
         "proxy-groups": proxy_groups,
         "rules": rules
     });
+
+    if !rule_providers.is_empty() {
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert("rule-providers".to_string(), Value::Object(rule_providers));
+        }
+    }
 
     if let Some(fp) = normalize_client_fingerprint(&settings.client_fingerprint) {
         if let Some(obj) = cfg.as_object_mut() {
@@ -982,5 +1139,58 @@ mod tests {
         assert!(validate_custom_rule("IP-CIDR,999.0.0.1/24,DIRECT").is_none());
         assert!(validate_custom_rule("DOMAIN,example.com,ALLOW").is_none());
         assert!(validate_custom_rule("PROCESS-NAME,..\\evil.exe,DIRECT").is_none());
+    }
+
+    #[test]
+    fn builds_perf_profile_mrs_providers_and_proxy_chains() {
+        let entry = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@entry.example.com:443?security=tls&sni=entry.example.com#Entry",
+            "G",
+        )
+        .unwrap();
+        let exit = parse_uri(
+            "trojan://pw@exit.example.com:443?sni=exit.example.com#Exit",
+            "G",
+        )
+        .unwrap();
+        let chain = ProxyChain {
+            id: "chain-1".to_string(),
+            name: "DoubleHop".to_string(),
+            entry_node_id: entry.id.clone(),
+            exit_node_id: exit.id.clone(),
+        };
+        assert!(is_valid_proxy_chain(&chain, &[entry.clone(), exit.clone()], &[]));
+        let reverse = ProxyChain {
+            id: "chain-2".to_string(),
+            name: "Loop".to_string(),
+            entry_node_id: exit.id.clone(),
+            exit_node_id: entry.id.clone(),
+        };
+        assert!(!is_valid_proxy_chain(&reverse, &[entry.clone(), exit.clone()], std::slice::from_ref(&chain)));
+
+        let settings = AppSettings {
+            connection_mode: ConnectionMode::VpnTun,
+            perf_profile: "throughput".to_string(),
+            use_mrs_rules: true,
+            adblock_enabled: true,
+            proxy_chains: vec![chain],
+            ..Default::default()
+        };
+        let (cfg, map) = build_citrus_config_with_settings(&entry.clone(), &[entry, exit], &settings);
+        assert_eq!(cfg["tun"]["mtu"], 9000);
+        assert_eq!(cfg["tun"]["gso"], true);
+        assert_eq!(cfg["tun"]["gso-max-size"], 65536);
+        assert_eq!(cfg["keep-alive-interval"], 60);
+        assert_eq!(cfg["tcp-concurrent"], true);
+        assert_eq!(cfg["rule-providers"]["ru-direct"]["format"], "mrs");
+        assert_eq!(cfg["rule-providers"]["ads-reject"]["format"], "mrs");
+        let chain_name = map.get("chain-1").expect("chain mapped");
+        let chain_obj = cfg["proxies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == chain_name.as_str())
+            .expect("chain outbound");
+        assert_eq!(chain_obj["dialer-proxy"], "Entry");
     }
 }

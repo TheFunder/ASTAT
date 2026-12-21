@@ -1,8 +1,11 @@
 //! Clean-room core backend for Remontyash Relay (`RemontyashConnect`).
 //! Author: TheFunder (MIT).
 
+pub mod backup;
 pub mod config_builder;
 pub mod controller;
+pub mod helper_client;
+pub mod manifest;
 pub mod paths;
 pub mod pulse;
 pub mod runner;
@@ -332,6 +335,16 @@ pub struct AppSettings {
     pub custom_rules: Vec<String>,
     #[serde(default)]
     pub adblock_enabled: bool,
+    #[serde(default = "default_graphics_quality")]
+    pub graphics_quality: String,
+    #[serde(default = "default_perf_profile")]
+    pub perf_profile: String,
+    #[serde(default = "default_true")]
+    pub use_mrs_rules: bool,
+    #[serde(default)]
+    pub kill_switch_enabled: bool,
+    #[serde(default)]
+    pub proxy_chains: Vec<ProxyChain>,
 }
 
 fn default_ua_preset() -> String {
@@ -344,6 +357,14 @@ fn default_dns_preset() -> String {
 
 fn default_tun_stack() -> String {
     "gvisor".to_string()
+}
+
+fn default_graphics_quality() -> String {
+    "auto".to_string()
+}
+
+fn default_perf_profile() -> String {
+    "balanced".to_string()
 }
 
 fn default_true() -> bool {
@@ -393,6 +414,11 @@ impl Default for AppSettings {
             auto_fastest_enabled: false,
             custom_rules: Vec::new(),
             adblock_enabled: false,
+            graphics_quality: default_graphics_quality(),
+            perf_profile: default_perf_profile(),
+            use_mrs_rules: true,
+            kill_switch_enabled: false,
+            proxy_chains: Vec::new(),
         }
     }
 }
@@ -424,6 +450,43 @@ pub struct ZapretPreset {
     pub name: String,
     pub description: String,
     pub file_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyChain {
+    pub id: String,
+    pub name: String,
+    pub entry_node_id: String,
+    pub exit_node_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionItem {
+    pub id: String,
+    pub host: String,
+    pub destination_ip: String,
+    pub port: String,
+    pub network: String,
+    pub process: String,
+    pub rule: String,
+    pub rule_payload: String,
+    pub chains: Vec<String>,
+    pub download_bytes: u64,
+    pub upload_bytes: u64,
+    pub start: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeakAuditResult {
+    pub ipv4: Option<String>,
+    pub ipv6: Option<String>,
+    pub stun_ips: Vec<String>,
+    pub dns_leak_warning: bool,
+    pub webrtc_risk: bool,
+    pub has_leak: bool,
+    pub summary: String,
+    pub services: Vec<pulse::ServiceCheck>,
+    pub checked_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -479,6 +542,8 @@ pub enum UpdateState {
         tag: String,
         installer_path: String,
         notes: String,
+        #[serde(default)]
+        sha256: Option<String>,
     },
     Installing {
         tag: String,
@@ -510,6 +575,16 @@ pub struct UiSnapshot {
     pub migration_notice: Option<String>,
     #[serde(default)]
     pub pulse: pulse::PulseState,
+    #[serde(default)]
+    pub connections: Vec<ConnectionItem>,
+    #[serde(default)]
+    pub leak_audit: Option<LeakAuditResult>,
+    #[serde(default)]
+    pub leak_audit_running: bool,
+    #[serde(default)]
+    pub helper_available: bool,
+    #[serde(default)]
+    pub last_backup_notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -549,6 +624,17 @@ pub enum UiAction {
     SetAutoFastestEnabled(bool),
     SetCustomRules(Vec<String>),
     SetAdblockEnabled(bool),
+    SetGraphicsQuality(String),
+    SetPerfProfile(String),
+    SetUseMrsRules(bool),
+    SetKillSwitchEnabled(bool),
+    AddProxyChain { name: String, entry_node_id: String, exit_node_id: String },
+    DeleteProxyChain(String),
+    CloseConnection(String),
+    CloseAllConnections,
+    RunLeakAudit,
+    ExportBackup { path: String, passphrase: String },
+    ImportBackup { path: String, passphrase: String },
     SetAutoConnect(bool),
     SetStartMinimized(bool),
     SetAutoStart(bool),

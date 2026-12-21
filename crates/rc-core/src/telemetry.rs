@@ -7,7 +7,9 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-use crate::{APP_VERSION, AppTrafficRow, GITHUB_REPO, LEGACY_GITHUB_REPO, UpdateInfo, paths};
+use crate::{
+    APP_VERSION, AppTrafficRow, ConnectionItem, GITHUB_REPO, LEGACY_GITHUB_REPO, UpdateInfo, paths,
+};
 
 #[derive(Debug, Deserialize)]
 struct ClashConnectionsResp {
@@ -27,6 +29,14 @@ struct ClashConnection {
     download: u64,
     #[serde(default)]
     upload: u64,
+    #[serde(default)]
+    start: String,
+    #[serde(default)]
+    chains: Vec<String>,
+    #[serde(default)]
+    rule: String,
+    #[serde(rename = "rulePayload", default)]
+    rule_payload: String,
     metadata: Option<ClashMetadata>,
 }
 
@@ -38,6 +48,14 @@ struct ClashMetadata {
     process_path: String,
     #[serde(rename = "sourceIP", default)]
     source_ip: String,
+    #[serde(rename = "destinationIP", default)]
+    destination_ip: String,
+    #[serde(rename = "destinationPort", default)]
+    destination_port: String,
+    #[serde(rename = "host", default)]
+    host: String,
+    #[serde(rename = "network", default)]
+    network: String,
     #[serde(rename = "type", default)]
     conn_type: String,
 }
@@ -59,6 +77,7 @@ pub struct TelemetrySample {
     pub session_down: u64,
     pub session_up: u64,
     pub app_traffic: Vec<AppTrafficRow>,
+    pub connections: Vec<ConnectionItem>,
 }
 
 fn resolve_conn_process_name(meta: Option<&ClashMetadata>) -> String {
@@ -209,6 +228,45 @@ impl TelemetryState {
 
         let conns = data.connections.unwrap_or_default();
         let app_traffic = self.ingest_connections(&conns);
+        let mut live_items: Vec<ConnectionItem> = conns
+            .iter()
+            .filter(|c| !c.id.is_empty())
+            .take(120)
+            .map(|c| {
+                let m = c.metadata.as_ref();
+                let process = resolve_conn_process_name(m);
+                let host = m
+                    .map(|mm| mm.host.trim())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| m.map(|mm| mm.destination_ip.trim()).filter(|s| !s.is_empty()))
+                    .unwrap_or("—")
+                    .to_string();
+                ConnectionItem {
+                    id: c.id.clone(),
+                    host,
+                    destination_ip: m.map(|mm| mm.destination_ip.trim().to_string()).unwrap_or_default(),
+                    port: m.map(|mm| mm.destination_port.trim().to_string()).unwrap_or_default(),
+                    network: m
+                        .map(|mm| {
+                            if !mm.network.trim().is_empty() {
+                                mm.network.trim().to_ascii_uppercase()
+                            } else {
+                                mm.conn_type.trim().to_string()
+                            }
+                        })
+                        .unwrap_or_default(),
+                    process,
+                    rule: c.rule.clone(),
+                    rule_payload: c.rule_payload.clone(),
+                    chains: c.chains.clone(),
+                    download_bytes: c.download,
+                    upload_bytes: c.upload,
+                    start: c.start.clone(),
+                }
+            })
+            .collect();
+        live_items.sort_by(|a, b| (b.download_bytes + b.upload_bytes).cmp(&(a.download_bytes + a.upload_bytes)));
+        live_items.truncate(100);
 
         Some(TelemetrySample {
             download_bps: down_bps,
@@ -216,6 +274,7 @@ impl TelemetryState {
             session_down: data.download_total,
             session_up: data.upload_total,
             app_traffic,
+            connections: live_items,
         })
     }
 }
@@ -290,6 +349,23 @@ pub async fn select_citrus_proxy(
     Ok(())
 }
 
+/// Closes a single active connection socket in Citrus (`DELETE /connections/{id}`).
+pub async fn close_citrus_connection(client: &reqwest::Client, api_addr: &str, id: &str) -> bool {
+    let clean = id.trim();
+    if clean.is_empty() || clean.len() > 128 || clean.contains('/') || clean.contains("..") {
+        return false;
+    }
+    let encoded: String = url::form_urlencoded::byte_serialize(clean.as_bytes()).collect();
+    let conn_url = format!("http://{api_addr}/connections/{encoded}");
+    client
+        .delete(&conn_url)
+        .bearer_auth(crate::clash_api_secret())
+        .timeout(Duration::from_millis(800))
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+}
+
 /// Closes all active connections in Citrus (`DELETE /connections`) so long-lived streams
 /// immediately rebind after a proxy switch or failover.
 pub async fn close_citrus_connections(client: &reqwest::Client, api_addr: &str) {
@@ -352,7 +428,7 @@ fn build_update_http_client(allowed_hosts: &'static [&'static str]) -> Result<re
         .map_err(|e| format!("Не удалось инициализировать HTTP-клиент обновлений: {e}"))
 }
 
-fn is_allowed_release_asset_url(raw: &str) -> bool {
+pub(crate) fn is_allowed_release_asset_url(raw: &str) -> bool {
     if raw.contains("..") {
         return false;
     }
@@ -484,8 +560,41 @@ struct GhAsset {
     digest: Option<String>,
 }
 
-/// Checks GitHub Releases (`TheFunder/RemontyashConnect`) for a newer version,
-/// returning clean localized status errors instead of raw HTTP/TLS error dumps.
+async fn fetch_capped_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let mut resp = client
+        .get(url)
+        .header("User-Agent", format!("ASTAT/{APP_VERSION}"))
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|_| "Не удалось загрузить файл манифеста обновления.".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Ошибка загрузки манифеста (HTTP {}).", resp.status().as_u16()));
+    }
+    if resp.content_length().is_some_and(|n| n > max_bytes) {
+        return Err("Файл манифеста превышает допустимый размер.".to_string());
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| "Обрыв загрузки манифеста обновления.".to_string())?
+    {
+        if out.len() as u64 + chunk.len() as u64 > max_bytes {
+            return Err("Файл манифеста превышает допустимый размер.".to_string());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Checks GitHub Releases (`TheFunder/ASTAT`) for a newer version, verifying Ed25519-signed
+/// `manifest.json` + `manifest.json.sig` whenever present (fail-closed on bad signature/counter),
+/// with SHA-256 fallback only for transition releases that omit `manifest.json`.
 pub async fn check_github_updates(_client: &reqwest::Client) -> Result<UpdateInfo, String> {
     let client = build_update_http_client(ALLOWED_UPDATE_API_REDIRECT_HOSTS)?;
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
@@ -530,6 +639,67 @@ pub async fn check_github_updates(_client: &reqwest::Client) -> Result<UpdateInf
     let latest_ver = parse_semver(&rel.tag_name);
     let cur_ver = parse_semver(APP_VERSION);
     let has_update = latest_ver > cur_ver;
+
+    // If the release ships an Ed25519-signed manifest.json + manifest.json.sig, verify fail-closed.
+    let manifest_asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("manifest.json") && is_allowed_release_asset_url(&a.browser_download_url));
+    let sig_asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("manifest.json.sig") && is_allowed_release_asset_url(&a.browser_download_url));
+
+    if has_update && crate::manifest::is_signing_key_configured() {
+        let (Some(mf), Some(sg)) = (manifest_asset, sig_asset) else {
+            return Err("В релизе отсутствует подписанный манифест Ed25519 (manifest.json / manifest.json.sig).".to_string());
+        };
+        let dl_client = build_update_http_client(ALLOWED_UPDATE_DOWNLOAD_REDIRECT_HOSTS)?;
+        let mf_bytes = fetch_capped_bytes(
+            &dl_client,
+            &mf.browser_download_url,
+            crate::manifest::MAX_MANIFEST_BYTES,
+        )
+        .await?;
+        let sig_bytes = fetch_capped_bytes(
+            &dl_client,
+            &sg.browser_download_url,
+            crate::manifest::MAX_SIG_BYTES,
+        )
+        .await?;
+        let sig_text = String::from_utf8(sig_bytes)
+            .map_err(|_| "Подпись манифеста повреждена (не UTF-8).".to_string())?;
+        let last_counter = crate::manifest::load_last_seen_counter();
+        let verified = crate::manifest::verify_and_parse_manifest(
+            &mf_bytes,
+            &sig_text,
+            crate::manifest::EMBEDDED_UPDATE_PUBKEY_HEX,
+            crate::manifest::BUILTIN_MIN_COUNTER,
+            last_counter,
+        )?;
+        if parse_semver(&verified.version) <= cur_ver {
+            return Err("Подписанный манифест указывает устаревшую версию.".to_string());
+        }
+        crate::manifest::persist_last_seen_counter(verified.counter);
+        return Ok(UpdateInfo {
+            tag: if verified.version.starts_with('v') {
+                verified.version
+            } else {
+                format!("v{}", verified.version)
+            },
+            current_version: APP_VERSION.to_string(),
+            has_update: true,
+            release_url: rel.html_url,
+            asset_url: Some(verified.asset_url),
+            asset_sha256: Some(verified.sha256.to_ascii_lowercase()),
+            notes: if verified.notes.trim().is_empty() {
+                rel.body
+            } else {
+                verified.notes
+            },
+        });
+    }
+
     let (asset_url, asset_sha256) = match select_release_installer_asset(&rel.assets) {
         Some((url, sha)) => (Some(url), sha),
         None => (None, None),
@@ -712,8 +882,16 @@ mod tests {
                     process: "chrome.exe".into(),
                     process_path: String::new(),
                     source_ip: "198.18.0.1".into(),
+                    destination_ip: String::new(),
+                    destination_port: String::new(),
+                    host: String::new(),
+                    network: "tcp".into(),
                     conn_type: "TUN".into(),
                 }),
+                start: String::new(),
+                chains: Vec::new(),
+                rule: String::new(),
+                rule_payload: String::new(),
             },
             ClashConnection {
                 id: "id-tg-1".into(),
@@ -723,8 +901,16 @@ mod tests {
                     process: String::new(),
                     process_path: r"C:\Users\User\AppData\Roaming\Telegram Desktop\Telegram.exe".into(),
                     source_ip: "198.18.0.1".into(),
+                    destination_ip: String::new(),
+                    destination_port: String::new(),
+                    host: String::new(),
+                    network: "tcp".into(),
                     conn_type: "TUN".into(),
                 }),
+                start: String::new(),
+                chains: Vec::new(),
+                rule: String::new(),
+                rule_payload: String::new(),
             },
         ];
         let rows1 = t.ingest_connections(&c1);
@@ -742,8 +928,16 @@ mod tests {
                 process: "chrome.exe".into(),
                 process_path: String::new(),
                 source_ip: "198.18.0.1".into(),
+                destination_ip: String::new(),
+                destination_port: String::new(),
+                host: String::new(),
+                network: "tcp".into(),
                 conn_type: "TUN".into(),
             }),
+            start: String::new(),
+            chains: Vec::new(),
+            rule: String::new(),
+            rule_payload: String::new(),
         }];
         let rows2 = t.ingest_connections(&c2);
         let chrome = rows2.iter().find(|r| r.process_name == "chrome.exe").unwrap();

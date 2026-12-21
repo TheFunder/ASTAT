@@ -49,7 +49,14 @@ export type IconName =
   | "play"
   | "lock"
   | "globe"
-  | "shield-off";
+  | "shield-off"
+  | "activity"
+  | "command"
+  | "download"
+  | "upload"
+  | "layers"
+  | "git-branch"
+  | "trash-2";
 
 interface IconProps {
   name: IconName;
@@ -316,7 +323,102 @@ const paths: Record<IconName, ReactNode> = {
       <path d="M9.7 4.2 12 3.2l7 2.8v5.5c0 1.1-.2 2.2-.5 3.1" />
     </>
   ),
+  activity: <path d="M2.5 12h4l2.8-7.5L14 19.5l3-7.5h4.5" />,
+  command: (
+    <>
+      <path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3Z" />
+    </>
+  ),
+  download: (
+    <>
+      <path d="M12 3v12m-5-5 5 5 5-5" />
+      <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+    </>
+  ),
+  upload: (
+    <>
+      <path d="M12 15V3m-5 5 5-5 5 5" />
+      <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+    </>
+  ),
+  layers: (
+    <>
+      <path d="m12 3 9 5-9 5-9-5 9-5Z" />
+      <path d="m3 12 9 5 9-5" />
+      <path d="m3 16 9 5 9-5" />
+    </>
+  ),
+  "git-branch": (
+    <>
+      <circle cx="6" cy="6" r="2.5" />
+      <circle cx="18" cy="6" r="2.5" />
+      <circle cx="6" cy="18" r="2.5" />
+      <path d="M6 8.5v7M18 8.5c0 4.5-6 3.5-12 7" />
+    </>
+  ),
+  "trash-2": (
+    <>
+      <path d="M4 7h16M9 7V4.5h6V7M6.5 7l.8 13h9.4l.8-13" />
+    </>
+  ),
 };
+
+export type StatusGlyphState = "off" | "connecting" | "connected" | "error";
+
+/**
+ * Clean alpha-silhouette status glyphs matching ASTAT tray indicators:
+ * off / connecting / connected / error.
+ */
+export function StatusGlyph({
+  state,
+  size = 16,
+  className,
+}: {
+  state: StatusGlyphState;
+  size?: number;
+  className?: string;
+}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={className}
+      aria-hidden="true"
+    >
+      <path
+        d="M12 2.5 20.5 7.4v9.2L12 21.5 3.5 16.6V7.4L12 2.5Z"
+        fill="currentColor"
+        fillOpacity={state === "off" ? 0.14 : state === "connecting" ? 0.24 : 0.28}
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinejoin="round"
+        strokeOpacity={state === "off" ? 0.55 : 1}
+      />
+      {state === "connected" ? (
+        <path
+          d="m8.2 12.2 2.6 2.6 5.2-5.4"
+          stroke="currentColor"
+          strokeWidth="2.1"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      ) : state === "connecting" ? (
+        <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="2" strokeDasharray="10 6" />
+      ) : state === "error" ? (
+        <path
+          d="M12 7.8v5.2M12 16.2h.01"
+          stroke="currentColor"
+          strokeWidth="2.2"
+          strokeLinecap="round"
+        />
+      ) : (
+        <circle cx="12" cy="12" r="2.2" fill="currentColor" fillOpacity="0.65" />
+      )}
+    </svg>
+  );
+}
 
 interface FlagProps {
   code?: string | null;

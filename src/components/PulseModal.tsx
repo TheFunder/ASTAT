@@ -1,11 +1,20 @@
 import { useEffect, useState } from "react";
-import type { Action, PulseSample, PulseState, RoutingMode } from "../types";
+import type {
+  Action,
+  LeakAuditResult,
+  PulseSample,
+  PulseState,
+  RoutingMode,
+} from "../types";
+import { runWebRtcStunProbe, type WebRtcProbeResult } from "../lib/webrtcProbe";
 import { Icon } from "./Icons";
 import { Nested, ProgressBar } from "./ui";
 
 export function PulseModal({
   open,
   pulse,
+  leakAudit,
+  leakAuditRunning = false,
   isConnected,
   zapretRunning,
   routingMode,
@@ -15,6 +24,8 @@ export function PulseModal({
 }: {
   open: boolean;
   pulse: PulseState;
+  leakAudit?: LeakAuditResult | null;
+  leakAuditRunning?: boolean;
   isConnected: boolean;
   zapretRunning: boolean;
   routingMode: RoutingMode;
@@ -23,6 +34,16 @@ export function PulseModal({
   onClose: () => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const [webrtcProbe, setWebrtcProbe] = useState<WebRtcProbeResult | null>(null);
+  const [webrtcBusy, setWebrtcBusy] = useState(false);
+
+  const handleRunLeakAudit = () => {
+    act("RunLeakAudit");
+    setWebrtcBusy(true);
+    void runWebRtcStunProbe()
+      .then((res) => setWebrtcProbe(res))
+      .finally(() => setWebrtcBusy(false));
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -135,6 +156,15 @@ export function PulseModal({
               onClick={() => act("RunPulseActive")}
             >
               Замерить активный маршрут (После)
+            </button>
+            <button
+              type="button"
+              className="btn btn-glass h-[34px] px-4"
+              disabled={leakAuditRunning || webrtcBusy}
+              onClick={handleRunLeakAudit}
+            >
+              <Icon name="shield" size={14} />
+              {leakAuditRunning || webrtcBusy ? "Проверка утечек…" : "Проверка утечек (STUN / DNS)"}
             </button>
             {busy ? (
               <button
@@ -280,6 +310,87 @@ export function PulseModal({
             }
           />
         </div>
+
+        {/* Leak Audit (IPv4 / IPv6 / DNS / WebRTC STUN) */}
+        {leakAudit || webrtcProbe || leakAuditRunning || webrtcBusy ? (
+          <Nested radius={12} className="mt-3.5 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="section-label">ПРОВЕРКА УТЕЧЕК (IPv4 / IPv6 / DNS / WebRTC STUN)</span>
+              {leakAudit ? (
+                <span
+                  className={leakAudit.has_leak || leakAudit.webrtc_risk ? "badge-warn" : "chip"}
+                  style={
+                    leakAudit.has_leak || leakAudit.webrtc_risk
+                      ? undefined
+                      : { background: "rgba(16, 185, 129, 0.14)", color: "var(--ping-ok)" }
+                  }
+                >
+                  {leakAudit.has_leak ? "Обнаружен риск утечки" : "Чисто"}
+                </span>
+              ) : null}
+            </div>
+
+            {leakAudit?.summary ? (
+              <div className="text-[12px] mt-1.5" style={{ color: "var(--text-2)" }}>
+                {leakAudit.summary}
+              </div>
+            ) : null}
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mt-3">
+              <MetricCell
+                label="IPv4"
+                value={leakAudit?.ipv4 ?? (leakAuditRunning ? "…" : "—")}
+              />
+              <MetricCell
+                label="IPv6"
+                value={leakAudit?.ipv6 ?? (leakAuditRunning ? "…" : "Не обнаружен")}
+              />
+              <MetricCell
+                label="DNS статус"
+                value={
+                  leakAudit
+                    ? leakAudit.dns_leak_warning
+                      ? "Внимание"
+                      : "Защищён"
+                    : leakAuditRunning
+                      ? "…"
+                      : "—"
+                }
+              />
+            </div>
+
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+              <span style={{ color: "var(--text-muted)" }}>STUN (ядро):</span>
+              {leakAudit && leakAudit.stun_ips.length > 0 ? (
+                leakAudit.stun_ips.map((ip) => (
+                  <span key={`core-${ip}`} className="chip">{ip}</span>
+                ))
+              ) : (
+                <span style={{ color: "var(--text-muted)" }}>{leakAuditRunning ? "проверка…" : "—"}</span>
+              )}
+            </div>
+
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+              <span style={{ color: "var(--text-muted)" }}>WebRTC STUN (клиент):</span>
+              {webrtcProbe && webrtcProbe.ips.length > 0 ? (
+                webrtcProbe.ips.map((ip) => (
+                  <span
+                    key={`rtc-${ip}`}
+                    className={
+                      leakAudit?.ipv4 && ip !== leakAudit.ipv4 ? "badge-warn" : "chip"
+                    }
+                  >
+                    {ip}
+                  </span>
+                ))
+              ) : (
+                <span style={{ color: "var(--text-muted)" }}>
+                  {webrtcBusy ? "проверка…" : webrtcProbe?.error ?? "Публичные кандидаты не раскрыты"}
+                </span>
+              )}
+            </div>
+          </Nested>
+        ) : null}
 
         <div className="mt-3 text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
           Диагностика обращается к внешним сервисам проверки (ipwho.is, api.ip.sb, httpbin.org) для

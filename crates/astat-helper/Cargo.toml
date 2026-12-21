@@ -1,0 +1,33 @@
+[package]
+name = "astat-helper"
+version = "4.0.0"
+edition = "2021"
+authors = ["TheFunder"]
+license = "MIT"
+description = "Minimal least-privilege Windows helper service for ASTAT v4.0 (Named Pipe IPC, dynamic WFP Kill Switch, Job-Object process supervision)"
+
+[[bin]]
+name = "astat-helper"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Rpc",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }
