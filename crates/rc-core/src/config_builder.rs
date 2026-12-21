@@ -149,6 +149,7 @@ pub fn normalize_tun_stack(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "system" => "system",
         "mixed" => "mixed",
+        "mips" => "mips",
         _ => "gvisor",
     }
 }
@@ -310,22 +311,138 @@ pub fn build_citrus_config_with_settings(
         }
     }
 
+    let rules_dir = crate::paths::core_dir().join("rules");
+    let local_ru = rules_dir.join("category-ru.mrs");
+    let local_ru_ip = rules_dir.join("ru-ip.mrs");
+    let local_blocked_dom = rules_dir.join("ru-blocked-domain.mrs");
+    let local_blocked_ip = rules_dir.join("ru-blocked-ip.mrs");
+    let local_ads = rules_dir.join("category-ads-all.mrs");
+
+    let mut rule_providers = Map::new();
+    let use_mrs = settings.use_mrs_rules;
+    let has_ru_mrs = use_mrs && local_ru.is_file();
+    let has_ru_ip_mrs = use_mrs && local_ru_ip.is_file();
+    let has_blocked_mrs = use_mrs && local_blocked_dom.is_file() && local_blocked_ip.is_file();
+    let has_ads_mrs = use_mrs && local_ads.is_file();
+
     if settings.adblock_enabled {
-        rules.push(Value::String("GEOSITE,category-ads-all,REJECT".to_string()));
+        if has_ads_mrs {
+            rule_providers.insert(
+                "ads-reject".to_string(),
+                json!({
+                    "type": "file",
+                    "behavior": "domain",
+                    "format": "mrs",
+                    "path": "./rules/category-ads-all.mrs"
+                }),
+            );
+            rules.push(Value::String("RULE-SET,ads-reject,REJECT".to_string()));
+        } else {
+            rules.push(Value::String("GEOSITE,category-ads-all,REJECT".to_string()));
+        }
     }
+
+    let mut needs_geodata = settings.adblock_enabled && !has_ads_mrs;
 
     match routing {
         RoutingMode::AllExceptRu => {
-            rules.push(Value::String("GEOSITE,category-ru,DIRECT".to_string()));
-            rules.push(Value::String("GEOIP,RU,DIRECT".to_string()));
+            if has_ru_mrs {
+                rule_providers.insert(
+                    "ru-direct".to_string(),
+                    json!({
+                        "type": "file",
+                        "behavior": "domain",
+                        "format": "mrs",
+                        "path": "./rules/category-ru.mrs"
+                    }),
+                );
+                rules.push(Value::String("RULE-SET,ru-direct,DIRECT".to_string()));
+            } else {
+                needs_geodata = true;
+                rules.push(Value::String("GEOSITE,category-ru,DIRECT".to_string()));
+            }
+            if has_ru_ip_mrs {
+                rule_providers.insert(
+                    "ru-ip".to_string(),
+                    json!({
+                        "type": "file",
+                        "behavior": "ipcidr",
+                        "format": "mrs",
+                        "path": "./rules/ru-ip.mrs"
+                    }),
+                );
+                rules.push(Value::String("RULE-SET,ru-ip,DIRECT,no-resolve".to_string()));
+            } else {
+                needs_geodata = true;
+                rules.push(Value::String("GEOIP,RU,DIRECT".to_string()));
+            }
             rules.push(Value::String("MATCH,PROXY".to_string()));
+        }
+        RoutingMode::RuBlocked => {
+            if has_blocked_mrs {
+                rule_providers.insert(
+                    "ru-blocked-domain".to_string(),
+                    json!({
+                        "type": "file",
+                        "behavior": "domain",
+                        "format": "mrs",
+                        "path": "./rules/ru-blocked-domain.mrs"
+                    }),
+                );
+                rule_providers.insert(
+                    "ru-blocked-ip".to_string(),
+                    json!({
+                        "type": "file",
+                        "behavior": "ipcidr",
+                        "format": "mrs",
+                        "path": "./rules/ru-blocked-ip.mrs"
+                    }),
+                );
+                rules.push(Value::String("RULE-SET,ru-blocked-domain,PROXY".to_string()));
+                rules.push(Value::String("RULE-SET,ru-blocked-ip,PROXY,no-resolve".to_string()));
+            } else {
+                needs_geodata = true;
+                rules.push(Value::String("GEOSITE,category-ru,DIRECT".to_string()));
+                rules.push(Value::String("GEOIP,RU,DIRECT".to_string()));
+            }
+            rules.push(Value::String(
+                if has_blocked_mrs { "MATCH,DIRECT" } else { "MATCH,PROXY" }.to_string(),
+            ));
         }
         RoutingMode::Global => {
             rules.push(Value::String("MATCH,PROXY".to_string()));
         }
         RoutingMode::OnlyRu => {
-            rules.push(Value::String("GEOSITE,category-ru,PROXY".to_string()));
-            rules.push(Value::String("GEOIP,RU,PROXY".to_string()));
+            if has_ru_mrs {
+                rule_providers.insert(
+                    "ru-direct".to_string(),
+                    json!({
+                        "type": "file",
+                        "behavior": "domain",
+                        "format": "mrs",
+                        "path": "./rules/category-ru.mrs"
+                    }),
+                );
+                rules.push(Value::String("RULE-SET,ru-direct,PROXY".to_string()));
+            } else {
+                needs_geodata = true;
+                rules.push(Value::String("GEOSITE,category-ru,PROXY".to_string()));
+            }
+            if has_ru_ip_mrs {
+                rule_providers.insert(
+                    "ru-ip".to_string(),
+                    json!({
+                        "type": "file",
+                        "behavior": "ipcidr",
+                        "format": "mrs",
+                        "path": "./rules/ru-ip.mrs"
+                    }),
+                );
+                rules.push(Value::String("RULE-SET,ru-ip,PROXY,no-resolve".to_string()));
+            } else {
+                needs_geodata = true;
+                rules.push(Value::String("GEOIP,RU,PROXY".to_string()));
+            }
             rules.push(Value::String("MATCH,DIRECT".to_string()));
         }
     }
@@ -333,9 +450,9 @@ pub fn build_citrus_config_with_settings(
     let mut nameserver_policy = Map::new();
     nameserver_policy.insert("*.lan".to_string(), json!("system"));
     nameserver_policy.insert("*.local".to_string(), json!("system"));
-    if routing == RoutingMode::AllExceptRu {
+    if matches!(routing, RoutingMode::AllExceptRu | RoutingMode::RuBlocked) {
         nameserver_policy.insert(
-            "geosite:category-ru".to_string(),
+            if has_ru_mrs { "rule-set:ru-direct" } else { "geosite:category-ru" }.to_string(),
             json!([YANDEX_DOH_URL]),
         );
     }
@@ -383,66 +500,6 @@ pub fn build_citrus_config_with_settings(
         "proxies": select_proxies
     }));
 
-    let mut rule_providers = Map::new();
-    if settings.use_mrs_rules {
-        let rules_dir = crate::paths::core_dir().join("rules");
-        let local_ru = rules_dir.join("category-ru.mrs");
-        let local_ads = rules_dir.join("category-ads-all.mrs");
-        if local_ru.is_file() {
-            rule_providers.insert(
-                "ru-direct".to_string(),
-                json!({
-                    "type": "file",
-                    "behavior": "domain",
-                    "format": "mrs",
-                    "path": "./rules/category-ru.mrs"
-                }),
-            );
-            if routing == RoutingMode::AllExceptRu {
-                rules.insert(0, Value::String("RULE-SET,ru-direct,DIRECT".to_string()));
-            } else if routing == RoutingMode::OnlyRu {
-                rules.insert(0, Value::String("RULE-SET,ru-direct,PROXY".to_string()));
-            }
-        } else {
-            rule_providers.insert(
-                "ru-direct".to_string(),
-                json!({
-                    "type": "http",
-                    "behavior": "domain",
-                    "format": "mrs",
-                    "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ru.mrs",
-                    "path": "./rules/category-ru.mrs",
-                    "interval": 86400
-                }),
-            );
-        }
-        if settings.adblock_enabled {
-            if local_ads.is_file() {
-                rule_providers.insert(
-                    "ads-reject".to_string(),
-                    json!({
-                        "type": "file",
-                        "behavior": "domain",
-                        "format": "mrs",
-                        "path": "./rules/category-ads-all.mrs"
-                    }),
-                );
-            } else {
-                rule_providers.insert(
-                    "ads-reject".to_string(),
-                    json!({
-                        "type": "http",
-                        "behavior": "domain",
-                        "format": "mrs",
-                        "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-all.mrs",
-                        "path": "./rules/category-ads-all.mrs",
-                        "interval": 86400
-                    }),
-                );
-            }
-        }
-    }
-
     let mut cfg = json!({
         "mixed-port": MIXED_PROXY_PORT,
         "allow-lan": false,
@@ -454,13 +511,16 @@ pub fn build_citrus_config_with_settings(
         "keep-alive-interval": keep_alive_interval,
         "external-controller": CLASH_API_ADDR,
         "secret": clash_api_secret(),
-        "geodata-mode": true,
+        "geodata-mode": needs_geodata,
         "geodata-loader": "memconservative",
         "geo-auto-update": false,
-        "find-process-mode": "always",
+        "find-process-mode": "strict",
+        "experimental": {
+            "quic-go-disable-gso": settings.quic_disable_gso
+        },
         "profile": {
             "store-selected": false,
-            "store-fake-ip": false
+            "store-fake-ip": true
         },
         "sniffer": {
             "enable": true,
@@ -1182,8 +1242,10 @@ mod tests {
         assert_eq!(cfg["tun"]["gso-max-size"], 65536);
         assert_eq!(cfg["keep-alive-interval"], 60);
         assert_eq!(cfg["tcp-concurrent"], true);
-        assert_eq!(cfg["rule-providers"]["ru-direct"]["format"], "mrs");
-        assert_eq!(cfg["rule-providers"]["ads-reject"]["format"], "mrs");
+        assert_eq!(cfg["profile"]["store-fake-ip"], true);
+        // No unverified HTTP rule-providers emitted when local .mrs files aren't staged in unit tests:
+        assert!(cfg.get("rule-providers").is_none() || cfg["rule-providers"]["ru-direct"]["type"] == "file");
+        assert_eq!(normalize_tun_stack("mips"), "mips");
         let chain_name = map.get("chain-1").expect("chain mapped");
         let chain_obj = cfg["proxies"]
             .as_array()

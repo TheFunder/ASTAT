@@ -1,5 +1,5 @@
 #define MyAppName "ASTAT"
-#define MyAppVersion "4.0.1"
+#define MyAppVersion "5.0.0"
 #define MyAppPublisher "TheFunder"
 #define MyAppURL "https://github.com/TheFunder/ASTAT"
 #define MyAppExeName "RemontyashConnect.exe"

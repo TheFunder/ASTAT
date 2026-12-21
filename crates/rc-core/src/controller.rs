@@ -291,6 +291,7 @@ async fn run_backend_loop(
     let mut next_update_at = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut pulse_job: Option<tokio::task::JoinHandle<()>> = None;
     let mut recovery = RecoveryTracker::new(Local::now().timestamp());
+    let mut smart_router = crate::smart_router::SmartRouter::new();
     {
         let snap_helper = Arc::clone(&snapshot);
         tokio::spawn(async move {
@@ -717,9 +718,11 @@ async fn run_backend_loop(
                         snapshot.write().updating_subs = subs_in_flight > 0;
                     }
                     InternalEvent::AllDelaysFinished(results) => {
+                        let now_sr = std::time::Instant::now();
                         for (id, delay) in results {
                             if let Some(node) = cfg.nodes.iter_mut().find(|n| n.id == id) {
                                 node.delay_ms = delay;
+                                smart_router.record_sample(&node.id, node.protocol, delay, now_sr);
                             }
                             if let Some(ref mut active) = connected_server {
                                 if active.id == id {
@@ -727,15 +730,19 @@ async fn run_backend_loop(
                                 }
                             }
                         }
+                        snapshot.write().smart_status = smart_router.status_label(now_sr);
                         let _ = save_config(&cfg);
                         snapshot.write().testing_delays = false;
                         push_log(&logs, "ping", LogLevel::Info, "Замер задержки серверов завершён");
                     }
                     InternalEvent::ActivePingFinished { node_id, delay } => {
                         ping_in_flight = false;
+                        let now_sr = std::time::Instant::now();
                         if let Some(n) = cfg.nodes.iter_mut().find(|n| n.id == node_id) {
                             n.delay_ms = delay;
+                            smart_router.record_sample(&n.id, n.protocol, delay, now_sr);
                         }
+                        snapshot.write().smart_status = smart_router.status_label(now_sr);
                         if conn_state == ConnectionState::Connected
                             && connected_server.as_ref().is_some_and(|s| s.id == node_id)
                         {
@@ -1950,6 +1957,91 @@ async fn run_backend_loop(
                         let _ = save_config(&cfg);
                         let is_active = matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting);
                         sync_kill_switch(&cfg, connected_server.as_ref(), is_active, &logs, &snapshot).await;
+                    }
+                    UiAction::SetUiMode(mode) => {
+                        let m = if mode.trim().eq_ignore_ascii_case("advanced") { "advanced" } else { "simple" };
+                        cfg.settings.ui_mode = m.to_string();
+                        let _ = save_config(&cfg);
+                    }
+                    UiAction::SetQuicDisableGso(v) => {
+                        cfg.settings.quic_disable_gso = v;
+                        let _ = save_config(&cfg);
+                        if matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
+                            let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                            restart_active_connection(
+                                is_tun, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                            ).await;
+                        }
+                    }
+                    UiAction::SetSmartAutoFallback(v) => {
+                        cfg.settings.smart_auto_fallback = v;
+                        let _ = save_config(&cfg);
+                    }
+                    UiAction::RunAutoFix => {
+                        let now_sr = std::time::Instant::now();
+                        push_log(&logs, "smart", LogLevel::Info, "Запущен автоматический подбор лучшего маршрута...");
+                        let exclude = connected_server.as_ref().map(|s| s.id.as_str());
+                        let picked_info = if cfg.settings.smart_auto_fallback {
+                            smart_router.pick_best(&cfg.nodes, exclude, now_sr).map(|(n, _, fb)| (n.clone(), fb))
+                        } else {
+                            None
+                        };
+                        if let Some((best, used_tcp_fallback)) = picked_info {
+                            cfg.settings.selected_server_id = Some(best.id.clone());
+                            let _ = save_config(&cfg);
+                            let note = if used_tcp_fallback {
+                                format!("Переключились на «{}» (TCP-резерв при проблемах с UDP)", best.name)
+                            } else {
+                                format!("Переключились на «{}» (лучший EWMA-профиль)", best.name)
+                            };
+                            push_log(&logs, "smart", LogLevel::Info, note.clone());
+                            snapshot.write().smart_status = Some(note);
+                            let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                            restart_active_connection(
+                                is_tun, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                            ).await;
+                            sync_kill_switch(&cfg, connected_server.as_ref(), matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting), &logs, &snapshot).await;
+                        } else if matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) {
+                            let is_tun = cfg.settings.connection_mode == ConnectionMode::VpnTun;
+                            restart_active_connection(
+                                is_tun, &http, &cfg, &mut runner, &mut telemetry, &mut conn_state,
+                                &mut connected_since, &mut connected_server, &mut active_proxy_map, &mut recovery, &logs,
+                            ).await;
+                        } else {
+                            snapshot.write().smart_status = Some("Добавьте подписку или сервер для автовыбора".to_string());
+                        }
+                    }
+                    UiAction::BuildDiagnosticReport => {
+                        let tail: Vec<String> = logs
+                            .lock()
+                            .iter()
+                            .rev()
+                            .take(20)
+                            .rev()
+                            .map(|e| format!("[{}] {} {:?}: {}", e.timestamp, e.source, e.level, crate::runner::redact_sensitive(&e.message)))
+                            .collect();
+                        let snap_cur = snapshot.read().clone();
+                        let report = format!(
+                            "ASTAT v{}\nСостояние: {:?}\nРежим: {:?} / {:?}\nПрофиль: {} / стек: {} / MRS: {}\nСерверов: {} / Подписок: {}\nZapret: {} ({})\n--- Последние события ---\n{}",
+                            crate::APP_VERSION,
+                            snap_cur.connection,
+                            cfg.settings.connection_mode,
+                            cfg.settings.routing_mode,
+                            cfg.settings.perf_profile,
+                            cfg.settings.tun_stack,
+                            cfg.settings.use_mrs_rules,
+                            cfg.nodes.len(),
+                            cfg.subscriptions.len(),
+                            active_zapret.is_some(),
+                            cfg.settings.selected_zapret_preset,
+                            tail.join("\n")
+                        );
+                        snapshot.write().diagnostic_report = Some(crate::runner::redact_sensitive(&report));
+                    }
+                    UiAction::ClearDiagnosticReport => {
+                        snapshot.write().diagnostic_report = None;
                     }
                     UiAction::AddProxyChain { name, entry_node_id, exit_node_id } => {
                         let chain = ProxyChain {

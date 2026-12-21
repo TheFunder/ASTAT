@@ -5,9 +5,9 @@ export type ConnectionState =
   | { Error: string };
 
 export type ConnectionMode = "Local" | "SystemProxy" | "VpnTun";
-export type RoutingMode = "AllExceptRu" | "Global" | "OnlyRu";
+export type RoutingMode = "AllExceptRu" | "RuBlocked" | "Global" | "OnlyRu";
 export type DnsPreset = "yandex_doh" | "cloudflare" | "quad9" | "adguard" | "custom";
-export type TunStack = "gvisor" | "system" | "mixed";
+export type TunStack = "gvisor" | "system" | "mixed" | "mips";
 export type ClientFingerprint = "" | "chrome" | "firefox" | "safari" | "random";
 export type UaPreset = "native" | "flclash" | "happ" | "koala" | "kabosu" | "mihomo" | "custom";
 export type GraphicsQuality = "auto" | "high" | "balanced" | "lite";
@@ -179,6 +179,9 @@ export interface AppSettings {
   use_mrs_rules: boolean;
   kill_switch_enabled: boolean;
   proxy_chains: ProxyChain[];
+  ui_mode?: "simple" | "advanced";
+  quic_disable_gso?: boolean;
+  smart_auto_fallback?: boolean;
 }
 
 export type PulseStage =
@@ -306,6 +309,9 @@ export interface UiSnapshot {
   leak_audit_running: boolean;
   helper_available: boolean;
   last_backup_notice: string | null;
+  smart_status?: string | null;
+  diagnostic_report?: string | null;
+  rules_updated_label?: string | null;
 }
 
 export type Action =
@@ -362,6 +368,12 @@ export type Action =
   | { SetPerfProfile: string }
   | { SetUseMrsRules: boolean }
   | { SetKillSwitchEnabled: boolean }
+  | { SetUiMode: "simple" | "advanced" }
+  | { SetQuicDisableGso: boolean }
+  | { SetSmartAutoFallback: boolean }
+  | "RunAutoFix"
+  | "BuildDiagnosticReport"
+  | "ClearDiagnosticReport"
   | { AddProxyChain: { name: string; entry_node_id: string; exit_node_id: string } }
   | { DeleteProxyChain: string }
   | { CloseConnection: string }
@@ -418,6 +430,7 @@ export const CONNECTION_MODES: Array<{ id: ConnectionMode; label: string }> = [
 
 export const ROUTING_MODES: Array<{ id: RoutingMode; label: string }> = [
   { id: "AllExceptRu", label: "Всё кроме РФ" },
+  { id: "RuBlocked", label: "Только заблокированное" },
   { id: "Global", label: "Глобальный" },
   { id: "OnlyRu", label: "Только РФ" },
 ];
@@ -434,6 +447,7 @@ export const TUN_STACKS: Array<{ id: TunStack; label: string }> = [
   { id: "gvisor", label: "gVisor" },
   { id: "system", label: "System" },
   { id: "mixed", label: "Mixed" },
+  { id: "mips", label: "MIPS" },
 ];
 
 export const CLIENT_FINGERPRINTS: Array<{ id: ClientFingerprint; label: string }> = [

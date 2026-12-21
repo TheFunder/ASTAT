@@ -358,6 +358,15 @@ export function HomePage({
 
                 <button
                   type="button"
+                  className="btn btn-glass h-[36px] px-3 text-[12px] shrink-0"
+                  title="Автоматически подобрать более стабильный сервер или TCP-резерв"
+                  onClick={() => act("RunAutoFix")}
+                >
+                  Не грузит?
+                </button>
+
+                <button
+                  type="button"
                   className="btn btn-glass w-[38px] h-[38px] p-0 shrink-0"
                   title="Перезапустить ядро"
                   aria-label="Перезапустить ядро"
@@ -367,6 +376,19 @@ export function HomePage({
                 </button>
               </div>
             </div>
+
+            {snapshot.smart_status && (
+              <div
+                className="relative z-10 text-[11.5px] px-2.5 py-1.5 rounded-[10px]"
+                style={{
+                  background: "var(--accent-soft)",
+                  color: "var(--text-1)",
+                  border: "1px solid color-mix(in srgb, var(--accent) 28%, transparent)",
+                }}
+              >
+                {snapshot.smart_status}
+              </div>
+            )}
 
             {/* Bottom Selector + Session Strip */}
             <div className="flex items-center gap-2 relative z-10">

@@ -9,6 +9,7 @@ pub mod manifest;
 pub mod paths;
 pub mod pulse;
 pub mod runner;
+pub mod smart_router;
 pub mod subs;
 pub mod telemetry;
 pub mod ua;
@@ -63,13 +64,15 @@ impl ConnectionMode {
 pub enum RoutingMode {
     #[default]
     AllExceptRu,
+    RuBlocked,
     Global,
     OnlyRu,
 }
 
 impl RoutingMode {
-    pub const ALL: [RoutingMode; 3] = [
+    pub const ALL: [RoutingMode; 4] = [
         RoutingMode::AllExceptRu,
+        RoutingMode::RuBlocked,
         RoutingMode::Global,
         RoutingMode::OnlyRu,
     ];
@@ -77,6 +80,7 @@ impl RoutingMode {
     pub fn label(self) -> &'static str {
         match self {
             RoutingMode::AllExceptRu => "Всё кроме РФ",
+            RoutingMode::RuBlocked => "Только заблокированное",
             RoutingMode::Global => "Глобальный",
             RoutingMode::OnlyRu => "Только РФ",
         }
@@ -345,6 +349,16 @@ pub struct AppSettings {
     pub kill_switch_enabled: bool,
     #[serde(default)]
     pub proxy_chains: Vec<ProxyChain>,
+    #[serde(default = "default_ui_mode")]
+    pub ui_mode: String,
+    #[serde(default)]
+    pub quic_disable_gso: bool,
+    #[serde(default = "default_true")]
+    pub smart_auto_fallback: bool,
+}
+
+fn default_ui_mode() -> String {
+    "simple".to_string()
 }
 
 fn default_ua_preset() -> String {
@@ -393,7 +407,7 @@ impl Default for AppSettings {
             routing_mode: RoutingMode::AllExceptRu,
             selected_server_id: None,
             zapret_enabled: false,
-            selected_zapret_preset: "general".to_string(),
+            selected_zapret_preset: "auto-circular".to_string(),
             auto_connect_on_start: false,
             start_minimized: false,
             auto_start_with_windows: false,
@@ -419,6 +433,9 @@ impl Default for AppSettings {
             use_mrs_rules: true,
             kill_switch_enabled: false,
             proxy_chains: Vec::new(),
+            ui_mode: default_ui_mode(),
+            quic_disable_gso: false,
+            smart_auto_fallback: true,
         }
     }
 }
@@ -585,6 +602,34 @@ pub struct UiSnapshot {
     pub helper_available: bool,
     #[serde(default)]
     pub last_backup_notice: Option<String>,
+    #[serde(default)]
+    pub smart_status: Option<String>,
+    #[serde(default)]
+    pub diagnostic_report: Option<String>,
+    #[serde(default)]
+    pub rules_updated_label: Option<String>,
+}
+
+impl ServerNode {
+    /// Returns a slim clone stripped of credentials/raw configs for UI IPC.
+    pub fn stripped_for_ui(&self) -> Self {
+        let mut s = self.clone();
+        s.credential.clear();
+        s.raw_proxy_config = None;
+        s.raw_uri = None;
+        s.extra_params = None;
+        s
+    }
+}
+
+impl UiSnapshot {
+    /// Produces a slim IPC payload stripping heavy/sensitive fields from server nodes.
+    pub fn stripped_for_ui(&self) -> Self {
+        let mut s = self.clone();
+        s.connected_server = s.connected_server.as_ref().map(ServerNode::stripped_for_ui);
+        s.nodes = s.nodes.iter().map(ServerNode::stripped_for_ui).collect();
+        s
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -628,6 +673,12 @@ pub enum UiAction {
     SetPerfProfile(String),
     SetUseMrsRules(bool),
     SetKillSwitchEnabled(bool),
+    SetUiMode(String),
+    SetQuicDisableGso(bool),
+    SetSmartAutoFallback(bool),
+    RunAutoFix,
+    BuildDiagnosticReport,
+    ClearDiagnosticReport,
     AddProxyChain { name: String, entry_node_id: String, exit_node_id: String },
     DeleteProxyChain(String),
     CloseConnection(String),

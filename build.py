@@ -147,6 +147,19 @@ def fetch_geodata(core_dir: Path) -> None:
     gi = download_cached(GEOIP_URL, VENDOR_DIR / "GeoIP.dat")
     shutil.copy2(gs, core_dir / "GeoSite.dat")
     shutil.copy2(gi, core_dir / "GeoIP.dat")
+    rules_dir = core_dir / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    mrs_sources = {
+        "category-ru.mrs": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ru.mrs",
+        "category-ads-all.mrs": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-all.mrs",
+        "ru-ip.mrs": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/ru.mrs",
+        "ru-blocked-ip.mrs": "https://raw.githubusercontent.com/runetfreedom/russia-blocked-geoip/release/mrs/ru-blocked.mrs",
+        "ru-blocked-domain.mrs": "https://github.com/legiz-ru/mihomo-rule-sets/raw/main/ru-bundle/rule.mrs",
+    }
+    for fname, url in mrs_sources.items():
+        cached = download_cached(url, VENDOR_DIR / "rules" / fname)
+        shutil.copy2(cached, rules_dir / fname)
+    print(f"[verify] Staged {len(mrs_sources)} compact .mrs rule-sets into {rules_dir}")
     download_text(
         GEODATA_LICENSE_URL,
         LICENSES_DIR / "LICENSE-geodata.txt",
@@ -264,6 +277,16 @@ def fetch_zapret(zapret_dir: Path) -> None:
         fpath = lists_dir / fname
         if not fpath.is_file():
             fpath.write_text(body, encoding="utf-8")
+
+    # Stage zapret2 circular orchestrator script for adaptive Auto-DPI preset
+    lua_dir = zapret_dir / "lua"
+    lua_dir.mkdir(parents=True, exist_ok=True)
+    auto_lua = download_cached(
+        "https://raw.githubusercontent.com/bol-van/zapret2/master/lua/zapret-auto.lua",
+        VENDOR_DIR / "zapret-auto.lua",
+    )
+    shutil.copy2(auto_lua, lua_dir / "zapret-auto.lua")
+    print("[verify] Staged zapret-auto.lua (circular orchestrator)")
 
     download_text(
         ZAPRET_LICENSE_URL,

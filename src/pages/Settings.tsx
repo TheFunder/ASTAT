@@ -36,8 +36,8 @@ import { PALETTE_LIST } from "../lib/themes";
 type SettingsTier = "basic" | "advanced";
 
 const TIERS: Array<{ value: SettingsTier; label: string }> = [
-  { value: "basic", label: "Базовые" },
-  { value: "advanced", label: "Расширенные" },
+  { value: "basic", label: "Простой" },
+  { value: "advanced", label: "Расширенный" },
 ];
 
 const RULE_KINDS = ["DOMAIN-SUFFIX", "DOMAIN", "IP-CIDR", "PROCESS-NAME"] as const;
@@ -54,9 +54,23 @@ export function SettingsPage({
   detectedQuality = "balanced",
   effectiveQuality = "balanced",
 }: PageProps) {
-  const [tier, setTier] = useState<SettingsTier>("basic");
-  const [backupModal, setBackupModal] = useState<"export" | "import" | null>(null);
   const settings = snapshot.settings;
+  const tier: SettingsTier = settings.ui_mode === "advanced" ? "advanced" : "basic";
+  const setTier = (next: SettingsTier) => act({ SetUiMode: next === "advanced" ? "advanced" : "simple" });
+  const [backupModal, setBackupModal] = useState<"export" | "import" | null>(null);
+  const [diagCopied, setDiagCopied] = useState(false);
+
+  useEffect(() => {
+    const report = snapshot.diagnostic_report;
+    if (!report) return;
+    navigator.clipboard?.writeText(report).catch(() => {});
+    setDiagCopied(true);
+    const t = window.setTimeout(() => {
+      setDiagCopied(false);
+      act("ClearDiagnosticReport");
+    }, 2200);
+    return () => window.clearTimeout(t);
+  }, [snapshot.diagnostic_report, act]);
 
   return (
     <div className="page">
@@ -87,6 +101,23 @@ export function SettingsPage({
                 act={act}
               />
               <StartupCard settings={settings} isAdmin={snapshot.is_admin} act={act} />
+              <GlassCard className="p-4 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[13px] font-semibold" style={{ color: "var(--text-1)" }}>
+                    Диагностика
+                  </div>
+                  <div className="text-[11.5px]" style={{ color: "var(--text-muted)" }}>
+                    Обезличенный отчёт без ключей, IP и путей
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-glass shrink-0"
+                  onClick={() => act("BuildDiagnosticReport")}
+                >
+                  {diagCopied ? "Скопировано!" : "Скопировать"}
+                </button>
+              </GlassCard>
             </div>
           </div>
         ) : (

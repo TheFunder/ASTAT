@@ -550,6 +550,8 @@ impl ProcessRunner {
             .arg("-f")
             .arg(config_file)
             .current_dir(&core_dir)
+            .env("GOGC", "50")
+            .env("GOMEMLIMIT", "192MiB")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -618,10 +620,14 @@ impl ProcessRunner {
             .or_else(|| presets.first())
             .ok_or_else(|| "Не найден ни один пресет Zapret".to_string())?;
 
-        let content = fs::read_to_string(&preset.file_path)
-            .map_err(|e| format!("Ошибка чтения пресета {}: {e}", preset.name))?;
         ensure_zapret_user_lists(&zdir);
-        let args = parse_zapret_args_with_options(&content, &zdir, game_filter, telegram_dpi);
+        let args = if preset.id == "auto-circular" {
+            build_auto_circular_args(&zdir, game_filter, telegram_dpi)
+        } else {
+            let content = fs::read_to_string(&preset.file_path)
+                .map_err(|e| format!("Ошибка чтения пресета {}: {e}", preset.name))?;
+            parse_zapret_args_with_options(&content, &zdir, game_filter, telegram_dpi)
+        };
         if args.is_empty() {
             return Err(format!("В пресете {} не найдены параметры winws", preset.name));
         }
@@ -727,10 +733,67 @@ fn find_winws_exe(zdir: &Path) -> Option<PathBuf> {
     None
 }
 
+fn build_auto_circular_args(zdir: &Path, game_filter: bool, telegram_dpi: bool) -> Vec<String> {
+    let lua = zdir.join("lua");
+    let lists = zdir.join("lists");
+    let tcp_ports = if game_filter {
+        "80,443,2053,2083,2087,2096,8443,1024-65535"
+    } else {
+        "80,443,2053,2083,2087,2096,8443"
+    };
+    let udp_ports = if game_filter {
+        "443,19294-19344,50000-50100,1024-65535"
+    } else {
+        "443,19294-19344,50000-50100"
+    };
+    let mut args = vec![
+        format!("--wf-tcp-out={tcp_ports}"),
+        format!("--wf-udp-out={udp_ports}"),
+        format!("--lua-init=@{}", lua.join("blobs.lua").display()),
+        format!("--lua-init=@{}", lua.join("zapret-lib.lua").display()),
+        format!("--lua-init=@{}", lua.join("zapret-antidpi.lua").display()),
+        format!("--lua-init=@{}", lua.join("zapret-auto.lua").display()),
+        format!("--ipset-exclude={}", lists.join("ipset-exclude.txt").display()),
+        format!("--ipset-exclude={}", lists.join("ipset-exclude-user.txt").display()),
+        format!("--hostlist-exclude={}", lists.join("list-exclude.txt").display()),
+        format!("--hostlist-exclude={}", lists.join("list-exclude-user.txt").display()),
+        "--filter-tcp=443".to_string(),
+        "--payload=tls_client_hello".to_string(),
+        "--out-range=-d8".to_string(),
+        "--lua-desync=circular:fails=2:time=120:retrans=2".to_string(),
+        "--lua-desync=multisplit:pos=2:seqovl=1:strategy=1".to_string(),
+        "--lua-desync=fakedsplit:pos=3:seqovl=1:strategy=2".to_string(),
+        "--lua-desync=fake:blob=fake_tls:repeats=2:strategy=3".to_string(),
+        "--new".to_string(),
+        "--filter-udp=443".to_string(),
+        "--out-range=-d8".to_string(),
+        "--lua-desync=circular:fails=2:time=120".to_string(),
+        "--lua-desync=fake:blob=fake_quic:repeats=4:strategy=1".to_string(),
+        "--lua-desync=fake:blob=fake_quic:repeats=6:strategy=2".to_string(),
+    ];
+    if telegram_dpi {
+        args.push("--new".to_string());
+        args.push("--filter-tcp=443".to_string());
+        args.push(format!("--ipset={}", lists.join("ipset-telegram.txt").display()));
+        args.push("--out-range=-d8".to_string());
+        args.push("--lua-desync=multisplit:pos=2:seqovl=1".to_string());
+    }
+    args
+}
+
 /// Discovers Flowseal Zapret 2.0.0 `.bat` / `.txt` strategy presets in `<exe_dir>/zapret`.
 pub fn discover_zapret_presets() -> Vec<ZapretPreset> {
     let zdir = paths::zapret_dir();
     let mut found = Vec::new();
+    let auto_lua = zdir.join("lua").join("zapret-auto.lua");
+    if auto_lua.is_file() {
+        found.push(ZapretPreset {
+            id: "auto-circular".to_string(),
+            name: "Авто (адаптивный)".to_string(),
+            description: "Сам переключает стратегии в памяти при сбоях ТСПУ (zapret2 circular)".to_string(),
+            file_path: auto_lua.to_string_lossy().to_string(),
+        });
+    }
 
     for dir in [zdir.clone(), zdir.join("presets")] {
         let Ok(rd) = fs::read_dir(&dir) else {
@@ -776,9 +839,16 @@ pub fn discover_zapret_presets() -> Vec<ZapretPreset> {
     }
 
     found.sort_by(|a, b| {
-        let a_main = a.id.eq_ignore_ascii_case("general");
-        let b_main = b.id.eq_ignore_ascii_case("general");
-        b_main.cmp(&a_main).then_with(|| a.id.cmp(&b.id))
+        let rank = |id: &str| {
+            if id == "auto-circular" {
+                0
+            } else if id.eq_ignore_ascii_case("general") {
+                1
+            } else {
+                2
+            }
+        };
+        rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
     });
     found
 }

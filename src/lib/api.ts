@@ -120,6 +120,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   use_mrs_rules: true,
   kill_switch_enabled: false,
   proxy_chains: [],
+  ui_mode: "simple",
+  quic_disable_gso: false,
+  smart_auto_fallback: true,
 };
 
 let demoSnapshot: UiSnapshot = {
@@ -196,6 +199,9 @@ let demoSnapshot: UiSnapshot = {
   leak_audit_running: false,
   helper_available: false,
   last_backup_notice: null,
+  smart_status: null,
+  diagnostic_report: null,
+  rules_updated_label: null,
 };
 
 let demoTimer: ReturnType<typeof setInterval> | null = null;
@@ -361,6 +367,15 @@ function applyDemoAction(action: Action) {
         setDemoSetting("backdrop_hue_shift", 0);
         setDemoSetting("backdrop_speed", 100);
         break;
+      case "RunAutoFix":
+        demoSnapshot = { ...demoSnapshot, smart_status: "Демо: подобран оптимальный сервер" };
+        break;
+      case "BuildDiagnosticReport":
+        demoSnapshot = { ...demoSnapshot, diagnostic_report: `ASTAT v${APP_VERSION} (демо)` };
+        break;
+      case "ClearDiagnosticReport":
+        demoSnapshot = { ...demoSnapshot, diagnostic_report: null };
+        break;
       case "CancelPulse":
       case "ResetPulse":
         demoSnapshot = {
@@ -497,6 +512,12 @@ function applyDemoAction(action: Action) {
     setDemoSetting("use_mrs_rules", action.SetUseMrsRules);
   } else if ("SetKillSwitchEnabled" in action) {
     setDemoSetting("kill_switch_enabled", action.SetKillSwitchEnabled);
+  } else if ("SetUiMode" in action) {
+    setDemoSetting("ui_mode", action.SetUiMode);
+  } else if ("SetQuicDisableGso" in action) {
+    setDemoSetting("quic_disable_gso", action.SetQuicDisableGso);
+  } else if ("SetSmartAutoFallback" in action) {
+    setDemoSetting("smart_auto_fallback", action.SetSmartAutoFallback);
   } else if ("AddProxyChain" in action) {
     const c = action.AddProxyChain;
     setDemoSetting("proxy_chains", [

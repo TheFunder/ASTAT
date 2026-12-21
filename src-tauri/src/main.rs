@@ -122,6 +122,11 @@ fn suspend_webview(
                 }));
                 let _ = core3.TrySuspend(&handler);
             }
+            if let Ok(core19) = core.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_19>() {
+                let _ = core19.SetMemoryUsageTargetLevel(
+                    webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                );
+            }
         }
     });
 }
@@ -143,6 +148,11 @@ fn resume_webview(window: &WebviewWindow) {
     let _ = window.with_webview(|wv| unsafe {
         let controller = wv.controller();
         if let Ok(core) = controller.CoreWebView2() {
+            if let Ok(core19) = core.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_19>() {
+                let _ = core19.SetMemoryUsageTargetLevel(
+                    webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+                );
+            }
             if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
                 let _ = core3.Resume();
             }
@@ -270,7 +280,7 @@ fn wake_from_sleep(app: &AppHandle, window: &WebviewWindow) {
     resume_webview(window);
     let _ = window.emit("app://tray-sleep", false);
     if let Some(state) = app.try_state::<AppState>() {
-        let snap = state.core.snapshot();
+        let snap = state.core.snapshot().stripped_for_ui();
         let _ = app.emit("core://snapshot", &snap);
     }
 }
@@ -505,22 +515,23 @@ fn main() {
                             last_active = Some(active);
                             if let Some(item) = emitter_toggle.lock().as_ref() {
                                 let _ = item.set_text(if active {
-                                    "Отключить Relay"
+                                    "Отключить ASTAT"
                                 } else {
-                                    "Подключить Relay"
+                                    "Подключить ASTAT"
                                 });
                             }
                         }
                         if is_sleeping {
                             continue;
                         }
-                        let json = match serde_json::to_string(&snap) {
+                        let slim = snap.stripped_for_ui();
+                        let json = match serde_json::to_string(&slim) {
                             Ok(json) => json,
                             Err(_) => continue,
                         };
                         if json != last_json {
                             last_json = json;
-                            let _ = emitter_app.emit("core://snapshot", &snap);
+                            let _ = emitter_app.emit("core://snapshot", &slim);
                         }
                     }
                 })
