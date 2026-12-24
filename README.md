@@ -1,79 +1,70 @@
-# ASTAT `3.2.0`
+# ASTAT `6.0.0` для Windows
 
 <p align="center">
-  <strong>Оптический обсидиановый клиент для децентрализованной маршрутизации (Citrus Core) и локального обхода DPI (Zapret 2.0) для Windows</strong>
+  <strong>Оптический клиент нового поколения для Windows с интерфейсом Liquid Glass (Skiko/SkSL), ядром Citrus v1.0.0-beta.4 и обходом DPI Zapret 2.0</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-3.2.0-38BDF8?style=flat-square" alt="Version 3.2.0" />
-  <img src="https://img.shields.io/badge/Rust-Tauri%20v2-34D399?style=flat-square" alt="Rust + Tauri v2" />
-  <img src="https://img.shields.io/badge/Core-Citrus%20%2B%20Zapret%202.0-2563EB?style=flat-square" alt="Citrus + Zapret 2.0" />
+  <img src="https://img.shields.io/badge/Version-6.0.0%20Liquid-38BDF8?style=flat-square" alt="Version 6.0.0" />
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-34D399?style=flat-square" alt="Windows 10/11 x64" />
+  <img src="https://img.shields.io/badge/Compose%20%2B%20SkSL-Citrus%20%2B%20Zapret%202.0-2563EB?style=flat-square" alt="Compose SkSL Citrus Zapret" />
   <img src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" alt="MIT License" />
 </p>
 
 ---
 
-**ASTAT** — высокопроизводительный десктопный Relay- и Local DPI-клиент для Windows x64 на базе **Rust + Tauri v2 + React**, объединяющий сетевое ядро **Citrus (`getmikan/Citrus`)** и движок десинхронизации **Flowseal Zapret 2.0 (`winws2.exe`)**.
+**ASTAT для Windows** — десктопный Relay- и Local DPI-клиент для Windows 10 (1507–22H2) и Windows 11 x64. Начиная с ветки **`6.0.0` «Liquid»**, приложение переведено на нативный рендер **Compose Multiplatform `1.13.0` + Skiko `0.156.1` / SkSL** с полным встроенным ядром **Citrus (`v1.0.0-beta.4`)** и **Zapret 2.0 (`winws2.exe`)**.
 
 > [!IMPORTANT]
-> Релиз `3.0.0` полностью совместим по данным и профилям с предыдущими версиями (`%APPDATA%\RemontyashConnect`, Inno `AppId`, канал релизов GitHub) — обновление устанавливается поверх без потери подписок, узлов и избранного.
+> Установщик `ASTAT-6.0.0-Setup-windows-x64.exe` сохраняет `AppId={{8D6B4A31-9C2F-4E7A-A142-F921A0E4C102}}` и каталог `{autopf}\Remontyash Relay` — он **полностью заменяет предыдущую версию `5.x`** (останавливает старую службу `ASTATHelper` и процессы, удаляет старые файлы в папке установки), **сохраняя все пользовательские конфиги в `%APPDATA%`** (с read-only импортом подписок и узлов из `%APPDATA%\RemontyashConnect\config.json` при первом запуске).
 
 ---
 
-## Ключевые возможности v3.0.0
+## Что нового в `v6.0.0` «Liquid»
 
-### Дизайн-система Frosted Glass 3.0
-- Палитра **Satin Graphite `#11161D`** с живым procedural WebGL2 fBm mesh-градиентом, циановым акцентом `#22D3EE` и нативным эффектом Windows 11 **Mica / Acrylic** (`window-vibrancy`).
-- Плоское матовое стекло (`20px`), табличная моноширинная типографика (`tabular-nums`) для таймеров, скорости и пинга, а также опциональная ультратонкая **RGB-обводка `1px`** только на 4 главных фокусных элементах.
-- **Глубокий сон в трее (`< 100 МБ` RAM в простое):** `ICoreWebView2_3::TrySuspend()`, принудительная очистка `EmptyWorkingSet` / `SetProcessWorkingSetSize(-1, -1)` дерева процессов WebView2, пауза CSS/WebGL циклов (`html.tray-sleeping`) и остановка IPC-поллинга.
+### Интерфейс Liquid Glass (Skiko / SkSL)
+- **Честная GPU-оптика:** широкое рифлёное стекло с дисперсией (`liquid_glass.sksl`), гладкие кристаллические переключатели и орб, живая 3D-скульптура на фоне (`backdrop.sksl`) с мягкой цветовой реакцией на состояние туннеля и 5 глубокими пресетами палитр + ручной настройкой оттенка, глубины и рифления.
+- **Шрифт `Unbounded` и знак `astat^core`**, 4 полноценных раздела (`Главная`, `Серверы`, `Обход`, `Настройки`), плавный спарклайн `Catmull-Rom`, барабанная анимация цифр (`RollingMetricText`) и отсутствие ripple-эффектов.
+- **Совместимость с Windows 10 и старыми драйверами:** автоматический fallback рендера **`AUTO` (`DIRECT3D → OPENGL → SOFTWARE`)**, `sun.java2d.d3d=false`, `sun.java2d.noddraw=true`, синхронный ресайз D3D12 без фризов (`direct3DSynchronousLiveResize=true`).
+- **Экономия GPU:** при потере фокуса окна рендер автоматически опускается до **~20 FPS**, при сворачивании — ставится на паузу, при возврате фокуса мгновенно возвращается к полному vsync (160–180 Гц).
 
-### ASTAT Pulse — диагностика «До / После»
-- **Шаг 1 (Эталон без туннеля):** определяет страну и провайдера, замеряет прямой Download/Upload, RTT-пинг, джиттер и потери пакетов, а также матрицу доступности ключевых ресурсов РФ и Global (`Госуслуги`, `Сбербанк`, `Яндекс`, `YouTube`, `Discord`, `GitHub`, `Telegram`).
-- **Умный замер:** в режимах `System proxy` / `Local` эталонный замер идёт напрямую в обход прокси без разрыва текущей сессии; в `TUN Mode` туннель безопасно ставится на паузу и автоматически восстанавливается перед шагом 2. Эталон кешируется на 30 минут.
-- **Шаг 2 (Вердикт до `10.0` баллов):** рассчитывает взвешенную оценку маршрута, показывает дельты скорости и пинга, предлагает контекстные действия (смена узла, включение `Smart Routing (Bypass RU)`, включение `Telegram DPI`) и формирует обезличенный отчёт в буфер обмена без IP/UUID/ключей.
+### Полное встроенное ядро Citrus + Zapret 2.0
+- **Протоколы:** `VLESS` (`REALITY`, `XHTTP`, `Vision`, `gRPC`, `WS`), `Hysteria 2` (`obfs=gecko`, `mport`), `Trojan`, `Shadowsocks`, `TUIC v5`, `WireGuard`, `AnyTLS`, `SOCKS5`, `HTTP`.
+- **Подписки и импорт:** реальная загрузка HTTPS/Base64/Clash YAML/JSON, парсинг одиночных URI, живой замер пинга (`/proxies/{name}/delay` и TCP RTT), hot-switch узлов (`PUT /proxies/PROXY`) без разрыва туннеля, живая телеметрия `/connections` и таблица активных соединений.
+- **Полный офлайн-набор правил:** 5 компактных `.mrs` rule-sets (`category-ru`, `ru-ip`, `ru-blocked-domain`, `ru-blocked-ip`, `category-ads-all`) + `GeoIP.dat` и `GeoSite.dat` в комплекте.
+- **Режимы:** `TUN Mode (Wintun)`, `System Proxy` (с безопасным откатом по маркеру `proxy.marker`), `Local SOCKS/HTTP`; маршрутизация `Без РФ`, `Список` (только заблокированное), `Global`, `Только РФ`.
+- **Zapret 2.0 (`winws2.exe`):** автоматический поиск всех стратегий `zapret/*.bat`, переключатели `Telegram DPI` и `GameFilter`.
 
-### Onboarding & What's New
-- **Чистая установка:** 3-шаговый стеклянный мастер — настройка темы/RGB, вставка подписки или URI из буфера обмена (либо кнопка **«Нет ключа — запустить локальный режим»**) и калибровка через **ASTAT Pulse**.
-- **Обновление с `< 3.0.0`:** компактное окно **«Что нового в ASTAT 3.0»** с сохранением всех настроек и узлов.
+### Однократный запрос прав администратора (Windows 10 / 11)
+- Установщик **один раз** запрашивает UAC и через локаль-независимый PowerShell 5.0/5.1 `Register-ScheduledTask` создаёт задачу Планировщика **`ASTATElevated`** (`RunLevel Highest`, без триггера).
+- Ярлыки на рабочем столе и в меню «Пуск» всегда запускают `ASTAT` с правами администратора **без повторных UAC-окон** (для `Wintun TUN` и `Zapret DPI`).
+- `HKLM\...\AppCompatFlags\Layers = ~ RUNASADMIN` добавлен как подстраховка на прямой запуск `ASTAT.exe`; `ASTATAutostart` (по чекбоксу) также работает с `/RL HIGHEST`.
 
-### Local DPI (`Zapret 2.0`) + Telegram
-- Наряду с 24 стратегиями Flowseal Zapret 2.0 и `GameFilter`, в **v3.0.0** добавлен переключатель **Telegram DPI**:
-  - Автоматически разворачивается `lists/ipset-telegram.txt` с актуальными подсетями DC/медиа Telegram.
-  - Пробрасываются порты TCP `80,443,5222` (MTProto + TLS) и UDP `1024-65535` (звонки WebRTC) с Lua-профилями `multisplit` + `fake` (`tls_google`, `stun`) для `winws2.exe`.
-
-### Сетевое ядро Citrus & Безопасность
-- **Протоколы:** `VLESS` (`REALITY`, `XHTTP`, `Vision`, `gRPC`, `WS`), `Hysteria 2` (`obfs=gecko`, `salamander`, `mport`), `Trojan`, `Shadowsocks`, `TUIC`, `WireGuard`, `AnyTLS`, `SOCKS5`, `HTTP`.
-- **Защита от утечек:** `strict-route: true`, `respect-rules: true`, перехват IPv6 (`IP-CIDR6,::/0,REJECT,no-resolve`), локальный DNS-листенер `127.0.0.1:1053` + DoH, маскирование секретов/URI/IP в логах и гарантированная очистка Wintun/системного прокси при выходе.
-- **Универсальный парсер подписок:** Mikan (включая нативные заголовки и raw-параметры `gecko`/`xhttp`), Remnawave, Marzban, 3x-ui, Sing-Box JSON, Clash YAML, Base64 и URI.
+### Безопасность
+- Прямые вызовы системных утилит через абсолютные пути `%SystemRoot%\System32` (`net.exe`, `reg.exe`, `icacls.exe`, `powershell.exe`), защита `presetId` через `toRealPath()`, ограничение ACL на временный `citrus.json`, автоматическое удаление конфига при остановке и сбоях.
+- SSRF-защита загрузок подписок (`Redirect.NEVER` + ручные редиректы до 5 шагов, блокировка `file://`, loopback, RFC1918, `100.64.0.0/10`, link-local/metadata, IPv6 ULA, userinfo), лимит `16 МБ`, строгая валидация правил (`DOMAIN`, `IP-CIDR`, `PROCESS-NAME`), CSPRNG-секрет контроллера (24 байта) и маскирование секретов в логах и отчётах.
+- Схема конфига адаптирована под **`Citrus v1.0.0-beta.4`** (`client-fingerprint` задаётся на уровне каждого прокси; `citrus.exe -t` проходит чисто).
 
 ---
 
 ## Установка
 
-1. Скачайте [`ASTAT-3.0.0-Setup-windows-x64.exe`](https://github.com/TheFunder/Remontyash-Relay/releases/latest) со страницы [Releases](https://github.com/TheFunder/Remontyash-Relay/releases).
-2. Запустите установщик (все предыдущие подписки и серверы подхватятся автоматически).
-3. Пройдите быстрый онбординг или запустите **ASTAT Pulse** для проверки вашего маршрута.
+1. Скачайте [`ASTAT-6.0.0-Setup-windows-x64.exe`](https://github.com/TheFunder/ASTAT/releases/latest) (`80.03 МиБ`) со страницы [Releases](https://github.com/TheFunder/ASTAT/releases).
+2. Запустите установщик от имени администратора (один запрос UAC — и прошлые версии `5.x` будут полностью заменены, данные в `%APPDATA%` сохранятся).
 
 ---
 
-## Сборка из исходников
+## Сборка и тесты (Windows x64)
 
-Требования: **Windows 10/11 (x64)**, **Rust toolchain**, **Node.js 20+**, **Python 3.10+**, **Inno Setup 6**.
+Требования: **JDK 17**, **Gradle 9.3.1**, **Inno Setup 6**.
 
 ```powershell
-# Проверка линтов и прогон всех юнит-тестов
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+# Сборка, юнит-тесты ядра (CoreSecurityTest) и упаковка приложения
+gradle build test createDistributable --no-daemon
 
-# Сборка фронтенда
-npm ci
-npm run build
-
-# Полная упаковка зависимостей (Citrus, Zapret 2.0, Wintun, GeoIP/GeoSite) и сборка установщика
-python build.py --no-zip
+# Сборка полного установщика (с core/ и zapret/ внутри build\compose\binaries\main\app\ASTAT\)
+ISCC.exe installer\ASTAT-6.0.0.iss
 ```
-
-Готовый установщик создаётся в `dist/ASTAT-3.0.0-Setup-windows-x64.exe`.
 
 ---
 
