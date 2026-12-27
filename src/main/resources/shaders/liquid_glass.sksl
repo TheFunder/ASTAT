@@ -1,0 +1,546 @@
+// True Architectural Optical Fluted (Reeded) Glass + Unified Crystal Capsule Optics (SkSL)
+// Multi-texture GPU ImageFilter DAG:
+//   uSharp    : full-res pure obsidian studio + crisp 3D sculptural ribbons + "astat^core"
+//   uBlurSoft : light GPU Gaussian blur (for subtle sheen & smooth crystal bevel diffusion)
+//   uBlurDeep : deeper GPU Gaussian blur (for smooth Node Pill & Switch capsules)
+//
+// Material System:
+//   1. Cards & Nav Rail : BROAD thick cylindrical optical glass bars (24-30dp pitch!),
+//      strong plano-convex lateral refraction, crisp R/G/B edge dispersion, whisper-thin
+//      specular ridge glints, crystal-low neutral quartz absorption (ZERO cardboard stripes!).
+//   2. Node Pill, Drawer & ALL Segmented Switches (uSw0..uSw5) : IDENTICAL smooth crystal
+//      lens capsule optics (`shadeCrystalLens`), zero flutes inside pills, subtle recessed
+//      shadow & smooth lifted sliding optical thumb!
+//   3. Hero Connect Orb : thick circular meniscus lens + smin satellite droplet while connecting.
+
+uniform shader uSharp;
+uniform shader uBlurSoft;
+uniform shader uBlurDeep;
+
+uniform float2 uResolution;
+uniform float uScale;
+uniform float uTime;
+uniform float2 uPointer;
+
+uniform float uConnectMix;
+uniform float uConnectingPulse;
+uniform float uFluteStrength; // 0.0 (clear smooth glass) .. 1.0 (bold optical reeds)
+
+// Persistent left fluted-glass navigation rail
+uniform float4 uNavRailRect;
+uniform float uNavRailRadius;
+
+// Dynamic fluted-glass cards for the active screen (cx, cy, halfW, halfH) + radius
+uniform float4 uCard0Rect;
+uniform float uCard0Radius;
+uniform float4 uCard1Rect;
+uniform float uCard1Radius;
+uniform float4 uCard2Rect;
+uniform float uCard2Radius;
+uniform float4 uCard3Rect;
+uniform float uCard3Radius;
+uniform float4 uCard4Rect;
+uniform float uCard4Radius;
+
+// Home optical Connect Lens orb + satellite droplet (smin liquid merge)
+uniform float4 uOrbRect;
+uniform float uOrbHover;
+uniform float uOrbPress;
+uniform float4 uSatellite;
+
+// Node selector pill + morphing liquid drawer (smin bridge)
+uniform float4 uNodePillRect;
+uniform float uNodePillRadius;
+uniform float4 uDrawerRect;
+uniform float uDrawerOpen;
+
+// Unified smooth crystal segmented switches (up to 6 active per screen: track + animated thumb)
+uniform float4 uSw0T;
+uniform float4 uSw0K;
+uniform float4 uSw1T;
+uniform float4 uSw1K;
+uniform float4 uSw2T;
+uniform float4 uSw2K;
+uniform float4 uSw3T;
+uniform float4 uSw3K;
+uniform float4 uSw4T;
+uniform float4 uSw4K;
+uniform float4 uSw5T;
+uniform float4 uSw5K;
+
+float smax(float a, float b, float k) {
+    if (k <= 0.001) return max(a, b);
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(a, b, h) + k * h * (1.0 - h);
+}
+
+float smin(float a, float b, float k) {
+    if (k <= 0.001) return min(a, b);
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+// Crease-free C2-smooth Rounded Box SDF (zero 45° diagonal seams)
+float sdSmoothBox(float2 p, float2 halfSize, float radius) {
+    if (halfSize.x <= 1.0 || halfSize.y <= 1.0) return 1e5;
+    float r = clamp(radius, 0.0, min(halfSize.x, halfSize.y));
+    float2 q = abs(p) - halfSize + r;
+    float2 o = max(q, float2(0.0));
+    float outside = length(o);
+    float smoothK = max(r * 0.72, 12.0);
+    float inside = min(smax(q.x, q.y, smoothK), 0.0);
+    return outside + inside - r;
+}
+
+// Exact stadium/pill SDF for slim switches and node selector (sharp crisp capsule edges)
+float sdPill(float2 p, float2 halfSize) {
+    if (halfSize.x <= 1.0 || halfSize.y <= 1.0) return 1e5;
+    float r = min(halfSize.x, halfSize.y);
+    float2 q = abs(p) - halfSize + r;
+    return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+float sdEllipseOrb(float2 p, float2 halfSize) {
+    if (halfSize.x <= 1.0 || halfSize.y <= 1.0) return 1e5;
+    float2 q = p / halfSize;
+    float k = length(q);
+    if (k < 1e-5) return -min(halfSize.x, halfSize.y);
+    return (k - 1.0) * min(halfSize.x, halfSize.y);
+}
+
+float hash21(float2 p) {
+    return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
+}
+
+float bevelHeight(float d, float bevelW, float softness) {
+    float x = max(-d / max(bevelW, 1.0), 0.0);
+    float smoothExp = 1.0 - exp(-x * 2.15);
+    float rim = sqrt(max(1.0 - exp(-x * 3.85), 0.0));
+    return mix(rim, smoothExp, clamp(softness, 0.0, 1.0));
+}
+
+float3 samplePyramid(float2 coord, float frost, float deepMix) {
+    float2 c = clamp(coord, float2(1.0), uResolution - float2(1.0));
+    float3 sharp = float3(uSharp.eval(c).rgb);
+    if (frost <= 0.01 && deepMix <= 0.005) return sharp;
+    float3 soft = float3(uBlurSoft.eval(c).rgb);
+    float3 col = mix(sharp, soft, clamp(frost, 0.0, 1.0));
+    if (deepMix > 0.005) {
+        float3 deep = float3(uBlurDeep.eval(c).rgb);
+        col = mix(col, deep, clamp(deepMix, 0.0, 1.0));
+    }
+    return col;
+}
+
+// 5-band Cauchy spectral dispersion along refracted ray
+float3 refractSpectral(
+    float2 coord,
+    float3 N,
+    float3 I,
+    float baseIOR,
+    float cauchyB,
+    float rayScale,
+    float frost,
+    float deepMix
+) {
+    float3 r0 = refract(I, N, 1.0 / (baseIOR + cauchyB * 1.05));
+    float3 r1 = refract(I, N, 1.0 / (baseIOR + cauchyB * 0.55));
+    float3 r2 = refract(I, N, 1.0 / (baseIOR + cauchyB * 0.00));
+    float3 r3 = refract(I, N, 1.0 / (baseIOR - cauchyB * 0.30));
+    float3 r4 = refract(I, N, 1.0 / (baseIOR - cauchyB * 0.58));
+
+    float3 s0 = samplePyramid(coord + r0.xy * rayScale, frost, deepMix);
+    float3 s1 = samplePyramid(coord + r1.xy * rayScale, frost, deepMix);
+    float3 s2 = samplePyramid(coord + r2.xy * rayScale, frost, deepMix);
+    float3 s3 = samplePyramid(coord + r3.xy * rayScale, frost, deepMix);
+    float3 s4 = samplePyramid(coord + r4.xy * rayScale, frost, deepMix);
+
+    return
+        s0 * float3(0.06, 0.04, 0.50) +
+        s1 * float3(0.04, 0.28, 0.44) +
+        s2 * float3(0.18, 0.48, 0.06) +
+        s3 * float3(0.38, 0.20, 0.00) +
+        s4 * float3(0.34, 0.00, 0.00);
+}
+
+// =========================================================================
+// TRUE THICK ARCHITECTURAL FLUTED (REEDED) OPTICAL GLASS
+// Wide plano-convex vertical glass cylinders (26-30dp pitch!) with strong
+// image shear/stepping, spectral edge fringes, crystal-clear transparency,
+// tight specular ridge highlights & razor-clean bright inter-reed cusps.
+// =========================================================================
+float3 shadeFlutedCard(
+    float2 fragCoord,
+    float3 underCol,
+    float4 rect,
+    float radius,
+    float s,
+    float bevelWidthDp,
+    float shadowSpreadDp,
+    float flutePitchDp,
+    float reedAmp,
+    float tintOpacity,
+    float stateTintMix,
+    float3 rimAccent
+) {
+    float d = sdSmoothBox(fragCoord - rect.xy, rect.zw, radius);
+    float shadowMask = 1.0 - smoothstep(-6.0 * s, shadowSpreadDp * s, d);
+    float3 bg = underCol * (1.0 - 0.42 * shadowMask);
+    if (d > 2.2) return bg;
+
+    float bevelW = bevelWidthDp * s;
+    float eps = 3.2 * s;
+    float dL = sdSmoothBox(fragCoord - float2(eps, 0.0) - rect.xy, rect.zw, radius);
+    float dR = sdSmoothBox(fragCoord + float2(eps, 0.0) - rect.xy, rect.zw, radius);
+    float dU = sdSmoothBox(fragCoord - float2(0.0, eps) - rect.xy, rect.zw, radius);
+    float dD = sdSmoothBox(fragCoord + float2(0.0, eps) - rect.xy, rect.zw, radius);
+
+    float hL = bevelHeight(dL, bevelW, 0.62);
+    float hR = bevelHeight(dR, bevelW, 0.62);
+    float hU = bevelHeight(dU, bevelW, 0.62);
+    float hD = bevelHeight(dD, bevelW, 0.62);
+
+    float2 bevelGrad = float2(hL - hR, hU - hD) * (1.9 / eps) * (11.5 * s);
+    float bgLen = length(bevelGrad);
+    if (bgLen > 0.88) bevelGrad *= (0.88 / bgLen);
+    float2 outDir = normalize(float2(dR - dL, dD - dU) + float2(1e-4, 0.0));
+
+    float xIn = max(-d / bevelW, 0.0);
+    float bevelBand = exp(-xIn * 2.35);
+
+    // ---- BROAD OPTICAL CYLINDRICAL LENSES (26-30dp wide bars, NOT fine cardboard!) ----
+    float fluteAmt = clamp(uFluteStrength, 0.0, 1.0) * reedAmp;
+    float pitch = max(flutePitchDp * s, 12.0);
+    float localX = fragCoord.x - rect.x + rect.z;
+    float cellU = fract(localX / pitch) - 0.5;          // [-0.5 .. +0.5] across one broad bar
+    float cylX = cellU * 2.0;                           // [-1.0 .. +1.0]
+    float cylZ = sqrt(max(1.0 - cylX * cylX * 0.86, 0.10));
+    float reedFade = smoothstep(0.0, 8.0 * s, -d);
+
+    // Nonlinear plano-convex lens refraction bends the 3D sculptural ribbons visibly per column!
+    float lensCurve = 0.64 * sin(cellU * 3.14159265) + 0.36 * cylX * cylX * cylX;
+    float bendX = lensCurve * 36.0 * s * fluteAmt * reedFade;
+    float bendY = -cylX * cylX * 6.0 * s * fluteAmt * reedFade;
+    float2 sampleBase = fragCoord + float2(bendX, bendY) + bevelGrad * (26.0 * bevelBand * s);
+
+    // Crisp spectral edge dispersion strictly near reed curvatures & card chamfer
+    float edgeFactor = clamp(0.28 + 0.72 * abs(cylX) * abs(cylX) + 0.60 * bevelBand, 0.0, 1.25);
+    float dispPx = 4.6 * s * fluteAmt * reedFade * edgeFactor + 4.4 * bevelBand * s;
+
+    // Silky low blur preserves razor-clear stepped arcs inside every thick optical glass bar!
+    float frost = clamp(0.18 + 0.24 * bevelBand + 0.06 * abs(cylX) * fluteAmt, 0.0, 0.48);
+    float deepMix = clamp(0.08 * bevelBand, 0.0, 0.14);
+
+    float3 sR = samplePyramid(sampleBase + float2(dispPx, 0.0) - outDir * (3.0 * bevelBand * s), frost, deepMix);
+    float3 sG = samplePyramid(sampleBase, frost, deepMix);
+    float3 sB = samplePyramid(sampleBase - float2(dispPx, 0.0) + outDir * (3.4 * bevelBand * s), frost, deepMix);
+    float3 refracted = float3(sR.r, sG.g, sB.b);
+
+    // Clean Beer-Lambert optical quartz tint (stays crystal clear & luminous, NO dirty grey mud!)
+    float3 glassCol = refracted * (1.0 - tintOpacity) + float3(0.012, 0.016, 0.024) * tintOpacity;
+    // Slight internal brightness boost in convex lens body mimics real light concentration (caustics!)
+    float lensFocus = pow(max(0.0, 1.0 - abs(cylX - 0.08)), 2.2) * reedFade * fluteAmt;
+    glassCol *= (1.0 + 0.14 * lensFocus);
+
+    // Crisp specular glass reflection slivers (NO dark corrugated cardboard grooves!)
+    float tightRidge = pow(max(0.0, 1.0 - abs(cylX + 0.36) * 2.1), 8.0) * reedFade * fluteAmt;
+    float broadSheen = pow(max(0.0, 1.0 - abs(cylX + 0.18)), 3.2) * reedFade * fluteAmt;
+    // Whisper-clean bright optical cusp at the joint between adjacent cylindrical rods
+    float jointCusp = exp(-pow((0.5 - abs(cellU)) / 0.032, 2.0)) * reedFade * fluteAmt;
+    float tinyGroove = pow(clamp(abs(cylX), 0.0, 1.0), 8.0) * reedFade * fluteAmt;
+
+    float3 lightCol = mix(float3(0.92, 0.96, 1.0), rimAccent, 0.20 * stateTintMix);
+    glassCol *= (1.0 - 0.055 * tinyGroove);
+    glassCol += lightCol * (tightRidge * 0.115 + broadSheen * 0.025 + jointCusp * 0.068);
+
+    // Subtle cool-edge internal total reflection bounce along card border
+    // Flatten cylZ smoothly to 1.0 when fluteAmt -> 0 so zero scalloped Fresnel teeth remain!
+    float effCylZ = mix(1.0, cylZ, clamp(fluteAmt * reedFade, 0.0, 1.0));
+    float3 N = normalize(float3(bevelGrad + float2(cylX * 0.42 * fluteAmt * reedFade, 0.0), effCylZ));
+    float3 V = float3(0.0, 0.0, 1.0);
+    float NdV = clamp(dot(N, V), 0.0, 1.0);
+    float fresnel = 0.03 + 0.97 * pow(max(1.0 - NdV, 0.0), 3.6);
+
+    float3 Lptr = normalize(float3(uPointer.x - fragCoord.x, uPointer.y - fragCoord.y, 900.0 * s));
+    float3 Hptr = normalize(Lptr + V);
+    float ptrSpec = pow(max(dot(N, Hptr), 0.0), 30.0);
+    glassCol += lightCol * (ptrSpec * 0.068 + fresnel * 0.125 * bevelBand);
+
+    // Crisp outer chamfer catch-light (top/bottom balanced, restrained non-neon rim)
+    float razorRim = exp(-pow(d / (1.05 * s), 2.0));
+    float wrapTop = 0.5 + 0.5 * dot(outDir, normalize(float2(-0.35, -0.94)));
+    float wrapBot = 0.5 + 0.5 * dot(outDir, normalize(float2(0.35, 0.94)));
+    glassCol += lightCol * razorRim * (0.09 + 0.14 * wrapTop + 0.08 * wrapBot);
+
+    float coverage = 1.0 - smoothstep(-0.85, 0.85, d);
+    return mix(bg, glassCol, coverage);
+}
+
+// Combined SDF for Node Pill + morphing Drawer (smin bridge)
+float sdNodeGroup(float2 p, float s) {
+    float dPill = sdPill(p - uNodePillRect.xy, uNodePillRect.zw);
+    if (uDrawerOpen > 0.01 && uDrawerRect.w > 1.0) {
+        float dDrawer = sdSmoothBox(p - uDrawerRect.xy, uDrawerRect.zw, 20.0 * s);
+        return smin(dPill, dDrawer, 18.0 * s * uDrawerOpen * (1.0 - 0.35 * uDrawerOpen));
+    }
+    return dPill;
+}
+
+// Combined SDF for circular Connect Lens + smin satellite droplet
+float sdOrbGroup(float2 p) {
+    float dOrb = sdEllipseOrb(p - uOrbRect.xy, uOrbRect.zw);
+    if (uSatellite.z > 0.5) {
+        float dSat = length(p - uSatellite.xy) - uSatellite.z;
+        dOrb = smin(dOrb, dSat, uSatellite.w);
+    }
+    return dOrb;
+}
+
+// Shared crystal lens shader used identically by Node Pill, Drawer, Connect Orb, AND ALL Switches!
+float3 shadeCrystalLens(
+    float2 fragCoord,
+    float3 underCol,
+    float d,
+    float2 grad,
+    float2 outDir,
+    float bevelW,
+    float s,
+    float IOR,
+    float dispStrength,
+    float smokeStrength,
+    float accentStrength,
+    float deepFrost,
+    float3 accentColor,
+    float hoverGlow,
+    float shadowSpread
+) {
+    float shadow = 1.0 - smoothstep(-2.0 * s, shadowSpread, d);
+    float3 bg = underCol * (1.0 - 0.38 * shadow);
+    if (d > 2.2) return bg;
+
+    float gLen = length(grad);
+    if (gLen > 0.90) grad *= (0.90 / gLen);
+    float3 N = normalize(float3(grad, 1.0));
+    float3 V = float3(0.0, 0.0, 1.0);
+    float3 I = -V;
+
+    float xIn = max(-d / max(bevelW, 1.0), 0.0);
+    float bevelBand = exp(-xIn * 2.25);
+    float slopeMag = clamp(length(grad) * 1.05, 0.0, 1.0);
+
+    float frost = clamp(0.28 + 0.52 * bevelBand + deepFrost * 0.44, 0.0, 0.92);
+    float rayScale = (12.0 + 26.0 * bevelBand) * s;
+    float cauchyB = dispStrength * (0.18 + 1.0 * slopeMag) * (0.18 + 0.85 * bevelBand);
+
+    float3 refracted = refractSpectral(fragCoord, N, I, IOR, cauchyB, rayScale, frost, deepFrost);
+    float3 glassCol = refracted * (1.0 - smokeStrength) + float3(0.016, 0.020, 0.030) * (smokeStrength * 0.92);
+    glassCol += accentColor * accentStrength * (0.04 + 0.12 * bevelBand + 0.05 * hoverGlow);
+
+    float NdV = clamp(dot(N, V), 0.0, 1.0);
+    float fresnel = 0.03 + 0.97 * pow(max(1.0 - NdV, 0.0), 3.8);
+
+    float3 Lptr = normalize(float3(uPointer.x - fragCoord.x, uPointer.y - fragCoord.y, 820.0 * s));
+    float3 Hptr = normalize(Lptr + V);
+    float softKey = pow(max(dot(N, Hptr), 0.0), 20.0);
+
+    float3 rimTint = mix(float3(0.92, 0.95, 1.0), accentColor, clamp(accentStrength * 0.48, 0.0, 0.45));
+    glassCol += rimTint * (softKey * (0.075 + 0.04 * hoverGlow) + fresnel * 0.14 * bevelBand);
+
+    float razorRim = exp(-pow(d / (1.05 * s), 2.0));
+    float wrapTop = 0.5 + 0.5 * dot(outDir, normalize(float2(-0.35, -0.94)));
+    float wrapBot = 0.5 + 0.5 * dot(outDir, normalize(float2(0.35, 0.94)));
+    glassCol += rimTint * razorRim * (0.08 + 0.13 * wrapTop + 0.08 * wrapBot + 0.04 * hoverGlow);
+
+    float coverage = 1.0 - smoothstep(-0.8, 0.8, d);
+    return mix(bg, glassCol, coverage);
+}
+
+// Unified smooth glass segmented switch (EXACT material match with left Node Pill!)
+float3 shadeGlassSwitch(float2 fragCoord, float3 col, float4 track, float4 thumb, float s, float3 accent) {
+    if (track.z <= 1.0 || track.w <= 1.0) return col;
+    float dT = sdPill(fragCoord - track.xy, track.zw);
+    if (dT > 24.0 * s) return col;
+
+    float eps = 2.8 * s;
+    float bevelW = 15.0 * s;
+    float dL = sdPill(fragCoord - float2(eps, 0.0) - track.xy, track.zw);
+    float dR = sdPill(fragCoord + float2(eps, 0.0) - track.xy, track.zw);
+    float dU = sdPill(fragCoord - float2(0.0, eps) - track.xy, track.zw);
+    float dD = sdPill(fragCoord + float2(0.0, eps) - track.xy, track.zw);
+    float hL = bevelHeight(dL, bevelW, 0.62);
+    float hR = bevelHeight(dR, bevelW, 0.62);
+    float hU = bevelHeight(dU, bevelW, 0.62);
+    float hD = bevelHeight(dD, bevelW, 0.62);
+    float2 grad = float2(hL - hR, hU - hD) * (1.42 / eps) * (6.2 * s);
+    float2 outDir = normalize(float2(dR - dL, dD - dU) + float2(1e-4, 0.0));
+
+    // Outer smooth dark-crystal capsule track (identical to Node Pill!)
+    float3 outCol = shadeCrystalLens(
+        fragCoord, col, dT, grad, outDir, bevelW, s,
+        1.46, 0.09, 0.56, 0.025 + 0.02 * uConnectMix, 0.50, accent, 0.06, 20.0 * s
+    );
+
+    // Smooth lifted active glass thumb nestled inside track (zero flutes, crisp hairline bevel!)
+    if (thumb.z > 1.0 && thumb.w > 1.0 && dT < 0.5) {
+        float dK = sdPill(fragCoord - thumb.xy, thumb.zw);
+        if (dK < 10.0 * s) {
+            float sh = 1.0 - smoothstep(-1.0 * s, 9.0 * s, dK);
+            float insideTrack = 1.0 - smoothstep(-0.8, 0.8, dT);
+            outCol *= (1.0 - 0.24 * sh * insideTrack);
+
+            if (dK < 1.2) {
+                float epsK = 2.2 * s;
+                float bK = 10.0 * s;
+                float kL = bevelHeight(sdPill(fragCoord - float2(epsK, 0.0) - thumb.xy, thumb.zw), bK, 0.60);
+                float kR = bevelHeight(sdPill(fragCoord + float2(epsK, 0.0) - thumb.xy, thumb.zw), bK, 0.60);
+                float kU = bevelHeight(sdPill(fragCoord - float2(0.0, epsK) - thumb.xy, thumb.zw), bK, 0.60);
+                float kD = bevelHeight(sdPill(fragCoord + float2(0.0, epsK) - thumb.xy, thumb.zw), bK, 0.60);
+                float2 gradK = float2(kL - kR, kU - kD) * (1.25 / epsK) * (4.8 * s);
+                float2 dirK = normalize(float2(kR - kL, kD - kU) + float2(1e-4, 0.0));
+
+                float3 thumbCol = outCol * 1.18 + float3(0.055, 0.065, 0.085);
+                float xK = max(-dK / bK, 0.0);
+                float bevK = exp(-xK * 2.4);
+                float rimK = exp(-pow(dK / (0.95 * s), 2.0));
+                float wrapTopK = 0.5 + 0.5 * dot(dirK, normalize(float2(-0.32, -0.95)));
+                float wrapBotK = 0.5 + 0.5 * dot(dirK, normalize(float2(0.32, 0.95)));
+                float fresK = pow(clamp(length(gradK) * 0.72, 0.0, 1.0), 2.4);
+
+                float3 tTint = mix(float3(0.92, 0.96, 1.0), accent, 0.16 * uConnectMix);
+                thumbCol += tTint * (fresK * 0.12 * bevK + rimK * (0.09 + 0.14 * wrapTopK + 0.07 * wrapBotK));
+
+                float covK = (1.0 - smoothstep(-0.75, 0.75, dK)) * insideTrack;
+                outCol = mix(outCol, thumbCol, covK);
+            }
+        }
+    }
+    return outCol;
+}
+
+half4 main(float2 fragCoord) {
+    float s = max(uScale, 0.5);
+    float3 base = float3(uSharp.eval(clamp(fragCoord, float2(1.0), uResolution - float2(1.0))).rgb);
+
+    // Fast early out for clean obsidian studio pixels outside all glass surfaces
+    float dMin = sdSmoothBox(fragCoord - uNavRailRect.xy, uNavRailRect.zw, uNavRailRadius);
+    if (uCard0Rect.z > 1.0) dMin = min(dMin, sdSmoothBox(fragCoord - uCard0Rect.xy, uCard0Rect.zw, uCard0Radius));
+    if (uCard1Rect.z > 1.0) dMin = min(dMin, sdSmoothBox(fragCoord - uCard1Rect.xy, uCard1Rect.zw, uCard1Radius));
+    if (uCard2Rect.z > 1.0) dMin = min(dMin, sdSmoothBox(fragCoord - uCard2Rect.xy, uCard2Rect.zw, uCard2Radius));
+    if (uCard3Rect.z > 1.0) dMin = min(dMin, sdSmoothBox(fragCoord - uCard3Rect.xy, uCard3Rect.zw, uCard3Radius));
+    if (uCard4Rect.z > 1.0) dMin = min(dMin, sdSmoothBox(fragCoord - uCard4Rect.xy, uCard4Rect.zw, uCard4Radius));
+    if (uOrbRect.z > 1.0) dMin = min(dMin, sdOrbGroup(fragCoord));
+    if (uNodePillRect.z > 1.0) dMin = min(dMin, sdNodeGroup(fragCoord, s));
+    if (uSw0T.z > 1.0) dMin = min(dMin, sdPill(fragCoord - uSw0T.xy, uSw0T.zw));
+    if (uSw1T.z > 1.0) dMin = min(dMin, sdPill(fragCoord - uSw1T.xy, uSw1T.zw));
+    if (uSw2T.z > 1.0) dMin = min(dMin, sdPill(fragCoord - uSw2T.xy, uSw2T.zw));
+    if (uSw3T.z > 1.0) dMin = min(dMin, sdPill(fragCoord - uSw3T.xy, uSw3T.zw));
+    if (uSw4T.z > 1.0) dMin = min(dMin, sdPill(fragCoord - uSw4T.xy, uSw4T.zw));
+    if (uSw5T.z > 1.0) dMin = min(dMin, sdPill(fragCoord - uSw5T.xy, uSw5T.zw));
+
+    if (dMin > 46.0 * s) {
+        return half4(half3(base), 1.0);
+    }
+
+    float3 accent = mix(float3(0.86, 0.90, 0.98), float3(0.36, 0.72, 1.0), uConnectingPulse);
+    accent = mix(accent, float3(0.28, 0.92, 0.76), uConnectMix);
+
+    float3 col = base;
+
+    // 1. Left Thick Fluted-Glass Navigation Rail (broad 24dp glass rods, subtle noble smoke tint!)
+    col = shadeFlutedCard(fragCoord, col, uNavRailRect, uNavRailRadius, s, 18.0, 26.0, 24.0, 0.90, 0.30, 0.35, accent);
+
+    // 2. All Screen Cards rendered with broad optical fluted glass (26-29dp wide cylinders!)
+    //    Clean noble dark quartz tint (0.27-0.32) keeps glass crystal-clear & unmistakably GLASS
+    //    while letting every white/silver label read with effortless confidence!
+    if (uCard0Rect.z > 1.0) {
+        col = shadeFlutedCard(fragCoord, col, uCard0Rect, uCard0Radius, s, 34.0, 36.0, 29.0, 1.00, 0.27, 0.55, accent);
+    }
+    if (uCard1Rect.z > 1.0) {
+        col = shadeFlutedCard(fragCoord, col, uCard1Rect, uCard1Radius, s, 28.0, 30.0, 28.0, 0.96, 0.30, 0.40, accent);
+    }
+    if (uCard2Rect.z > 1.0) {
+        col = shadeFlutedCard(fragCoord, col, uCard2Rect, uCard2Radius, s, 26.0, 28.0, 27.0, 0.95, 0.31, 0.38, accent);
+    }
+    if (uCard3Rect.z > 1.0) {
+        col = shadeFlutedCard(fragCoord, col, uCard3Rect, uCard3Radius, s, 24.0, 24.0, 26.0, 0.92, 0.32, 0.34, accent);
+    }
+    if (uCard4Rect.z > 1.0) {
+        col = shadeFlutedCard(fragCoord, col, uCard4Rect, uCard4Radius, s, 24.0, 24.0, 26.0, 0.92, 0.32, 0.34, accent);
+    }
+
+    // 3. Unified Smooth Crystal Segmented Switches (identical shader to Node Pill!)
+    col = shadeGlassSwitch(fragCoord, col, uSw0T, uSw0K, s, accent);
+    col = shadeGlassSwitch(fragCoord, col, uSw1T, uSw1K, s, accent);
+    col = shadeGlassSwitch(fragCoord, col, uSw2T, uSw2K, s, accent);
+    col = shadeGlassSwitch(fragCoord, col, uSw3T, uSw3K, s, accent);
+    col = shadeGlassSwitch(fragCoord, col, uSw4T, uSw4K, s, accent);
+    col = shadeGlassSwitch(fragCoord, col, uSw5T, uSw5K, s, accent);
+
+    // 4. Node Selector Pill + Morphing Liquid Drawer (smin bridge!)
+    if (uNodePillRect.z > 1.0) {
+        float dNode = sdNodeGroup(fragCoord, s);
+        if (dNode < 26.0 * s) {
+            float eps = 3.0 * s;
+            float bevelW = mix(15.0, 22.0, uDrawerOpen) * s;
+            float dL = sdNodeGroup(fragCoord - float2(eps, 0.0), s);
+            float dR = sdNodeGroup(fragCoord + float2(eps, 0.0), s);
+            float dU = sdNodeGroup(fragCoord - float2(0.0, eps), s);
+            float dD = sdNodeGroup(fragCoord + float2(0.0, eps), s);
+            float hL = bevelHeight(dL, bevelW, 0.62);
+            float hR = bevelHeight(dR, bevelW, 0.62);
+            float hU = bevelHeight(dU, bevelW, 0.62);
+            float hD = bevelHeight(dD, bevelW, 0.62);
+            float2 grad = float2(hL - hR, hU - hD) * (1.42 / eps) * (6.2 * s);
+            float2 outDir = normalize(float2(dR - dL, dD - dU) + float2(1e-4, 0.0));
+            col = shadeCrystalLens(
+                fragCoord, col, dNode, grad, outDir, bevelW, s,
+                1.46, 0.09, mix(0.56, 0.72, uDrawerOpen), 0.025 + 0.025 * uConnectMix,
+                mix(0.50, 0.85, uDrawerOpen), accent, 0.06, 20.0 * s
+            );
+        }
+    }
+
+    // 5. Hero Connect Lens Orb (+ smin satellite droplet while connecting)
+    if (uOrbRect.z > 1.0) {
+        float dOrb = sdOrbGroup(fragCoord);
+        if (dOrb < 36.0 * s) {
+            float eps = 3.0 * s;
+            float bevelW = min(uOrbRect.z, uOrbRect.w) * 0.70;
+            float dL = sdOrbGroup(fragCoord - float2(eps, 0.0));
+            float dR = sdOrbGroup(fragCoord + float2(eps, 0.0));
+            float dU = sdOrbGroup(fragCoord - float2(0.0, eps));
+            float dD = sdOrbGroup(fragCoord + float2(0.0, eps));
+            float hL = bevelHeight(dL, bevelW, 0.58);
+            float hR = bevelHeight(dR, bevelW, 0.58);
+            float hU = bevelHeight(dU, bevelW, 0.58);
+            float hD = bevelHeight(dD, bevelW, 0.58);
+            float2 grad = float2(hL - hR, hU - hD) * (2.0 / eps) * (9.5 * s);
+            float2 outDir = normalize(float2(dR - dL, dD - dU) + float2(1e-4, 0.0));
+
+            float orbSmoke = mix(0.36, 0.24, uConnectMix);
+            float orbAccent = 0.04 + 0.16 * uConnectMix + 0.14 * uConnectingPulse + 0.05 * uOrbHover;
+            col = shadeCrystalLens(
+                fragCoord, col, dOrb, grad, outDir, bevelW, s,
+                1.52, 0.16 + 0.04 * uOrbHover, orbSmoke, orbAccent, 0.24,
+                accent, uOrbHover * 0.4 + uOrbPress * 0.25, 30.0 * s
+            );
+
+            if (dOrb < 0.0) {
+                float innerR = abs(dOrb + 10.0 * s);
+                float iris = exp(-pow(innerR / (1.8 * s), 2.0));
+                float2 rel = fragCoord - uOrbRect.xy;
+                float ang = atan(rel.y, rel.x);
+                float sweep = mix(1.0, 0.24 + 0.76 * pow(max(0.0, 0.5 + 0.5 * cos(ang - uTime * 1.25)), 2.5), uConnectingPulse);
+                float irisStrength = (0.09 + 0.22 * uConnectMix + 0.25 * uConnectingPulse + 0.06 * uOrbHover) * sweep;
+                col += mix(float3(0.88, 0.92, 0.98), accent, clamp(uConnectMix + uConnectingPulse, 0.0, 1.0)) * iris * irisStrength;
+            }
+        }
+    }
+
+    float dither = (hash21(fragCoord + fract(uTime * 8.1)) - 0.5) * (0.75 / 255.0);
+    col = clamp(col + dither, float3(0.014, 0.017, 0.024), float3(1.0));
+    if (max(col.r, max(col.g, col.b)) < 0.08 && abs(col.r - col.g) < 0.015 && abs(col.r - col.b) < 0.015) {
+        col.b = max(col.b, col.r + 0.012);
+    }
+    return half4(half3(col), 1.0);
+}

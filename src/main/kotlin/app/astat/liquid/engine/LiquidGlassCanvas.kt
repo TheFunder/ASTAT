@@ -1,0 +1,256 @@
+package app.astat.liquid.engine
+
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.skiaCanvas
+import org.jetbrains.skia.Data
+import org.jetbrains.skia.FilterTileMode
+import org.jetbrains.skia.Font
+import org.jetbrains.skia.FontEdging
+import org.jetbrains.skia.FontHinting
+import org.jetbrains.skia.FontMgr
+import org.jetbrains.skia.ImageFilter
+import org.jetbrains.skia.Paint
+import org.jetbrains.skia.Rect
+import org.jetbrains.skia.RuntimeShaderBuilder
+import org.jetbrains.skia.Typeface
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/**
+ * Multi-pass Skia GPU ImageFilter DAG renderer (zero CPU readbacks):
+ *   Pass 1: Live sculptural 3D/SDF backdrop.sksl + origin-inspired "astat^core" (Unbounded).
+ *   Pass 2: Lightweight cached GPU Gaussian blur pyramid (fast single blur during resize!).
+ *   Pass 3: liquid_glass.sksl applies Nothing-style vertical fluted micro-lenses across all
+ *           cards + crease-free sdSmoothBox edges + smooth convex Connect Lens orb.
+ */
+class LiquidGlassRenderer(
+    private val shaders: ShaderLibrary,
+) {
+    private val backdropBuilder = RuntimeShaderBuilder(shaders.backdropEffect)
+    private val glassBuilder = RuntimeShaderBuilder(shaders.liquidGlassEffect)
+
+    private val brandTypeface: Typeface = loadTypeface("/fonts/Unbounded-Bold.ttf")
+    private val coreTypeface: Typeface = loadTypeface("/fonts/Unbounded-SemiBold.ttf")
+
+    private val backdropPaint = Paint().apply { isAntiAlias = true }
+    private val textPaint = Paint().apply { isAntiAlias = true }
+    private val layerPaint = Paint().apply { isAntiAlias = true }
+    private val glassShaderNames = arrayOf("uSharp", "uBlurSoft", "uBlurDeep")
+    private val glassInputs = arrayOfNulls<ImageFilter?>(3)
+
+    private var cachedSoftBlur: ImageFilter? = null
+    private var cachedDeepBlur: ImageFilter? = null
+    private var cachedFastBlur: ImageFilter? = null
+    private var cachedHeroFont: Font? = null
+    private var cachedSubFont: Font? = null
+    private var cachedHeroWidth: Float = 0f
+    private var cachedSubWidth: Float = 0f
+    private var cachedScale: Float = -1f
+
+    private fun rgbR(hex: Int): Float = ((hex shr 16) and 0xFF) / 255f
+    private fun rgbG(hex: Int): Float = ((hex shr 8) and 0xFF) / 255f
+    private fun rgbB(hex: Int): Float = (hex and 0xFF) / 255f
+
+    fun render(
+        drawScope: DrawScope,
+        frame: GlassFrame,
+        connected: Boolean,
+        connecting: Boolean,
+    ) {
+        drawScope.drawIntoCanvas { composeCanvas ->
+            val canvas = composeCanvas.skiaCanvas
+            val w = frame.widthPx
+            val h = frame.heightPx
+            val s = frame.scale.coerceAtLeast(0.5f)
+            if (w <= 4f || h <= 4f) return@drawIntoCanvas
+
+            // Rebuild cached GPU filters & Font objects ONLY on DPI scale change (zero per-frame churn!)
+            if (abs(cachedScale - s) > 0.01f || cachedSoftBlur == null) {
+                cachedSoftBlur?.close()
+                cachedDeepBlur?.close()
+                cachedFastBlur?.close()
+                cachedHeroFont?.close()
+                cachedSubFont?.close()
+
+                // Lighter, crisper blur kernels so thick fluted glass shows sharp stepped refraction!
+                cachedSoftBlur = ImageFilter.makeBlur(3.2f * s, 3.2f * s, FilterTileMode.CLAMP)
+                cachedDeepBlur = ImageFilter.makeBlur(9.5f * s, 9.5f * s, FilterTileMode.CLAMP)
+                cachedFastBlur = ImageFilter.makeBlur(2.6f * s, 2.6f * s, FilterTileMode.CLAMP)
+
+                val hf = Font(brandTypeface, (68f * s).roundToInt().toFloat()).apply {
+                    isSubpixel = true
+                    edging = FontEdging.ANTI_ALIAS
+                    hinting = FontHinting.NORMAL
+                }
+                val sf = Font(coreTypeface, (13.5f * s).roundToInt().toFloat()).apply {
+                    isSubpixel = true
+                    edging = FontEdging.ANTI_ALIAS
+                    hinting = FontHinting.NORMAL
+                }
+                cachedHeroFont = hf
+                cachedSubFont = sf
+                cachedHeroWidth = hf.measureTextWidth("astat")
+                cachedSubWidth = sf.measureTextWidth("core")
+                cachedScale = s
+            }
+
+            // 1. Live sculptural 3D backdrop uniforms (instant palette & hue updates!)
+            backdropBuilder.apply {
+                uniform("uResolution", w, h)
+                uniform("uScale", s)
+                uniform("uTime", frame.timeSec)
+                uniform("uPointer", frame.pointerX, frame.pointerY)
+                uniform("uPointerActive", frame.pointerActive)
+                uniform("uConnectMix", frame.connectMix)
+                uniform("uConnectingPulse", frame.connectingPulse)
+                uniform("uBaseColor", rgbR(frame.bgBaseRgb), rgbG(frame.bgBaseRgb), rgbB(frame.bgBaseRgb))
+                uniform("uPrimaryColor", rgbR(frame.bgPrimaryRgb), rgbG(frame.bgPrimaryRgb), rgbB(frame.bgPrimaryRgb))
+                uniform("uSecondaryColor", rgbR(frame.bgSecondaryRgb), rgbG(frame.bgSecondaryRgb), rgbB(frame.bgSecondaryRgb))
+                uniform("uHighlightColor", rgbR(frame.bgHighlightRgb), rgbG(frame.bgHighlightRgb), rgbB(frame.bgHighlightRgb))
+                uniform("uSeed", frame.bgSeed)
+                uniform("uHueShift", frame.bgHueShiftRad)
+                uniform("uIntensity", frame.bgIntensity)
+                uniform("uShapeId", frame.bgShapeId)
+                uniform("uRgbRibbon", frame.rgbRibbonStrength)
+            }
+
+            // 2. Fluted liquid glass uniforms
+            glassBuilder.apply {
+                uniform("uResolution", w, h)
+                uniform("uScale", s)
+                uniform("uTime", frame.timeSec)
+                uniform("uPointer", frame.pointerX, frame.pointerY)
+                uniform("uConnectMix", frame.connectMix)
+                uniform("uConnectingPulse", frame.connectingPulse)
+                uniform("uFluteStrength", frame.fluteStrength)
+
+                uniform("uNavRailRect", frame.navRail.cx, frame.navRail.cy, frame.navRail.halfW, frame.navRail.halfH)
+                uniform("uNavRailRadius", frame.navRail.radius)
+
+                uniform("uCard0Rect", frame.card0.cx, frame.card0.cy, frame.card0.halfW, frame.card0.halfH)
+                uniform("uCard0Radius", frame.card0.radius)
+                uniform("uCard1Rect", frame.card1.cx, frame.card1.cy, frame.card1.halfW, frame.card1.halfH)
+                uniform("uCard1Radius", frame.card1.radius)
+                uniform("uCard2Rect", frame.card2.cx, frame.card2.cy, frame.card2.halfW, frame.card2.halfH)
+                uniform("uCard2Radius", frame.card2.radius)
+                uniform("uCard3Rect", frame.card3.cx, frame.card3.cy, frame.card3.halfW, frame.card3.halfH)
+                uniform("uCard3Radius", frame.card3.radius)
+                uniform("uCard4Rect", frame.card4.cx, frame.card4.cy, frame.card4.halfW, frame.card4.halfH)
+                uniform("uCard4Radius", frame.card4.radius)
+
+                uniform("uOrbRect", frame.orb.cx, frame.orb.cy, frame.orb.halfW, frame.orb.halfH)
+                uniform("uOrbHover", frame.orbHover)
+                uniform("uOrbPress", frame.orbPress)
+                uniform("uSatellite", frame.satX, frame.satY, frame.satRadius, frame.satMergeK)
+
+                uniform("uNodePillRect", frame.nodePill.cx, frame.nodePill.cy, frame.nodePill.halfW, frame.nodePill.halfH)
+                uniform("uNodePillRadius", frame.nodePill.radius)
+                uniform("uDrawerRect", frame.drawer.cx, frame.drawer.cy, frame.drawer.halfW, frame.drawer.halfH)
+                uniform("uDrawerOpen", frame.drawerOpen)
+
+                // Up to 6 unified crystal segmented switches (track + sliding animated thumb)
+                for (i in 0 until 6) {
+                    val tr = frame.switchTracks.getOrNull(i) ?: GlassRect.Empty
+                    val th = frame.switchThumbs.getOrNull(i) ?: GlassRect.Empty
+                    uniform("uSw${i}T", tr.cx, tr.cy, tr.halfW, tr.halfH)
+                    uniform("uSw${i}K", th.cx, th.cy, th.halfW, th.halfH)
+                }
+            }
+
+            val bounds = Rect.makeWH(w, h)
+            // During active window border drag, use the lightweight cached blur to eliminate D3D12 stalls!
+            val softBlur = if (frame.isResizingFast) cachedFastBlur else cachedSoftBlur
+            val deepBlur = if (frame.isResizingFast) cachedFastBlur else cachedDeepBlur
+            glassInputs[0] = null
+            glassInputs[1] = softBlur
+            glassInputs[2] = deepBlur
+
+            val glassFilter = ImageFilter.makeRuntimeShader(
+                runtimeShaderBuilder = glassBuilder,
+                shaderNames = glassShaderNames,
+                inputs = glassInputs,
+            )
+
+            try {
+                canvas.save()
+                val mat = canvas.localToDeviceAsMatrix33
+                val sx = mat.mat[0]
+                val sy = mat.mat[4]
+                if (abs(sx) > 0.001f && abs(sy) > 0.001f) {
+                    canvas.scale(1f / sx, 1f / sy)
+                }
+
+                layerPaint.imageFilter = glassFilter
+                canvas.saveLayer(bounds, layerPaint)
+
+                // PASS 1: Sculptural 3D abstract backdrop
+                val backdropShader = backdropBuilder.makeShader()
+                try {
+                    backdropPaint.shader = backdropShader
+                    canvas.drawRect(bounds, backdropPaint)
+                } finally {
+                    backdropPaint.shader = null
+                    backdropShader.close()
+                }
+
+                // Origin-inspired lowercase "astat^core" — composite width centered symmetrically!
+                // Stays pure neutral silver/white regardless of VPN state (no aggressive color tinting).
+                if (frame.showHeroWord) {
+                    val hf = cachedHeroFont
+                    val sf = cachedSubFont
+                    if (hf != null && sf != null) {
+                        val gapPx = 5f * s
+                        val totalW = cachedHeroWidth + gapPx + cachedSubWidth
+                        val wordX = (frame.wordCenterX - totalW * 0.5f).roundToInt().toFloat()
+                        val wordY = frame.wordBaselineY.roundToInt().toFloat()
+                        val coreX = (wordX + cachedHeroWidth + gapPx).roundToInt().toFloat()
+                        val coreY = (wordY - 34f * s).roundToInt().toFloat()
+
+                        // Subtle grounded shadow keeps crisp contrast over bright sculptural crests
+                        textPaint.color = 0x4204070D
+                        canvas.drawString("astat", wordX, wordY + 2f * s, hf, textPaint)
+                        canvas.drawString("core", coreX, coreY + 1.5f * s, sf, textPaint)
+
+                        textPaint.color = 0xEAF2F5FA.toInt()
+                        canvas.drawString("astat", wordX, wordY, hf, textPaint)
+
+                        // Refined superscript "core" tucked right beside the shoulder of "t"
+                        textPaint.color = 0xC6E6ECF4.toInt()
+                        canvas.drawString("core", coreX, coreY, sf, textPaint)
+                    }
+                }
+
+                canvas.restore()
+                layerPaint.imageFilter = null
+                canvas.restore()
+            } finally {
+                glassFilter.close()
+            }
+        }
+    }
+
+    fun close() {
+        cachedSoftBlur?.close()
+        cachedDeepBlur?.close()
+        cachedFastBlur?.close()
+        cachedHeroFont?.close()
+        cachedSubFont?.close()
+        backdropPaint.close()
+        textPaint.close()
+        layerPaint.close()
+        brandTypeface.close()
+        coreTypeface.close()
+    }
+
+    private fun loadTypeface(resourcePath: String): Typeface {
+        val bytes = LiquidGlassRenderer::class.java.getResourceAsStream(resourcePath)?.use { it.readBytes() }
+        if (bytes != null && bytes.isNotEmpty()) {
+            Data.makeFromBytes(bytes).use { data ->
+                FontMgr.default.makeFromData(data)?.let { return it }
+            }
+        }
+        return FontMgr.default.legacyMakeTypeface("Segoe UI", org.jetbrains.skia.FontStyle.BOLD)
+            ?: Typeface.makeEmpty()
+    }
+}

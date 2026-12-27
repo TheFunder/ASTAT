@@ -1,0 +1,41 @@
+# Gradle / Kotlin / Build outputs
+.gradle/
+.kotlin/
+build/
+dist/
+out/
+*.hprof
+
+# Bundled runtime binaries & geodatabases (shipped via Releases, not Git)
+core/*.exe
+core/*.dll
+core/*.dat
+core/*.mmdb
+core/*.mrs
+core/rules/
+zapret/
+
+# Signing keys, secrets, dumps & logs
+*.jks
+*.keystore
+*.key
+*.pem
+*.p12
+*.pfx
+*.dump
+*.sql
+*.log
+*.tmp
+*.bak
+.env
+.env.*
+keystore.properties
+local.properties
+
+# IDE / OS noise
+.idea/
+.vscode/
+*.iml
+Thumbs.db
+desktop.ini
+.DS_Store

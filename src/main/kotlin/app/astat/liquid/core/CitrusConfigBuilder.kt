@@ -1,0 +1,673 @@
+package app.astat.liquid.core
+
+import app.astat.liquid.model.ClientFingerprint
+import app.astat.liquid.model.ConnectionMode
+import app.astat.liquid.model.CustomRule
+import app.astat.liquid.model.DnsPreset
+import app.astat.liquid.model.RoutingMode
+import app.astat.liquid.model.RuleKind
+import app.astat.liquid.model.ServerNode
+import app.astat.liquid.model.TunStack
+import app.astat.liquid.model.VpnUiState
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Locale
+
+data class BuiltCitrusConfig(
+    val jsonText: String,
+    val idToProxyName: Map<String, String>,
+)
+
+/**
+ * Generates hardened Citrus (`getmikan/Citrus` / mihomo JSON schema) configs
+ * compatible with `citrus.exe` v1.0.0-beta.4, using compact local `.mrs` rule-sets
+ * with automatic `GeoIP.dat`/`GeoSite.dat` fallback.
+ */
+object CitrusConfigBuilder {
+    private const val YANDEX_DOH = "https://common.dot.dns.yandex.net/dns-query"
+    private const val MAX_JSON_DEPTH = 6
+    private const val MAX_JSON_STRING_LEN = 4096
+    private const val MAX_JSON_ARRAY_LEN = 128
+    private const val MAX_JSON_OBJECT_KEYS = 64
+
+    private val domainRegex = Regex("""^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$""")
+    private val ipv4CidrRegex = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/(\d{1,2})$""")
+    private val ipv6CidrRegex = Regex("""^[0-9a-fA-F:]+/(\d{1,3})$""")
+    private val processNameRegex = Regex("""^[A-Za-z0-9._()\-]{1,128}$""")
+
+    private val reservedNames = setOf(
+        "proxy", "auto", "direct", "reject", "reject-drop", "pass", "compatible", "global",
+    )
+
+    private val allowedRawKeys = setOf(
+        "type", "server", "port", "udp", "uuid", "password", "cipher", "flow", "network",
+        "tls", "servername", "sni", "alpn", "client-fingerprint", "skip-cert-verify",
+        "fingerprint", "packet-encoding", "reality-opts", "ws-opts", "grpc-opts", "h2-opts",
+        "http-opts", "xhttp-opts", "ports", "mport", "up", "down", "obfs", "obfs-password",
+        "obfs-strict", "backup-ports",
+        "obfs-min-packet-size", "obfs-max-packet-size", "auth-str", "hop-interval",
+        "congestion-controller", "udp-relay-mode", "reduce-rtt", "disable-sni",
+        "heartbeat-interval", "request-timeout", "max-udp-relay-packet-size", "fast-open",
+        "ip", "ipv6", "private-key", "public-key", "pre-shared-key", "reserved", "mtu",
+        "peers", "remote-dns-resolve", "dns", "username", "idle-session-check-interval",
+        "idle-session-timeout", "min-idle-session", "udp-over-tcp", "udp-over-tcp-version",
+        "encryption", "header", "headers", "path", "host", "mode",
+    )
+
+    fun build(
+        state: VpnUiState,
+        selected: ServerNode,
+        coreDir: Path,
+        mixedPort: Int,
+        controllerPort: Int,
+        controllerSecret: String,
+        dnsPort: Int = 1053,
+    ): BuiltCitrusConfig {
+        require(mixedPort in 1..65535) { "Недопустимый mixedPort" }
+        require(controllerPort in 1..65535) { "Недопустимый controllerPort" }
+        require(dnsPort in 1..65535) { "Недопустимый dnsPort" }
+        require(controllerSecret.isNotEmpty() && controllerSecret.none { it.code < 0x20 }) { "Недопустимый secret" }
+        val rejectInsecure = state.rejectInsecureTls
+        val ordered = buildList {
+            add(selected)
+            state.nodes.forEach { if (it.id != selected.id) add(it) }
+        }
+
+        val usedNames = reservedNames.toMutableSet()
+        val idToName = linkedMapOf<String, String>()
+        val proxyNames = mutableListOf<String>()
+        val proxiesArray = mutableListOf<JsonObject>()
+
+        val defaultFp = when (state.fingerprint) {
+            ClientFingerprint.Chrome -> "chrome"
+            ClientFingerprint.Firefox -> "firefox"
+            ClientFingerprint.Safari -> "safari"
+            ClientFingerprint.Random -> "random"
+        }
+
+        for (node in ordered) {
+            if (node.id in idToName || node.server.isBlank()) continue
+            if (rejectInsecure && (node.skipCertVerify || node.insecure)) continue
+            if (!SubscriptionParser.isValidServerHost(node.server)) continue
+            if (node.protocolKind == "vmess" || node.protocolKind == "direct" || node.protocolKind == "reject") continue
+            if (node.protocolKind == "hysteria2" && node.credential.isBlank() &&
+                !(node.rawProxyJson?.contains("\"password\"") == true)
+            ) {
+                continue
+            }
+
+            val base = node.city.trim().ifEmpty { "${node.server}:${node.port}" }
+            var candidate = base
+            var suffix = 2
+            while (!usedNames.add(candidate.lowercase(Locale.ROOT))) {
+                candidate = "$base #$suffix"
+                suffix++
+            }
+            proxiesArray += nodeToProxyObject(node, candidate, rejectInsecure, defaultFp)
+            proxyNames += candidate
+            idToName[node.id] = candidate
+        }
+
+        require(proxiesArray.isNotEmpty()) {
+            if (rejectInsecure) {
+                "Все узлы отклонены проверкой TLS (отключите «Отклонять insecure TLS» или добавьте другой узел)"
+            } else {
+                "Нет валидных серверов для запуска ядра Citrus"
+            }
+        }
+
+        val rulesDir = coreDir.resolve("rules")
+        val hasRuMrs = Files.isRegularFile(rulesDir.resolve("category-ru.mrs"))
+        val hasRuIpMrs = Files.isRegularFile(rulesDir.resolve("ru-ip.mrs"))
+        val hasBlockedMrs = Files.isRegularFile(rulesDir.resolve("ru-blocked-domain.mrs")) &&
+            Files.isRegularFile(rulesDir.resolve("ru-blocked-ip.mrs"))
+        val hasAdsMrs = Files.isRegularFile(rulesDir.resolve("category-ads-all.mrs"))
+
+        val rules = mutableListOf(
+            "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+            "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+            "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+            "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+            "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+            "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+            "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
+            "IP-CIDR6,::/0,REJECT,no-resolve",
+        )
+
+        state.rules.filter { it.enabled }.forEach { rule ->
+            formatValidRule(rule)?.let(rules::add)
+        }
+
+        val ruleProviders = linkedMapOf<String, JsonObject>()
+        var needsGeodata = false
+
+        if (state.adblockEnabled) {
+            if (hasAdsMrs) {
+                ruleProviders["ads-reject"] = fileProvider("domain", "./rules/category-ads-all.mrs")
+                rules += "RULE-SET,ads-reject,REJECT"
+            } else {
+                needsGeodata = true
+                rules += "GEOSITE,category-ads-all,REJECT"
+            }
+        }
+
+        when (state.routingMode) {
+            RoutingMode.AllExceptRu -> {
+                if (hasRuMrs) {
+                    ruleProviders["ru-direct"] = fileProvider("domain", "./rules/category-ru.mrs")
+                    rules += "RULE-SET,ru-direct,DIRECT"
+                } else {
+                    needsGeodata = true
+                    rules += "GEOSITE,category-ru,DIRECT"
+                }
+                if (hasRuIpMrs) {
+                    ruleProviders["ru-ip"] = fileProvider("ipcidr", "./rules/ru-ip.mrs")
+                    rules += "RULE-SET,ru-ip,DIRECT,no-resolve"
+                } else {
+                    needsGeodata = true
+                    rules += "GEOIP,RU,DIRECT"
+                }
+                rules += "MATCH,PROXY"
+            }
+            RoutingMode.RuBlocked -> {
+                if (hasBlockedMrs) {
+                    ruleProviders["ru-blocked-domain"] = fileProvider("domain", "./rules/ru-blocked-domain.mrs")
+                    ruleProviders["ru-blocked-ip"] = fileProvider("ipcidr", "./rules/ru-blocked-ip.mrs")
+                    rules += "RULE-SET,ru-blocked-domain,PROXY"
+                    rules += "RULE-SET,ru-blocked-ip,PROXY,no-resolve"
+                    rules += "MATCH,DIRECT"
+                } else {
+                    needsGeodata = true
+                    rules += "GEOSITE,category-ru,DIRECT"
+                    rules += "GEOIP,RU,DIRECT"
+                    rules += "MATCH,PROXY"
+                }
+            }
+            RoutingMode.Global -> {
+                rules += "MATCH,PROXY"
+            }
+            RoutingMode.OnlyRu -> {
+                if (hasRuMrs) {
+                    ruleProviders["ru-direct"] = fileProvider("domain", "./rules/category-ru.mrs")
+                    rules += "RULE-SET,ru-direct,PROXY"
+                } else {
+                    needsGeodata = true
+                    rules += "GEOSITE,category-ru,PROXY"
+                }
+                if (hasRuIpMrs) {
+                    ruleProviders["ru-ip"] = fileProvider("ipcidr", "./rules/ru-ip.mrs")
+                    rules += "RULE-SET,ru-ip,PROXY,no-resolve"
+                } else {
+                    needsGeodata = true
+                    rules += "GEOIP,RU,PROXY"
+                }
+                rules += "MATCH,DIRECT"
+            }
+        }
+
+        val dnsServers = when (state.dnsPreset) {
+            DnsPreset.Cloudflare -> listOf("https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query")
+            DnsPreset.Quad9 -> listOf("https://dns.quad9.net/dns-query", "https://9.9.9.9/dns-query")
+            DnsPreset.AdGuard -> listOf("https://dns.adguard-dns.com/dns-query", "https://94.140.14.14/dns-query")
+            DnsPreset.YandexDoh -> listOf(YANDEX_DOH, "https://1.1.1.1/dns-query")
+        }
+
+        val tunEnable = state.connectionMode == ConnectionMode.VpnTun
+        val tunStack = when (state.tunStack) {
+            TunStack.System -> "system"
+            TunStack.Gvisor -> "gvisor"
+            TunStack.Mixed -> "mixed"
+        }
+
+        val selectList = proxyNames.toMutableList()
+        val proxyGroups = buildJsonArray {
+            if (state.autoFastestEnabled && proxyNames.size > 1) {
+                add(buildJsonObject {
+                    put("name", JsonPrimitive("AUTO"))
+                    put("type", JsonPrimitive("url-test"))
+                    put("url", JsonPrimitive("https://cp.cloudflare.com/generate_204"))
+                    put("interval", JsonPrimitive(300))
+                    put("tolerance", JsonPrimitive(50))
+                    put("proxies", JsonArray(proxyNames.map(::JsonPrimitive)))
+                })
+                selectList.add(0, "AUTO")
+            }
+            add(buildJsonObject {
+                put("name", JsonPrimitive("PROXY"))
+                put("type", JsonPrimitive("select"))
+                put("proxies", JsonArray(selectList.map(::JsonPrimitive)))
+            })
+        }
+
+        val cfg = buildJsonObject {
+            put("mixed-port", JsonPrimitive(mixedPort))
+            put("allow-lan", JsonPrimitive(false))
+            put("mode", JsonPrimitive("rule"))
+            put("log-level", JsonPrimitive("info"))
+            put("ipv6", JsonPrimitive(false))
+            put("unified-delay", JsonPrimitive(true))
+            put("tcp-concurrent", JsonPrimitive(true))
+            put("keep-alive-interval", JsonPrimitive(30))
+            put("external-controller", JsonPrimitive("127.0.0.1:$controllerPort"))
+            put("secret", JsonPrimitive(controllerSecret))
+            put("geodata-mode", JsonPrimitive(needsGeodata))
+            put("geodata-loader", JsonPrimitive("memconservative"))
+            put("geo-auto-update", JsonPrimitive(false))
+            put("find-process-mode", JsonPrimitive("strict"))
+            put("profile", buildJsonObject {
+                put("store-selected", JsonPrimitive(false))
+                put("store-fake-ip", JsonPrimitive(true))
+            })
+            put("sniffer", buildJsonObject {
+                put("enable", JsonPrimitive(true))
+                put("force-dns-mapping", JsonPrimitive(true))
+                put("parse-pure-ip", JsonPrimitive(true))
+                put("override-destination", JsonPrimitive(true))
+                put("sniff", buildJsonObject {
+                    put("HTTP", buildJsonObject {
+                        put("ports", buildJsonArray { add(JsonPrimitive(80)); add(JsonPrimitive("8080-8880")) })
+                        put("override-destination", JsonPrimitive(true))
+                    })
+                    put("TLS", buildJsonObject {
+                        put("ports", buildJsonArray { add(JsonPrimitive(443)); add(JsonPrimitive(8443)) })
+                    })
+                    put("QUIC", buildJsonObject {
+                        put("ports", buildJsonArray { add(JsonPrimitive(443)); add(JsonPrimitive(8443)) })
+                    })
+                })
+            })
+            put("dns", buildJsonObject {
+                put("enable", JsonPrimitive(true))
+                put("listen", JsonPrimitive("127.0.0.1:$dnsPort"))
+                put("ipv6", JsonPrimitive(false))
+                put("respect-rules", JsonPrimitive(true))
+                put("enhanced-mode", JsonPrimitive(if (state.fakeIpEnabled) "fake-ip" else "redir-host"))
+                put("fake-ip-range", JsonPrimitive("198.18.0.1/16"))
+                put("fake-ip-filter-mode", JsonPrimitive("blacklist"))
+                put("fake-ip-filter", buildJsonArray {
+                    listOf("*.lan", "*.local", "localhost.ptlogin2.qq.com", "+.msftconnecttest.com", "+.msftncsi.com", "time.*.com", "ntp.*.com")
+                        .forEach { add(JsonPrimitive(it)) }
+                })
+                put("proxy-server-nameserver", buildJsonArray {
+                    add(JsonPrimitive("https://1.1.1.1/dns-query"))
+                    add(JsonPrimitive("https://9.9.9.9/dns-query"))
+                    add(JsonPrimitive("tls://1.1.1.1:853"))
+                })
+                put("default-nameserver", buildJsonArray {
+                    add(JsonPrimitive("https://1.1.1.1/dns-query"))
+                    add(JsonPrimitive("https://9.9.9.9/dns-query"))
+                })
+                put("nameserver", JsonArray(dnsServers.map(::JsonPrimitive)))
+                put("nameserver-policy", buildJsonObject {
+                    put("*.lan", JsonPrimitive("system"))
+                    put("*.local", JsonPrimitive("system"))
+                    if (state.routingMode == RoutingMode.AllExceptRu || state.routingMode == RoutingMode.RuBlocked) {
+                        put(if (hasRuMrs) "rule-set:ru-direct" else "geosite:category-ru", buildJsonArray { add(JsonPrimitive(YANDEX_DOH)) })
+                    }
+                })
+            })
+            put("tun", buildJsonObject {
+                put("enable", JsonPrimitive(tunEnable))
+                put("device", JsonPrimitive("ASTAT"))
+                put("stack", JsonPrimitive(tunStack))
+                put("mtu", JsonPrimitive(1500))
+                put("gso", JsonPrimitive(true))
+                put("gso-max-size", JsonPrimitive(65536))
+                put("inet6-address", buildJsonArray { add(JsonPrimitive("fdfe:dcba:9876::1/126")) })
+                put("auto-route", JsonPrimitive(true))
+                put("auto-detect-interface", JsonPrimitive(true))
+                put("strict-route", JsonPrimitive(state.killSwitchEnabled))
+                put("route-exclude-address", buildJsonArray {
+                    listOf("10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4")
+                        .forEach { add(JsonPrimitive(it)) }
+                })
+                put("dns-hijack", buildJsonArray {
+                    add(JsonPrimitive("any:53"))
+                    add(JsonPrimitive("tcp://any:53"))
+                })
+            })
+            if (ruleProviders.isNotEmpty()) {
+                put("rule-providers", JsonObject(ruleProviders))
+            }
+            put("proxies", JsonArray(proxiesArray))
+            put("proxy-groups", proxyGroups)
+            put("rules", JsonArray(rules.map(::JsonPrimitive)))
+        }
+
+        return BuiltCitrusConfig(
+            jsonText = SubscriptionParser.json.encodeToString(JsonObject.serializer(), cfg),
+            idToProxyName = idToName,
+        )
+    }
+
+    private fun fileProvider(behavior: String, path: String) = buildJsonObject {
+        put("type", JsonPrimitive("file"))
+        put("behavior", JsonPrimitive(behavior))
+        put("format", JsonPrimitive("mrs"))
+        put("path", JsonPrimitive(path))
+    }
+
+    private fun sanitizeControlChars(s: String, maxLen: Int = MAX_JSON_STRING_LEN): String =
+        s.filter { it.code >= 0x20 && it.code != 0x7F }.take(maxLen)
+
+    private fun sanitizeJsonElement(el: JsonElement, rejectInsecure: Boolean, depth: Int = 0): JsonElement? {
+        if (depth > MAX_JSON_DEPTH) return null
+        return when (el) {
+            is JsonPrimitive -> {
+                if (el.isString) JsonPrimitive(sanitizeControlChars(el.content)) else el
+            }
+            is JsonArray -> {
+                val items = el.take(MAX_JSON_ARRAY_LEN).mapNotNull { sanitizeJsonElement(it, rejectInsecure, depth + 1) }
+                JsonArray(items)
+            }
+            is JsonObject -> {
+                val out = linkedMapOf<String, JsonElement>()
+                el.entries.take(MAX_JSON_OBJECT_KEYS).forEach { (k, v) ->
+                    val lk = k.lowercase(Locale.ROOT)
+                    if (rejectInsecure && (lk == "skip-cert-verify" || lk == "insecure")) return@forEach
+                    val cleanKey = sanitizeControlChars(k, 128)
+                    if (cleanKey.isNotEmpty()) {
+                        sanitizeJsonElement(v, rejectInsecure, depth + 1)?.let { out[cleanKey] = it }
+                    }
+                }
+                JsonObject(out)
+            }
+        }
+    }
+
+    private val objectKeys = setOf(
+        "reality-opts", "ws-opts", "grpc-opts", "h2-opts", "http-opts", "xhttp-opts",
+        "reuse-settings", "headers",
+    )
+    private val arrayKeys = setOf("alpn", "reserved", "peers", "dns")
+
+    private fun repairLegacyFlattenedRawProxy(
+        parsed: JsonObject,
+        node: ServerNode,
+        rejectInsecure: Boolean,
+    ): JsonObject {
+        val out = linkedMapOf<String, JsonElement>()
+        val lowerMap = parsed.entries.associate { it.key.lowercase(Locale.ROOT) to it.value }
+        val pType = (lowerMap["type"] as? JsonPrimitive)?.content?.lowercase(Locale.ROOT) ?: node.protocolKind
+        val network = (lowerMap["network"] as? JsonPrimitive)?.content?.lowercase(Locale.ROOT) ?: node.network
+
+        // Detect legacy flattened nested YAML keys created by older flat parser
+        val hasFlatReality = (lowerMap["reality-opts"] !is JsonObject) &&
+            (lowerMap["public-key"] as? JsonPrimitive)?.content?.isNotBlank() == true &&
+            pType == "vless"
+        val hasFlatXhttp = (network == "xhttp" || network == "splithttp") &&
+            (lowerMap["xhttp-opts"] !is JsonObject) &&
+            listOf("mode", "path", "host", "h-max-request-times", "h-max-reusable-secs", "max-concurrency")
+                .any { (lowerMap[it] as? JsonPrimitive)?.content?.isNotBlank() == true }
+
+        val skipFlatKeys = buildSet {
+            if (hasFlatReality) {
+                add("public-key")
+                add("short-id")
+            }
+            if (hasFlatXhttp) {
+                add("mode")
+                add("path")
+                add("host")
+                add("reuse-settings")
+                add("h-max-request-times")
+                add("h-max-reusable-secs")
+                add("max-concurrency")
+                add("max-connections")
+                add("c-max-reuse-times")
+                add("h-keep-alive-period")
+            }
+        }
+
+        parsed.forEach { (k, v) ->
+            val lk = k.lowercase(Locale.ROOT)
+            if (lk in skipFlatKeys) return@forEach
+            if (rejectInsecure && (lk == "skip-cert-verify" || lk == "insecure")) return@forEach
+            if (lk in objectKeys && v !is JsonObject) return@forEach
+            if (lk == "alpn") {
+                when (v) {
+                    is JsonArray -> if (v.isNotEmpty()) out[lk] = v
+                    is JsonPrimitive -> if (v.isString && v.content.isNotBlank()) out[lk] = JsonArray(listOf(JsonPrimitive(v.content)))
+                    else -> {}
+                }
+                return@forEach
+            }
+            if (lk in arrayKeys && v !is JsonArray) return@forEach
+            if (lk in allowedRawKeys) {
+                if (lk == "port") {
+                    val p = (v as? JsonPrimitive)?.intOrNull
+                    out[lk] = JsonPrimitive(if (p != null && p in 1..65535) p else node.port)
+                } else {
+                    sanitizeJsonElement(v, rejectInsecure, depth = 1)?.let { out[lk] = it }
+                }
+            }
+        }
+
+        if (hasFlatReality) {
+            val pk = (lowerMap["public-key"] as? JsonPrimitive)?.content.orEmpty()
+            val sid = (lowerMap["short-id"] as? JsonPrimitive)?.content.orEmpty()
+            out["reality-opts"] = buildJsonObject {
+                put("public-key", JsonPrimitive(sanitizeControlChars(pk, 256)))
+                if (sid.isNotEmpty()) put("short-id", JsonPrimitive(sanitizeControlChars(sid, 128)))
+            }
+        }
+        if (hasFlatXhttp) {
+            val reuseMap = linkedMapOf<String, JsonElement>()
+            listOf("h-max-request-times", "h-max-reusable-secs", "max-concurrency", "max-connections", "c-max-reuse-times", "h-keep-alive-period")
+                .forEach { rk ->
+                    val rv = lowerMap[rk] as? JsonPrimitive ?: return@forEach
+                    if (rv.content.isNotBlank()) reuseMap[rk] = sanitizeJsonElement(rv, rejectInsecure, 2) ?: rv
+                }
+            out["xhttp-opts"] = buildJsonObject {
+                (lowerMap["mode"] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }?.let {
+                    put("mode", JsonPrimitive(sanitizeControlChars(it, 64)))
+                }
+                (lowerMap["path"] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }?.let {
+                    put("path", JsonPrimitive(sanitizeControlChars(it, 512)))
+                }
+                (lowerMap["host"] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }?.let {
+                    put("host", JsonPrimitive(sanitizeControlChars(it, 256)))
+                }
+                if (reuseMap.isNotEmpty()) put("reuse-settings", JsonObject(reuseMap))
+            }
+        }
+        return JsonObject(out)
+    }
+
+    private fun nodeToProxyObject(node: ServerNode, uniqueName: String, rejectInsecure: Boolean, defaultFp: String): JsonObject {
+        node.rawProxyJson?.let { raw ->
+            val parsed = runCatching { SubscriptionParser.json.parseToJsonElement(raw).jsonObject }.getOrNull()
+            if (parsed != null) {
+                val repaired = repairLegacyFlattenedRawProxy(parsed, node, rejectInsecure)
+                val map = repaired.toMutableMap()
+                map["name"] = JsonPrimitive(sanitizeControlChars(uniqueName, 128))
+                if ("udp" !in map) map["udp"] = JsonPrimitive(true)
+                val pType = (map["type"] as? JsonPrimitive)?.content.orEmpty()
+                if (pType in setOf("vless", "trojan", "anytls") && "client-fingerprint" !in map) {
+                    map["client-fingerprint"] = JsonPrimitive(defaultFp)
+                }
+                return JsonObject(map)
+            }
+        }
+
+        val allowSkip = node.skipCertVerify && !rejectInsecure
+        val m = linkedMapOf<String, JsonElement>()
+        m["name"] = JsonPrimitive(uniqueName)
+        m["server"] = JsonPrimitive(node.server)
+        m["port"] = JsonPrimitive(node.port)
+        m["udp"] = JsonPrimitive(true)
+
+        when (node.protocolKind) {
+            "hysteria2" -> {
+                m["type"] = JsonPrimitive("hysteria2")
+                m["password"] = JsonPrimitive(node.credential)
+                node.mport?.let { m["ports"] = JsonPrimitive(it) }
+                node.upMbps?.let { m["up"] = JsonPrimitive("$it mbps") }
+                node.downMbps?.let { m["down"] = JsonPrimitive("$it mbps") }
+                node.obfsKind?.let { kind ->
+                    m["obfs"] = JsonPrimitive(kind)
+                    if (node.obfsPassword.isNotEmpty()) m["obfs-password"] = JsonPrimitive(node.obfsPassword)
+                    node.obfsStrict?.let { m["obfs-strict"] = JsonPrimitive(it) }
+                    node.backupPorts?.takeIf { it.isNotBlank() }?.let { m["backup-ports"] = JsonPrimitive(it) }
+                    node.obfsMinPacketSize?.let { m["obfs-min-packet-size"] = JsonPrimitive(it) }
+                    node.obfsMaxPacketSize?.let { m["obfs-max-packet-size"] = JsonPrimitive(it) }
+                }
+                node.congestionController?.takeIf { it.isNotBlank() }?.let { m["congestion-controller"] = JsonPrimitive(it) }
+                node.sni.takeIf { it.isNotBlank() && it != "—" }?.let { m["sni"] = JsonPrimitive(it) }
+                if (node.alpn.isNotEmpty()) m["alpn"] = JsonArray(node.alpn.map(::JsonPrimitive))
+                if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
+                node.pinSha256?.let { m["fingerprint"] = JsonPrimitive(it) }
+            }
+            "vless" -> {
+                m["type"] = JsonPrimitive("vless")
+                m["uuid"] = JsonPrimitive(node.credential)
+                m["tls"] = JsonPrimitive(node.tls)
+                node.flow?.let { m["flow"] = JsonPrimitive(it) }
+                node.sni.takeIf { it.isNotBlank() && it != "—" }?.let { m["servername"] = JsonPrimitive(it) }
+                node.fingerprint?.let { m["client-fingerprint"] = JsonPrimitive(it) }
+                if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
+                if (node.alpn.isNotEmpty()) m["alpn"] = JsonArray(node.alpn.map(::JsonPrimitive))
+                node.realityPublicKey?.let { pk ->
+                    m["reality-opts"] = buildJsonObject {
+                        put("public-key", JsonPrimitive(pk))
+                        if (node.realityShortId.isNotEmpty()) put("short-id", JsonPrimitive(node.realityShortId))
+                    }
+                }
+                m["network"] = JsonPrimitive(node.network)
+                if ("client-fingerprint" !in m) m["client-fingerprint"] = JsonPrimitive(defaultFp)
+                when (node.network) {
+                    "ws" -> m["ws-opts"] = buildJsonObject {
+                        put("path", JsonPrimitive(node.transportPath ?: "/"))
+                        node.transportHost?.let { put("headers", buildJsonObject { put("Host", JsonPrimitive(it)) }) }
+                    }
+                    "grpc" -> node.serviceName?.let {
+                        m["grpc-opts"] = buildJsonObject { put("grpc-service-name", JsonPrimitive(it)) }
+                    }
+                    "xhttp", "splithttp" -> m["xhttp-opts"] = buildJsonObject {
+                        put("path", JsonPrimitive(node.transportPath ?: "/"))
+                        node.transportHost?.let { put("host", JsonPrimitive(it)) }
+                        node.transportMode?.let { put("mode", JsonPrimitive(it)) }
+                    }
+                }
+            }
+            "trojan" -> {
+                m["type"] = JsonPrimitive("trojan")
+                m["password"] = JsonPrimitive(node.credential)
+                node.sni.takeIf { it.isNotBlank() && it != "—" }?.let { m["sni"] = JsonPrimitive(it) }
+                node.fingerprint?.let { m["client-fingerprint"] = JsonPrimitive(it) }
+                if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
+                if (node.alpn.isNotEmpty()) m["alpn"] = JsonArray(node.alpn.map(::JsonPrimitive))
+                if (node.network != "tcp") m["network"] = JsonPrimitive(node.network)
+                if ("client-fingerprint" !in m) m["client-fingerprint"] = JsonPrimitive(defaultFp)
+                if (node.network == "ws") m["ws-opts"] = buildJsonObject {
+                    put("path", JsonPrimitive(node.transportPath ?: "/"))
+                    node.transportHost?.let { put("headers", buildJsonObject { put("Host", JsonPrimitive(it)) }) }
+                } else if (node.network == "grpc" && node.serviceName != null) {
+                    m["grpc-opts"] = buildJsonObject { put("grpc-service-name", JsonPrimitive(node.serviceName)) }
+                }
+            }
+            "ss" -> {
+                m["type"] = JsonPrimitive("ss")
+                m["cipher"] = JsonPrimitive(node.cipher ?: "aes-256-gcm")
+                m["password"] = JsonPrimitive(node.credential)
+            }
+            "tuic" -> {
+                m["type"] = JsonPrimitive("tuic")
+                m["uuid"] = JsonPrimitive(node.credential)
+                node.cipher?.takeIf { it.isNotEmpty() }?.let { m["password"] = JsonPrimitive(it) }
+                node.sni.takeIf { it.isNotBlank() && it != "—" }?.let { m["sni"] = JsonPrimitive(it) }
+                if (node.alpn.isNotEmpty()) m["alpn"] = JsonArray(node.alpn.map(::JsonPrimitive))
+                if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
+                m["congestion-controller"] = JsonPrimitive("bbr")
+                m["udp-relay-mode"] = JsonPrimitive("native")
+            }
+            "wireguard" -> {
+                m["type"] = JsonPrimitive("wireguard")
+                m["private-key"] = JsonPrimitive(node.credential)
+                node.realityPublicKey?.let { m["public-key"] = JsonPrimitive(it) }
+                m["remote-dns-resolve"] = JsonPrimitive(true)
+            }
+            "anytls" -> {
+                m["type"] = JsonPrimitive("anytls")
+                m["password"] = JsonPrimitive(node.credential)
+                node.sni.takeIf { it.isNotBlank() && it != "—" }?.let { m["sni"] = JsonPrimitive(it) }
+                m["client-fingerprint"] = JsonPrimitive(node.fingerprint ?: defaultFp)
+                if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
+            }
+            "socks5" -> {
+                m["type"] = JsonPrimitive("socks5")
+                node.flow?.let { m["username"] = JsonPrimitive(it) }
+                if (node.credential.isNotEmpty()) m["password"] = JsonPrimitive(node.credential)
+                if (node.tls) m["tls"] = JsonPrimitive(true)
+                if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
+            }
+            "http" -> {
+                m["type"] = JsonPrimitive("http")
+                node.flow?.let { m["username"] = JsonPrimitive(it) }
+                if (node.credential.isNotEmpty()) m["password"] = JsonPrimitive(node.credential)
+                if (node.tls) m["tls"] = JsonPrimitive(true)
+                node.sni.takeIf { it.isNotBlank() && it != "—" }?.let { m["sni"] = JsonPrimitive(it) }
+                if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
+            }
+        }
+
+        node.extraParamsJson?.let { extraRaw ->
+            runCatching { SubscriptionParser.json.parseToJsonElement(extraRaw).jsonObject }.getOrNull()?.forEach { (k, v) ->
+                val lk = k.lowercase(Locale.ROOT)
+                if (lk in allowedRawKeys && !(rejectInsecure && (lk == "skip-cert-verify" || lk == "insecure")) && lk !in m) {
+                    sanitizeJsonElement(v, rejectInsecure, depth = 1)?.let { m[lk] = it }
+                }
+            }
+        }
+        return JsonObject(m)
+    }
+
+    private fun isValidIpCidr(v: String): Boolean {
+        val m4 = ipv4CidrRegex.matchEntire(v)
+        if (m4 != null) {
+            val octetsOk = (1..4).all { (m4.groupValues[it].toIntOrNull() ?: 999) in 0..255 }
+            val prefixOk = (m4.groupValues[5].toIntOrNull() ?: 99) in 0..32
+            return octetsOk && prefixOk
+        }
+        val m6 = ipv6CidrRegex.matchEntire(v)
+        if (m6 != null) {
+            val prefixOk = (m6.groupValues[1].toIntOrNull() ?: 999) in 0..128
+            return prefixOk && v.contains(':')
+        }
+        return false
+    }
+
+    internal fun formatValidRule(rule: CustomRule): String? {
+        val v = rule.value.trim()
+        if (v.isEmpty() || v.length > 253) return null
+        if (v.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F || it == ',' }) return null
+        val kindStr = when (rule.kind) {
+            RuleKind.DomainSuffix -> if (domainRegex.matches(v)) "DOMAIN-SUFFIX" else return null
+            RuleKind.Domain -> if (domainRegex.matches(v)) "DOMAIN" else return null
+            RuleKind.IpCidr -> if (isValidIpCidr(v)) "IP-CIDR" else return null
+            RuleKind.ProcessName -> if (!v.contains("..") && processNameRegex.matches(v)) "PROCESS-NAME" else return null
+        }
+        val extra = if (rule.kind == RuleKind.IpCidr) ",no-resolve" else ""
+        return "$kindStr,$v,${rule.action.label}$extra"
+    }
+
+    private val uriRegex = Regex("""(vless|hysteria2|hy2|aetheria|trojan|ss|tuic|wireguard|wg|anytls)://\S+""", RegexOption.IGNORE_CASE)
+    private val uuidRegex = Regex("""\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b""")
+    private val secretKvRegex = Regex("""(password|obfs-password|public-key|private-key|short-id|secret|token|bearer)=[^\s&,;"')]+""", RegexOption.IGNORE_CASE)
+    private val bearerRegex = Regex("""Bearer\s+[A-Za-z0-9._\-]+""", RegexOption.IGNORE_CASE)
+
+    fun redactSensitive(input: String): String =
+        input
+            .replace(uriRegex) { "${it.groupValues[1]}://[REDACTED]" }
+            .replace(uuidRegex, "[UUID]")
+            .replace(secretKvRegex) { "${it.groupValues[1]}=[REDACTED]" }
+            .replace(bearerRegex, "Bearer [REDACTED]")
+}
