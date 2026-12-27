@@ -136,6 +136,8 @@ data class PersistedNode(
     val turnWatchdogSec: Int? = null,
     val turnInner: String? = null,
     val turnIp: String? = null,
+    val turnBrokerUrl: String? = null,
+    val turnBrokerKey: String? = null,
     val rawUri: String? = null,
     val rawProxyJson: String? = null,
     val extraParamsJson: String? = null,
@@ -778,7 +780,12 @@ object SubscriptionParser {
         val q = parseQuery(uri.rawQuery)
         val source = q["source"]?.lowercase(Locale.ROOT)?.takeIf { it == "vk" || it == "wb" } ?: "wb"
         val link = q["link"]?.takeIf { it.isNotBlank() }
-        if (source == "vk" && link.isNullOrBlank()) return null
+        val rawBroker = (q["broker"] ?: q["broker_url"] ?: q["broker-url"])?.trim().orEmpty()
+        val brokerKey = (q["broker_key"] ?: q["broker-key"])?.trim().orEmpty()
+        val brokerUrl = rawBroker.takeIf { isValidBrokerUrl(it) }
+        if (rawBroker.isNotEmpty() && brokerUrl == null) return null
+        if (brokerUrl != null && brokerKey.isEmpty()) return null
+        if (source == "vk" && link.isNullOrBlank() && brokerUrl == null) return null
         val streams = q["streams"]?.toIntOrNull()?.coerceIn(1, 8) ?: 4
         val transport = q["transport"]?.lowercase(Locale.ROOT)?.takeIf { it == "tcp" || it == "udp" } ?: "tcp"
         val mtu = q["mtu"]?.toIntOrNull()?.coerceIn(1280, 1420) ?: 1280
@@ -819,8 +826,19 @@ object SubscriptionParser {
             turnWatchdogSec = watchdog,
             turnInner = inner,
             turnIp = wgIp,
+            turnBrokerUrl = brokerUrl,
+            turnBrokerKey = brokerKey.takeIf { brokerUrl != null },
             rawUri = line,
         )
+    }
+
+    private fun isValidBrokerUrl(raw: String): Boolean {
+        val uri = runCatching { URI.create(raw) }.getOrNull() ?: return false
+        if (!uri.rawUserInfo.isNullOrEmpty()) return false
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return false
+        if (scheme == "https") return true
+        return scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1")
     }
 
     private fun parseClashJsonProxies(body: String, subId: String): List<ServerNode> {
@@ -1415,7 +1433,8 @@ fun ServerNode.toPersisted() = PersistedNode(
     transportHost = transportHost, transportMode = transportMode, serviceName = serviceName,
     cipher = cipher, turnSource = turnSource, turnLink = turnLink, turnStreams = turnStreams,
     turnTransport = turnTransport, turnMtu = turnMtu, turnWatchdogSec = turnWatchdogSec,
-    turnInner = turnInner, turnIp = turnIp, rawUri = rawUri, rawProxyJson = rawProxyJson, extraParamsJson = extraParamsJson,
+    turnInner = turnInner, turnIp = turnIp, turnBrokerUrl = turnBrokerUrl, turnBrokerKey = turnBrokerKey,
+    rawUri = rawUri, rawProxyJson = rawProxyJson, extraParamsJson = extraParamsJson,
 )
 
 fun PersistedNode.toRuntime() = ServerNode(
@@ -1433,7 +1452,8 @@ fun PersistedNode.toRuntime() = ServerNode(
     transportHost = transportHost, transportMode = transportMode, serviceName = serviceName,
     cipher = cipher, turnSource = turnSource, turnLink = turnLink, turnStreams = turnStreams,
     turnTransport = turnTransport, turnMtu = turnMtu, turnWatchdogSec = turnWatchdogSec,
-    turnInner = turnInner, turnIp = turnIp, rawUri = rawUri, rawProxyJson = rawProxyJson, extraParamsJson = extraParamsJson,
+    turnInner = turnInner, turnIp = turnIp, turnBrokerUrl = turnBrokerUrl, turnBrokerKey = turnBrokerKey,
+    rawUri = rawUri, rawProxyJson = rawProxyJson, extraParamsJson = extraParamsJson,
 )
 
 fun Subscription.toPersisted() = PersistedSubscription(

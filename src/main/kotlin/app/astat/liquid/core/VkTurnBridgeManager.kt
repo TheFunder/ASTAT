@@ -28,6 +28,8 @@ data class VkTurnStatus(
 private data class VkTurnStdinPayload(
     val source: String,
     val vkLink: String = "",
+    val brokerUrl: String = "",
+    val brokerKey: String = "",
     val peer: String,
     val listen: String,
     val streams: Int,
@@ -75,6 +77,8 @@ object VkTurnBridgeManager {
             VkTurnStdinPayload(
                 source = source,
                 vkLink = node.turnLink.orEmpty(),
+                brokerUrl = node.turnBrokerUrl.orEmpty(),
+                brokerKey = node.turnBrokerKey.orEmpty(),
                 peer = peer,
                 listen = listenAddr,
                 streams = streams,

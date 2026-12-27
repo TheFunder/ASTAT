@@ -679,14 +679,16 @@ object CitrusConfigBuilder {
 
     private val uriRegex = Regex("""(vless|hysteria2|hy2|aetheria|vkturn|turn|trojan|ss|tuic|wireguard|wg|anytls)://\S+""", RegexOption.IGNORE_CASE)
     private val vkCallRegex = Regex("""https?://(?:www\.|m\.)?vk\.(?:com|ru)/call/join/[^\s"'<>&#)]+""", RegexOption.IGNORE_CASE)
+    private val brokerUrlKvRegex = Regex("""(?i)\b(broker(?:[-_]url)?)=https?%3A%2F%2F[^\s&,;"')]+|\b(broker(?:[-_]url)?)=https?://[^\s&,;"')]+""")
     private val uuidRegex = Regex("""\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b""")
-    private val secretKvRegex = Regex("""(password|obfs-password|public-key|private-key|short-id|secret|token|bearer|vk-link|vk_link|wg_pub|wg-key)=[^\s&,;"')]+""", RegexOption.IGNORE_CASE)
+    private val secretKvRegex = Regex("""(password|obfs-password|public-key|private-key|short-id|secret|token|bearer|vk-link|vk_link|wg_pub|wg-key|broker_key|broker-key|broker_token|broker-token|refresh_token|refresh-token)=[^\s&,;"')]+""", RegexOption.IGNORE_CASE)
     private val bearerRegex = Regex("""Bearer\s+[A-Za-z0-9._\-]+""", RegexOption.IGNORE_CASE)
 
     fun redactSensitive(input: String): String =
         input
             .replace(uriRegex) { "${it.groupValues[1]}://[REDACTED]" }
             .replace(vkCallRegex, "https://vk.com/call/join/[REDACTED]")
+            .replace(brokerUrlKvRegex) { "${it.groupValues[1].ifEmpty { it.groupValues[2] }}=[REDACTED]" }
             .replace(uuidRegex, "[UUID]")
             .replace(secretKvRegex) { "${it.groupValues[1]}=[REDACTED]" }
             .replace(bearerRegex, "Bearer [REDACTED]")

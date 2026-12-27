@@ -76,5 +76,40 @@ class VkTurnRegressionTest {
         val redactedKv = CitrusConfigBuilder.redactSensitive("error link=https://vk.com/call/join/MYCALL wg_pub=PUBSECRET")
         assertFalse(redactedKv.contains("MYCALL"))
         assertFalse(redactedKv.contains("PUBSECRET"))
+
+        val redactedBroker = CitrusConfigBuilder.redactSensitive("cfg broker=https://www.remontyash.top/SECRET_PATH_XYZ/v1/room&broker_key=BROKER_TOK_123")
+        assertFalse(redactedBroker.contains("SECRET_PATH_XYZ"))
+        assertFalse(redactedBroker.contains("BROKER_TOK_123"))
+    }
+
+    @Test
+    fun parsesBrokerParamsAndRejectsInsecureOrIncompleteBroker() {
+        val wbBrokerUri = "vkturn://dummyPrivKey==@203.0.113.10:56000/?source=wb&broker=https%3A%2F%2Fbroker.example.test%2Fabc123%2Fv1%2Froom&broker_key=bk_secret_1&streams=4&wg_pub=dummyPubKey==#FI-WB-Broker"
+        val wb = SubscriptionParser.parseSingleUri(wbBrokerUri, "sub1")
+        assertNotNull(wb)
+        assertEquals("https://broker.example.test/abc123/v1/room", wb.turnBrokerUrl)
+        assertEquals("bk_secret_1", wb.turnBrokerKey)
+
+        val vkBrokerUri = "vkturn://dummyPrivKey==@203.0.113.10:56000/?source=vk&broker=https%3A%2F%2Fbroker.example.test%2Fabc123%2Fv1%2Froom&broker-key=bk_secret_2#FI-VK-Broker"
+        val vk = SubscriptionParser.parseSingleUri(vkBrokerUri, "sub1")
+        assertNotNull(vk)
+        assertEquals("vk", vk.turnSource)
+        assertEquals("bk_secret_2", vk.turnBrokerKey)
+
+        val insecure = SubscriptionParser.parseSingleUri("vkturn://k@203.0.113.10:56000/?source=wb&broker=http%3A%2F%2Fbroker.example.test%2Fv1%2Froom&broker_key=bk#Bad", "sub1")
+        assertNull(insecure)
+
+        val noKey = SubscriptionParser.parseSingleUri("vkturn://k@203.0.113.10:56000/?source=wb&broker=https%3A%2F%2Fbroker.example.test%2Fv1%2Froom#NoKey", "sub1")
+        assertNull(noKey)
+
+        val oldTurnJson = """
+            {"id":"t1","code":"FI","countryCode":"FI","city":"FI","country":"Finland",
+             "protocolKind":"vkturn","protocolLabel":"WB · TURN","transport":"TURN · TCP · DTLS",
+             "security":"proxy_v2 · WG","sni":"—","endpoint":"203.0.113.10:56000","server":"203.0.113.10",
+             "port":56000,"basePingMs":0,"subscriptionId":"s1","credential":"pw","turnSource":"wb","turnMtu":1280}
+        """.trimIndent()
+        val old = json.decodeFromString(PersistedNode.serializer(), oldTurnJson).toRuntime()
+        assertNull(old.turnBrokerUrl)
+        assertNull(old.turnBrokerKey)
     }
 }

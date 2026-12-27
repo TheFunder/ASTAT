@@ -284,6 +284,8 @@ data class ServerNode(
     val turnWatchdogSec: Int? = null,
     val turnInner: String? = null,
     val turnIp: String? = null,
+    val turnBrokerUrl: String? = null,
+    val turnBrokerKey: String? = null,
     val rawUri: String? = null,
     val rawProxyJson: String? = null,
     val extraParamsJson: String? = null,
