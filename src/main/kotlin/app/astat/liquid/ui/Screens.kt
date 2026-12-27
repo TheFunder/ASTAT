@@ -886,12 +886,12 @@ fun ServersTabContent(
                     node.country,
                     style = TextStyle(fontFamily = LiquidFonts.Sans, fontSize = 12.sp, color = LiquidPalette.TextSecondary),
                 )
-                val nodeIsWebRtc = node.obfsKind.equals("webrtc", ignoreCase = true)
+                val nodeIsAccent = node.obfsKind.equals("webrtc", ignoreCase = true) || node.protocolKind == "vkturn"
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     MiniTag(
                         node.protocolLabel,
-                        if (nodeIsWebRtc) Color(0xFF5AE2E2) else LiquidPalette.TextSecondary,
-                        bgAlpha = if (nodeIsWebRtc) 0.16f else 0.12f,
+                        if (nodeIsAccent) Color(0xFF5AE2E2) else LiquidPalette.TextSecondary,
+                        bgAlpha = if (nodeIsAccent) 0.16f else 0.12f,
                     )
                     MiniTag(node.transport, LiquidPalette.TextSecondary)
                 }
@@ -1148,11 +1148,11 @@ private fun ServerNodeRow(
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     BasicText(node.city, maxLines = 1, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = if (selected || active) FontWeight.SemiBold else FontWeight.Medium, fontSize = 12.8.sp, color = LiquidPalette.TextPrimary))
-                    val rowIsWebRtc = node.obfsKind.equals("webrtc", ignoreCase = true)
+                    val rowIsAccent = node.obfsKind.equals("webrtc", ignoreCase = true) || node.protocolKind == "vkturn"
                     MiniTag(
                         node.protocolLabel,
-                        if (rowIsWebRtc) Color(0xFF5AE2E2) else LiquidPalette.TextSecondary,
-                        bgAlpha = if (rowIsWebRtc) 0.16f else 0.08f,
+                        if (rowIsAccent) Color(0xFF5AE2E2) else LiquidPalette.TextSecondary,
+                        bgAlpha = if (rowIsAccent) 0.16f else 0.08f,
                     )
                 }
                 BasicText(node.endpoint, maxLines = 1, overflow = TextOverflow.Ellipsis, style = TextStyle(fontFamily = LiquidFonts.Mono, fontSize = 9.5.sp, color = LiquidPalette.TextMuted))

@@ -326,6 +326,21 @@ class CitrusCoreEngine : Closeable {
             activeMixedPort = mixedPort
             activeControllerPort = ctrlPort
 
+            var vkTurnLocalPort: Int? = null
+            if (selected.protocolKind == "vkturn") {
+                val bridgePort = WindowsSystemBridge.findFreeLoopbackTcpUdpPort(19100)
+                pushLog("turn", LogLevel.INFO, "Запуск ${selected.protocolLabel} моста на 127.0.0.1:$bridgePort…")
+                vkTurnLocalPort = runCatching {
+                    VkTurnBridgeManager.start(coreDir, selected, bridgePort) { msg ->
+                        pushLog("turn", LogLevel.INFO, msg)
+                    }
+                }.getOrElse { err ->
+                    _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = err.message ?: "Ошибка TURN-моста") }
+                    pushLog("turn", LogLevel.WARN, err.message ?: "Не удалось запустить VK/WB TURN мост")
+                    return@launch
+                }
+            }
+
             val built = runCatching {
                 CitrusConfigBuilder.build(
                     state = s.copy(connectionMode = effectiveMode),
@@ -335,8 +350,10 @@ class CitrusCoreEngine : Closeable {
                     controllerPort = ctrlPort,
                     controllerSecret = controllerSecret,
                     dnsPort = dnsPort,
+                    vkTurnLocalPort = vkTurnLocalPort,
                 )
             }.getOrElse { err ->
+                VkTurnBridgeManager.stop()
                 _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = err.message ?: "Ошибка конфига") }
                 pushLog("core", LogLevel.WARN, err.message ?: "Ошибка генерации citrus.json")
                 return@launch
@@ -1128,6 +1145,7 @@ class CitrusCoreEngine : Closeable {
         }
         WindowsSystemBridge.restoreSystemProxy()
         WindowsSystemBridge.removeRuntimeConfig()
+        VkTurnBridgeManager.stop()
         idToProxyName = emptyMap()
     }
 

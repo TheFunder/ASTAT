@@ -70,6 +70,7 @@ object CitrusConfigBuilder {
         controllerPort: Int,
         controllerSecret: String,
         dnsPort: Int = 1053,
+        vkTurnLocalPort: Int? = null,
     ): BuiltCitrusConfig {
         require(mixedPort in 1..65535) { "Недопустимый mixedPort" }
         require(controllerPort in 1..65535) { "Недопустимый controllerPort" }
@@ -98,6 +99,7 @@ object CitrusConfigBuilder {
             if (rejectInsecure && (node.skipCertVerify || node.insecure)) continue
             if (!SubscriptionParser.isValidServerHost(node.server)) continue
             if (node.protocolKind == "vmess" || node.protocolKind == "direct" || node.protocolKind == "reject") continue
+            if (node.protocolKind == "vkturn" && (node.id != selected.id || vkTurnLocalPort == null)) continue
             if (node.protocolKind == "hysteria2" && node.credential.isBlank() &&
                 !(node.rawProxyJson?.contains("\"password\"") == true)
             ) {
@@ -111,7 +113,7 @@ object CitrusConfigBuilder {
                 candidate = "$base #$suffix"
                 suffix++
             }
-            proxiesArray += nodeToProxyObject(node, candidate, rejectInsecure, defaultFp)
+            proxiesArray += nodeToProxyObject(node, candidate, rejectInsecure, defaultFp, vkTurnLocalPort)
             proxyNames += candidate
             idToName[node.id] = candidate
         }
@@ -318,7 +320,7 @@ object CitrusConfigBuilder {
                 put("enable", JsonPrimitive(tunEnable))
                 put("device", JsonPrimitive("ASTAT"))
                 put("stack", JsonPrimitive(tunStack))
-                put("mtu", JsonPrimitive(1500))
+                put("mtu", JsonPrimitive(if (selected.protocolKind == "vkturn") (selected.turnMtu ?: 1280) else 1500))
                 put("gso", JsonPrimitive(true))
                 put("gso-max-size", JsonPrimitive(65536))
                 put("inet6-address", buildJsonArray { add(JsonPrimitive("fdfe:dcba:9876::1/126")) })
@@ -482,7 +484,7 @@ object CitrusConfigBuilder {
         return JsonObject(out)
     }
 
-    private fun nodeToProxyObject(node: ServerNode, uniqueName: String, rejectInsecure: Boolean, defaultFp: String): JsonObject {
+    private fun nodeToProxyObject(node: ServerNode, uniqueName: String, rejectInsecure: Boolean, defaultFp: String, vkTurnLocalPort: Int? = null): JsonObject {
         node.rawProxyJson?.let { raw ->
             val parsed = runCatching { SubscriptionParser.json.parseToJsonElement(raw).jsonObject }.getOrNull()
             if (parsed != null) {
@@ -595,6 +597,22 @@ object CitrusConfigBuilder {
                 node.realityPublicKey?.let { m["public-key"] = JsonPrimitive(it) }
                 m["remote-dns-resolve"] = JsonPrimitive(true)
             }
+            "vkturn" -> {
+                val localPort = vkTurnLocalPort ?: node.port
+                m["server"] = JsonPrimitive("127.0.0.1")
+                m["port"] = JsonPrimitive(localPort)
+                m["type"] = JsonPrimitive("wireguard")
+                m["private-key"] = JsonPrimitive(node.credential)
+                node.realityPublicKey?.let { m["public-key"] = JsonPrimitive(it) }
+                m["ip"] = JsonPrimitive((node.turnIp ?: "10.66.66.2/32").substringBefore("/"))
+                m["mtu"] = JsonPrimitive(node.turnMtu ?: 1280)
+                m["udp"] = JsonPrimitive(true)
+                m["remote-dns-resolve"] = JsonPrimitive(true)
+                m["dns"] = buildJsonArray {
+                    add(JsonPrimitive("1.1.1.1"))
+                    add(JsonPrimitive("8.8.8.8"))
+                }
+            }
             "anytls" -> {
                 m["type"] = JsonPrimitive("anytls")
                 m["password"] = JsonPrimitive(node.credential)
@@ -659,14 +677,16 @@ object CitrusConfigBuilder {
         return "$kindStr,$v,${rule.action.label}$extra"
     }
 
-    private val uriRegex = Regex("""(vless|hysteria2|hy2|aetheria|trojan|ss|tuic|wireguard|wg|anytls)://\S+""", RegexOption.IGNORE_CASE)
+    private val uriRegex = Regex("""(vless|hysteria2|hy2|aetheria|vkturn|turn|trojan|ss|tuic|wireguard|wg|anytls)://\S+""", RegexOption.IGNORE_CASE)
+    private val vkCallRegex = Regex("""https?://(?:www\.|m\.)?vk\.(?:com|ru)/call/join/[^\s"'<>&#)]+""", RegexOption.IGNORE_CASE)
     private val uuidRegex = Regex("""\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b""")
-    private val secretKvRegex = Regex("""(password|obfs-password|public-key|private-key|short-id|secret|token|bearer)=[^\s&,;"')]+""", RegexOption.IGNORE_CASE)
+    private val secretKvRegex = Regex("""(password|obfs-password|public-key|private-key|short-id|secret|token|bearer|vk-link|vk_link|wg_pub|wg-key)=[^\s&,;"')]+""", RegexOption.IGNORE_CASE)
     private val bearerRegex = Regex("""Bearer\s+[A-Za-z0-9._\-]+""", RegexOption.IGNORE_CASE)
 
     fun redactSensitive(input: String): String =
         input
             .replace(uriRegex) { "${it.groupValues[1]}://[REDACTED]" }
+            .replace(vkCallRegex, "https://vk.com/call/join/[REDACTED]")
             .replace(uuidRegex, "[UUID]")
             .replace(secretKvRegex) { "${it.groupValues[1]}=[REDACTED]" }
             .replace(bearerRegex, "Bearer [REDACTED]")

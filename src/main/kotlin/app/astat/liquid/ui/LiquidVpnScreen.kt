@@ -893,11 +893,11 @@ private fun HomeTabContent(
             Spacer(Modifier.height(10.dp))
 
             Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.graphicsLayer { alpha = drawerFade }) {
-                val isWebRtc = node.obfsKind.equals("webrtc", ignoreCase = true)
+                val isAccentProto = node.obfsKind.equals("webrtc", ignoreCase = true) || node.protocolKind == "vkturn"
                 MiniTag(
                     node.protocolLabel,
-                    if (isWebRtc) Color(0xFF5AE2E2) else LiquidPalette.TextSecondary,
-                    bgAlpha = if (isWebRtc) 0.16f else 0.11f,
+                    if (isAccentProto) Color(0xFF5AE2E2) else LiquidPalette.TextSecondary,
+                    bgAlpha = if (isAccentProto) 0.16f else 0.11f,
                 )
                 MiniTag(node.transport, LiquidPalette.TextSecondary, bgAlpha = 0.06f)
             }
@@ -1020,13 +1020,13 @@ private fun HomeTabContent(
                             CountryFlagBadge(n.countryCode, widthDp = 20.dp, heightDp = 14.dp)
                             Column {
                                 BasicText(n.city, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium, fontSize = 12.sp, color = LiquidPalette.TextPrimary))
-                                val nWebRtc = n.obfsKind.equals("webrtc", ignoreCase = true)
+                                val nAccent = n.obfsKind.equals("webrtc", ignoreCase = true) || n.protocolKind == "vkturn"
                                 BasicText(
                                     n.protocolLabel,
                                     style = TextStyle(
                                         fontFamily = LiquidFonts.Mono,
                                         fontSize = 8.8.sp,
-                                        color = if (nWebRtc) Color(0xFF5AE2E2) else LiquidPalette.TextMuted,
+                                        color = if (nAccent) Color(0xFF5AE2E2) else LiquidPalette.TextMuted,
                                     ),
                                 )
                             }

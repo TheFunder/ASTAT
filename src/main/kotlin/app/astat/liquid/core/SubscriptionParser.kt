@@ -128,6 +128,14 @@ data class PersistedNode(
     val transportMode: String? = null,
     val serviceName: String? = null,
     val cipher: String? = null,
+    val turnSource: String? = null,
+    val turnLink: String? = null,
+    val turnStreams: Int? = null,
+    val turnTransport: String? = null,
+    val turnMtu: Int? = null,
+    val turnWatchdogSec: Int? = null,
+    val turnInner: String? = null,
+    val turnIp: String? = null,
     val rawUri: String? = null,
     val rawProxyJson: String? = null,
     val extraParamsJson: String? = null,
@@ -441,6 +449,7 @@ object SubscriptionParser {
                 lower.startsWith("ss://") -> parseShadowsocks(line, subId)
                 lower.startsWith("tuic://") -> parseTuic(line, subId)
                 lower.startsWith("wireguard://") || lower.startsWith("wg://") -> parseWireGuard(line, subId)
+                lower.startsWith("vkturn://") || lower.startsWith("turn://") -> parseVkTurn(line, subId)
                 else -> null
             }
         }.getOrNull()
@@ -755,6 +764,61 @@ object SubscriptionParser {
             credential = privKey,
             tls = false,
             realityPublicKey = q["publickey"]?.ifBlank { null },
+            rawUri = line,
+        )
+    }
+
+    private fun parseVkTurn(line: String, subId: String): ServerNode? {
+        val normalized = if (line.startsWith("turn://", true)) "vkturn://" + line.substring(7) else line
+        val uri = splitUriParts(normalized) ?: return null
+        val host = uri.host ?: return null
+        val port = if (uri.port > 0) uri.port else 56000
+        val cred = uri.rawUserInfo?.let(::urlDecode).orEmpty()
+        if (!isValidServerHost(host) || port !in 1..65535 || cred.isBlank()) return null
+        val q = parseQuery(uri.rawQuery)
+        val source = q["source"]?.lowercase(Locale.ROOT)?.takeIf { it == "vk" || it == "wb" } ?: "wb"
+        val link = q["link"]?.takeIf { it.isNotBlank() }
+        if (source == "vk" && link.isNullOrBlank()) return null
+        val streams = q["streams"]?.toIntOrNull()?.coerceIn(1, 8) ?: 4
+        val transport = q["transport"]?.lowercase(Locale.ROOT)?.takeIf { it == "tcp" || it == "udp" } ?: "tcp"
+        val mtu = q["mtu"]?.toIntOrNull()?.coerceIn(1280, 1420) ?: 1280
+        val watchdog = q["watchdog"]?.toIntOrNull()?.coerceAtLeast(5) ?: 5
+        val inner = q["inner"]?.lowercase(Locale.ROOT)?.takeIf { it == "wg" || it == "hy2" } ?: "wg"
+        val wgPub = q["wg_pub"]?.takeIf { it.isNotBlank() } ?: q["publickey"]?.takeIf { it.isNotBlank() }
+        val wgIp = q["wg_ip"]?.takeIf { it.isNotBlank() } ?: "10.66.66.2/32"
+        val rawName = uri.rawFragment?.let(::urlDecode).orEmpty().ifBlank { "$host:$port" }
+        val cc = detectCountryCode(rawName)
+        val city = cleanNodeName(rawName, cc)
+        val label = if (source == "vk") "VK · TURN" else "WB · TURN"
+        val protoTr = if (transport == "udp") "UDP · DTLS" else "TCP · DTLS"
+        return ServerNode(
+            id = stableId("vkturn|$source|$host|$port|$city"),
+            code = if (cc != "XX") cc else city.take(3).uppercase(Locale.ROOT),
+            countryCode = cc,
+            city = city,
+            country = countryLabel(cc),
+            protocolKind = "vkturn",
+            protocolLabel = label,
+            transport = "TURN · $protoTr",
+            security = "proxy_v2 · ${inner.uppercase(Locale.ROOT)}",
+            sni = "—",
+            endpoint = "$host:$port",
+            server = host,
+            port = port,
+            basePingMs = 0,
+            loadPercent = 0,
+            subscriptionId = subId,
+            credential = cred,
+            tls = false,
+            realityPublicKey = wgPub,
+            turnSource = source,
+            turnLink = link,
+            turnStreams = streams,
+            turnTransport = transport,
+            turnMtu = mtu,
+            turnWatchdogSec = watchdog,
+            turnInner = inner,
+            turnIp = wgIp,
             rawUri = line,
         )
     }
@@ -1349,7 +1413,9 @@ fun ServerNode.toPersisted() = PersistedNode(
     obfsMaxPacketSize = obfsMaxPacketSize, realityPublicKey = realityPublicKey,
     realityShortId = realityShortId, network = network, transportPath = transportPath,
     transportHost = transportHost, transportMode = transportMode, serviceName = serviceName,
-    cipher = cipher, rawUri = rawUri, rawProxyJson = rawProxyJson, extraParamsJson = extraParamsJson,
+    cipher = cipher, turnSource = turnSource, turnLink = turnLink, turnStreams = turnStreams,
+    turnTransport = turnTransport, turnMtu = turnMtu, turnWatchdogSec = turnWatchdogSec,
+    turnInner = turnInner, turnIp = turnIp, rawUri = rawUri, rawProxyJson = rawProxyJson, extraParamsJson = extraParamsJson,
 )
 
 fun PersistedNode.toRuntime() = ServerNode(
@@ -1365,7 +1431,9 @@ fun PersistedNode.toRuntime() = ServerNode(
     obfsMaxPacketSize = obfsMaxPacketSize, realityPublicKey = realityPublicKey,
     realityShortId = realityShortId, network = network, transportPath = transportPath,
     transportHost = transportHost, transportMode = transportMode, serviceName = serviceName,
-    cipher = cipher, rawUri = rawUri, rawProxyJson = rawProxyJson, extraParamsJson = extraParamsJson,
+    cipher = cipher, turnSource = turnSource, turnLink = turnLink, turnStreams = turnStreams,
+    turnTransport = turnTransport, turnMtu = turnMtu, turnWatchdogSec = turnWatchdogSec,
+    turnInner = turnInner, turnIp = turnIp, rawUri = rawUri, rawProxyJson = rawProxyJson, extraParamsJson = extraParamsJson,
 )
 
 fun Subscription.toPersisted() = PersistedSubscription(
