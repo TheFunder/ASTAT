@@ -24,10 +24,14 @@ import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import app.astat.liquid.core.CitrusCoreEngine
+import app.astat.liquid.core.WindowsSystemBridge
 import app.astat.liquid.engine.ShaderLibrary
 import app.astat.liquid.model.VpnStatus
 import app.astat.liquid.ui.LiquidVpnScreen
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withContext
 import java.awt.Color
 import java.awt.Dimension
 import java.awt.Image
@@ -42,10 +46,16 @@ import java.awt.event.MouseEvent
 import java.awt.event.WindowEvent
 import java.awt.event.WindowFocusListener
 import java.awt.image.BufferedImage
+import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.imageio.ImageIO
 import javax.swing.SwingUtilities
+import kotlin.system.exitProcess
 
 private fun loadAppIconBuffered(): BufferedImage? = try {
     Thread.currentThread().contextClassLoader.getResourceAsStream("icons/app_icon.png")?.use { ImageIO.read(it) }
@@ -87,7 +97,74 @@ private fun buildFallbackTrayIcon(): BufferedImage {
     return img
 }
 
-fun main() {
+private fun acquireSingleInstanceLock(): Pair<FileChannel, FileLock>? = runCatching {
+    val lockPath = WindowsSystemBridge.instanceLockFile()
+    val parent = lockPath.parent
+    if (parent != null && !Files.exists(parent)) {
+        Files.createDirectories(parent)
+    }
+    WindowsSystemBridge.rejectReparsePoint(lockPath)
+    val channel = FileChannel.open(
+        lockPath,
+        StandardOpenOption.CREATE,
+        StandardOpenOption.WRITE,
+    )
+    val lock = channel.tryLock()
+    if (lock == null) {
+        channel.close()
+        null
+    } else {
+        channel to lock
+    }
+}.getOrNull()
+
+fun main(args: Array<String>) {
+    // Enforce single running instance BEFORE CitrusCoreEngine cleans up stale proxy/WinDivert state (M-06).
+    val instanceGuard = acquireSingleInstanceLock()
+    if (instanceGuard == null) {
+        println("[ASTAT 6.2.3] Another instance is already running — exiting.")
+        exitProcess(0)
+    }
+    Runtime.getRuntime().addShutdownHook(Thread {
+        runCatching { instanceGuard.second.release() }
+        runCatching { instanceGuard.first.close() }
+    })
+
+    val startMinimized = args.any {
+        it.equals("--minimized", ignoreCase = true) || it.equals("--autostart", ignoreCase = true)
+    }
+
+    // Start the VPN core engine FIRST (before Skiko/D3D12 init or shader compilation) so
+    // auto-connect brings the tunnel up in ~1s even on cold systems with slow GPU drivers!
+    val engine = CitrusCoreEngine().apply {
+        setWindowMinimized(startMinimized)
+    }
+
+    // Begin compiling SkSL shaders in parallel immediately on normal (non-minimized) launches
+    // so they overlap with Compose window creation instead of waiting for LaunchedEffect!
+    val shaderState = MutableStateFlow<ShaderLibrary?>(null)
+    val shaderWarmupStarted = AtomicBoolean(false)
+    fun ensureShaderWarmup() {
+        if (!shaderWarmupStarted.compareAndSet(false, true)) return
+        Thread({
+            val t0 = System.nanoTime()
+            val compiled = runCatching { ShaderLibrary.load() }
+                .onFailure { err -> println("[ASTAT 6.2.3][Shaders] Failed to compile: ${err.message}") }
+                .getOrNull()
+            if (compiled != null) {
+                println("[ASTAT 6.2.3][Shaders] Warmup completed in ${(System.nanoTime() - t0) / 1_000_000L}ms")
+                shaderState.value = compiled
+            }
+        }, "astat-shader-warmup").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY + 1
+            start()
+        }
+    }
+    if (!startMinimized) {
+        ensureShaderWarmup()
+    }
+
     // 1. Official JetBrains Skiko flag fixing Direct3D 12 live-resize stalls/deadlocks on Windows.
     //    Disable legacy Java2D D3D/DirectDraw so AWT never contends with Skiko on older Win10 GPUs,
     //    and leave skiko.renderApi unset by default so Skiko can fall back cleanly (DIRECT3D -> OPENGL -> SOFTWARE).
@@ -96,34 +173,53 @@ fun main() {
     System.setProperty("skiko.rendering.windows.direct3DSynchronousLiveResize", "true")
     System.setProperty("skiko.vsync.enabled", "true")
 
-    val shaders = ShaderLibrary.load()
-    val appIconBuffered = loadAppIconBuffered()
-    val appIconPainter = appIconBuffered?.let { BitmapPainter(it.toComposeImageBitmap()) }
     val frameCounter = AtomicInteger(0)
     val lastResizeNanos = AtomicLong(0L)
 
-    println("[ASTAT 6.2.0] JVM=${System.getProperty("java.version")} OS=${System.getProperty("os.name")} RenderAPI=${System.getProperty("skiko.renderApi") ?: "AUTO"} SyncLiveResize=${System.getProperty("skiko.rendering.windows.direct3DSynchronousLiveResize")}")
+    println("[ASTAT 6.2.3] JVM=${System.getProperty("java.version")} OS=${System.getProperty("os.name")} StartMinimized=$startMinimized RenderAPI=${System.getProperty("skiko.renderApi") ?: "AUTO"} SyncLiveResize=${System.getProperty("skiko.rendering.windows.direct3DSynchronousLiveResize")}")
 
     application {
-        val engine = remember { CitrusCoreEngine() }
         val vpnState by engine.state.collectAsState()
         val windowState = rememberWindowState(
             size = DpSize(1260.dp, 780.dp),
             position = WindowPosition.Aligned(Alignment.Center),
         )
-        var isWindowVisible by remember { mutableStateOf(true) }
+        var windowEverShown by remember { mutableStateOf(!startMinimized) }
+        var isWindowVisible by remember { mutableStateOf(!startMinimized) }
+        val shaders by shaderState.collectAsState()
+        var appIconBuffered by remember { mutableStateOf<BufferedImage?>(null) }
+        val appIconPainter = remember(appIconBuffered) {
+            appIconBuffered?.let { BitmapPainter(it.toComposeImageBitmap()) }
+        }
         var showDiagnostics by remember { mutableStateOf(false) }
-        var isFocused by remember { mutableStateOf(true) }
+        var isFocused by remember { mutableStateOf(!startMinimized) }
         var fpsValue by remember { mutableFloatStateOf(60f) }
         var ramMb by remember { mutableLongStateOf(0L) }
         var trayInstalled by remember { mutableStateOf(false) }
         var awtWindowRef by remember { mutableStateOf<java.awt.Window?>(null) }
         val renderApiLabel = remember { System.getProperty("skiko.renderApi") ?: "AUTO" }
 
+        // Ensure shader warmup starts lazily when restoring from headless --minimized autostart.
+        LaunchedEffect(windowEverShown) {
+            if (windowEverShown) {
+                ensureShaderWarmup()
+            }
+        }
+
+        // Load and scale app icon asynchronously so startup never waits on ImageIO.
+        LaunchedEffect(Unit) {
+            val loaded = withContext(Dispatchers.IO) { loadAppIconBuffered() }
+            if (loaded != null) {
+                appIconBuffered = loaded
+            }
+        }
+
         val restoreFromTray = remember {
             {
+                windowEverShown = true
                 isWindowVisible = true
                 windowState.isMinimized = false
+                engine.setWindowMinimized(false)
                 SwingUtilities.invokeLater {
                     awtWindowRef?.let { w ->
                         w.isVisible = true
@@ -153,6 +249,7 @@ fun main() {
                 if (trayInstalled) {
                     isWindowVisible = false
                     isFocused = false
+                    engine.setWindowMinimized(true)
                 } else {
                     fullExit()
                 }
@@ -176,7 +273,7 @@ fun main() {
                             addActionListener { fullExit() }
                         })
                     }
-                    val icon = TrayIcon(trayImg, "ASTAT 6.2.0 — Не подключён", popup).apply {
+                    val icon = TrayIcon(trayImg, "ASTAT 6.2.3 — Не подключён", popup).apply {
                         isImageAutoSize = true
                         addMouseListener(object : MouseAdapter() {
                             override fun mouseClicked(e: MouseEvent) {
@@ -190,8 +287,13 @@ fun main() {
                     trayIconRef.value = icon
                     trayInstalled = true
                 }.onFailure { err ->
-                    println("[ASTAT 6.2.0][Tray] Unavailable: ${err.message}")
+                    println("[ASTAT 6.2.3][Tray] Unavailable: ${err.message}")
+                    windowEverShown = true
+                    isWindowVisible = true
                 }
+            } else if (!windowEverShown) {
+                windowEverShown = true
+                isWindowVisible = true
             }
             onDispose {
                 trayIconRef.value?.let { icon ->
@@ -202,12 +304,22 @@ fun main() {
             }
         }
 
+        // Swap in high-res app icon for tray once async load finishes
+        LaunchedEffect(appIconBuffered, trayInstalled) {
+            val img = appIconBuffered ?: return@LaunchedEffect
+            val icon = trayIconRef.value ?: return@LaunchedEffect
+            if (!trayInstalled) return@LaunchedEffect
+            val size = SystemTray.getSystemTray().trayIconSize
+            val scaled = withContext(Dispatchers.Default) { scaleIcon(img, size.width, size.height) }
+            SwingUtilities.invokeLater { icon.image = scaled }
+        }
+
         LaunchedEffect(vpnState.status, trayInstalled) {
             if (!trayInstalled) return@LaunchedEffect
             val (toggleLabel, tooltip) = when (vpnState.status) {
-                VpnStatus.Connected -> "Отключить" to "ASTAT 6.2.0 — Подключён"
-                VpnStatus.Connecting -> "Отменить подключение" to "ASTAT 6.2.0 — Подключение…"
-                VpnStatus.Disconnected -> "Подключить" to "ASTAT 6.2.0 — Не подключён"
+                VpnStatus.Connected -> "Отключить" to "ASTAT 6.2.3 — Подключён"
+                VpnStatus.Connecting -> "Отменить подключение" to "ASTAT 6.2.3 — Подключение…"
+                VpnStatus.Disconnected -> "Подключить" to "ASTAT 6.2.3 — Не подключён"
             }
             SwingUtilities.invokeLater {
                 trayToggleItem.label = toggleLabel
@@ -215,8 +327,8 @@ fun main() {
             }
         }
 
-        LaunchedEffect(isWindowVisible, windowState.isMinimized) {
-            if (!isWindowVisible || windowState.isMinimized) return@LaunchedEffect
+        LaunchedEffect(windowEverShown, isWindowVisible, windowState.isMinimized) {
+            if (!windowEverShown || !isWindowVisible || windowState.isMinimized) return@LaunchedEffect
             var lastNs = System.nanoTime()
             while (isWindowVisible && !windowState.isMinimized) {
                 delay(2000L)
@@ -229,71 +341,78 @@ fun main() {
                 val rt = Runtime.getRuntime()
                 val usedHeapMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
                 ramMb = usedHeapMb
-                println("[ASTAT 6.2.0][Perf] FPS=%.1f HeapUsed=%dMB HeapTotal=%dMB".format(measuredFps, usedHeapMb, rt.totalMemory() / (1024 * 1024)))
+                println("[ASTAT 6.2.3][Perf] FPS=%.1f HeapUsed=%dMB HeapTotal=%dMB".format(measuredFps, usedHeapMb, rt.totalMemory() / (1024 * 1024)))
                 System.out.flush()
             }
         }
 
-        Window(
-            onCloseRequest = hideToTrayOrExit,
-            visible = isWindowVisible,
-            state = windowState,
-            title = "ASTAT",
-            icon = appIconPainter,
-            undecorated = true,
-            resizable = true,
-            transparent = false,
-            onKeyEvent = { event ->
-                if (event.type == KeyEventType.KeyDown && event.key == Key.F3) {
-                    showDiagnostics = !showDiagnostics
-                    true
-                } else {
-                    false
+        if (windowEverShown) {
+            Window(
+                onCloseRequest = hideToTrayOrExit,
+                visible = isWindowVisible,
+                state = windowState,
+                title = "ASTAT",
+                icon = appIconPainter,
+                undecorated = true,
+                resizable = true,
+                transparent = false,
+                onKeyEvent = { event ->
+                    if (event.type == KeyEventType.KeyDown && event.key == Key.F3) {
+                        showDiagnostics = !showDiagnostics
+                        true
+                    } else {
+                        false
+                    }
+                },
+            ) {
+                LaunchedEffect(window, appIconBuffered) {
+                    awtWindowRef = window
+                    window.minimumSize = Dimension(980, 640)
+                    window.background = Color(6, 10, 19)
+                    appIconBuffered?.let { img ->
+                        val icons = withContext(Dispatchers.Default) { buildScaledIcons(img) }
+                        window.iconImages = icons
+                    }
                 }
-            },
-        ) {
-            LaunchedEffect(window) {
-                awtWindowRef = window
-                window.minimumSize = Dimension(980, 640)
-                window.background = Color(6, 10, 19)
-                appIconBuffered?.let { window.iconImages = buildScaledIcons(it) }
-                isFocused = window.isFocused
-                window.addWindowFocusListener(object : WindowFocusListener {
-                    override fun windowGainedFocus(e: WindowEvent?) {
-                        isFocused = true
-                    }
-                    override fun windowLostFocus(e: WindowEvent?) {
-                        isFocused = false
-                    }
-                })
-                window.addComponentListener(object : ComponentAdapter() {
-                    override fun componentResized(e: ComponentEvent?) {
-                        lastResizeNanos.set(System.nanoTime())
-                    }
-                })
-            }
+                LaunchedEffect(window) {
+                    isFocused = window.isFocused
+                    window.addWindowFocusListener(object : WindowFocusListener {
+                        override fun windowGainedFocus(e: WindowEvent?) {
+                            isFocused = true
+                        }
+                        override fun windowLostFocus(e: WindowEvent?) {
+                            isFocused = false
+                        }
+                    })
+                    window.addComponentListener(object : ComponentAdapter() {
+                        override fun componentResized(e: ComponentEvent?) {
+                            lastResizeNanos.set(System.nanoTime())
+                        }
+                    })
+                }
 
-            LiquidVpnScreen(
-                engine = engine,
-                shaders = shaders,
-                showDiagnostics = showDiagnostics,
-                isMinimized = windowState.isMinimized || !isWindowVisible,
-                isFocused = isFocused && isWindowVisible,
-                renderApiLabel = renderApiLabel,
-                fpsValue = fpsValue,
-                ramMb = ramMb,
-                lastResizeNanos = lastResizeNanos,
-                onMinimize = { windowState.isMinimized = true },
-                onClose = hideToTrayOrExit,
-                draggableChrome = { content ->
-                    WindowDraggableArea {
-                        content()
-                    }
-                },
-                onFrameRendered = {
-                    frameCounter.incrementAndGet()
-                },
-            )
+                LiquidVpnScreen(
+                    engine = engine,
+                    shaders = shaders,
+                    showDiagnostics = showDiagnostics,
+                    isMinimized = windowState.isMinimized || !isWindowVisible,
+                    isFocused = isFocused && isWindowVisible,
+                    renderApiLabel = renderApiLabel,
+                    fpsValue = fpsValue,
+                    ramMb = ramMb,
+                    lastResizeNanos = lastResizeNanos,
+                    onMinimize = { windowState.isMinimized = true },
+                    onClose = hideToTrayOrExit,
+                    draggableChrome = { content ->
+                        WindowDraggableArea {
+                            content()
+                        }
+                    },
+                    onFrameRendered = {
+                        frameCounter.incrementAndGet()
+                    },
+                )
+            }
         }
     }
 }

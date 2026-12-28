@@ -34,6 +34,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -41,7 +45,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
-import java.awt.Desktop
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -55,6 +58,7 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.Paths
 import java.security.SecureRandom
 import java.time.Duration
 import java.time.Instant
@@ -62,6 +66,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 
 /**
@@ -73,9 +78,40 @@ import kotlin.math.max
  * - Atomic persistence in `%APPDATA%\ASTAT-Liquid\state.json` + read-only seed from RemontyashConnect.
  */
 class CitrusCoreEngine : Closeable {
+    companion object {
+        const val APP_VERSION = "6.2.3"
+        // Optional pinned Ed25519 public key (Base64 raw 32 bytes) for signed manifest.json verification.
+        // When configured, any release manifest present in GitHub assets must carry a valid signature.
+        private const val PINNED_RELEASE_PUBKEY_BASE64 = ""
+        private const val DEFAULT_RELEASE_URL = "https://github.com/TheFunder/ASTAT/releases/latest"
+        private val releaseUrlRegex = Regex("""^https://github\.com/TheFunder/ASTAT/releases/(?:latest|tag/[A-Za-z0-9._-]+)$""")
+        private val assetUrlRegex = Regex("""^https://github\.com/TheFunder/ASTAT/releases/download/[A-Za-z0-9._\-]+/[A-Za-z0-9._\-]+$""")
+
+        internal fun isNewerSemver(candidateRaw: String, currentRaw: String): Boolean {
+            val trimmed = candidateRaw.trim().removePrefix("v").removePrefix("V")
+            // Ignore pre-release tags when checking stable releases
+            if (trimmed.contains('-')) return false
+            fun parts(s: String): List<Int> = s
+                .substringBefore('+')
+                .split('.')
+                .mapNotNull { it.toIntOrNull() }
+            val a = parts(trimmed)
+            val b = parts(currentRaw.trim().removePrefix("v").removePrefix("V"))
+            if (a.isEmpty()) return false
+            val len = max(a.size, b.size)
+            for (i in 0 until len) {
+                val av = a.getOrElse(i) { 0 }
+                val bv = b.getOrElse(i) { 0 }
+                if (av != bv) return av > bv
+            }
+            return false
+        }
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val httpClient: HttpClient = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(2))
+        .followRedirects(HttpClient.Redirect.NEVER)
         .build()
 
     private val controllerSecret: String = ByteArray(24).also { SecureRandom().nextBytes(it) }
@@ -86,6 +122,8 @@ class CitrusCoreEngine : Closeable {
     private val _state = MutableStateFlow(VpnUiState(nodes = emptyList(), subscriptions = emptyList(), rules = emptyList(), connections = emptyList(), logs = emptyList()))
     val state: StateFlow<VpnUiState> = _state.asStateFlow()
 
+    private val lifecycleMutex = Mutex()
+    private val connectGeneration = AtomicLong(0L)
     @Volatile private var citrusProcess: Process? = null
     @Volatile private var lastCitrusError: String? = null
     @Volatile private var zapretProcess: Process? = null
@@ -122,13 +160,31 @@ class CitrusCoreEngine : Closeable {
 
     private fun bootstrap() {
         scope.launch {
-            WindowsSystemBridge.cleanupStaleProxyIfOurs()
-            WindowsSystemBridge.cleanupStaleWinDivertIfNoWinws()
-            val coreDir = WindowsSystemBridge.findCoreDir()
-            val zapretPresets = WindowsSystemBridge.discoverZapretPresets()
-            val elevated = WindowsSystemBridge.isElevated()
+            // Run slow OS/disk/DPAPI checks in parallel so auto-connect starts ASAP on cold boots!
+            val elevatedDeferred = async { WindowsSystemBridge.isElevated() }
+            val persistedDeferred = async { SubscriptionParser.loadState(WindowsSystemBridge.stateFile()) }
+            val proxyCleanDeferred = async { WindowsSystemBridge.cleanupStaleProxyIfOurs() }
+            val zapretPresetsDeferred = async { WindowsSystemBridge.discoverZapretPresets() }
+            val coreDeferred = async {
+                val dir = WindowsSystemBridge.findCoreDir()
+                val orphans = if (dir != null) WindowsSystemBridge.cleanupOrphanCitrusProcesses(dir) else 0
+                dir to orphans
+            }
+            val winDivertDeferred = async {
+                if (elevatedDeferred.await()) {
+                    WindowsSystemBridge.cleanupStaleWinDivertIfNoWinws()
+                }
+            }
 
-            val persisted = SubscriptionParser.loadState(WindowsSystemBridge.stateFile())
+            val elevated = elevatedDeferred.await()
+            val persisted = persistedDeferred.await()
+            val (coreDir, orphansKilled) = coreDeferred.await()
+            val zapretPresets = zapretPresetsDeferred.await()
+            proxyCleanDeferred.await()
+            winDivertDeferred.await()
+            if (orphansKilled > 0) {
+                pushLog("core", LogLevel.INFO, "Завершены осиротевшие процессы citrus.exe: $orphansKilled")
+            }
             var subs: List<Subscription>
             var nodes: List<ServerNode>
             var selectedId: String
@@ -142,6 +198,7 @@ class CitrusCoreEngine : Closeable {
             var killSwitch: Boolean
             var adblock: Boolean
             var rejectInsecure: Boolean
+            var allowInsecureHttp: Boolean
             var fp: ClientFingerprint
             var autoConnect: Boolean
             var autoFastest: Boolean
@@ -168,6 +225,7 @@ class CitrusCoreEngine : Closeable {
                 killSwitch = persisted.killSwitchEnabled
                 adblock = persisted.adblockEnabled
                 rejectInsecure = persisted.rejectInsecureTls
+                allowInsecureHttp = persisted.allowInsecureHttpSubscriptions
                 fp = runCatching { ClientFingerprint.valueOf(persisted.fingerprint) }.getOrDefault(ClientFingerprint.Chrome)
                 autoConnect = persisted.autoConnectOnStart
                 autoFastest = persisted.autoFastestEnabled
@@ -195,6 +253,7 @@ class CitrusCoreEngine : Closeable {
                 killSwitch = true
                 adblock = true
                 rejectInsecure = true
+                allowInsecureHttp = false
                 fp = ClientFingerprint.Chrome
                 autoConnect = false
                 autoFastest = true
@@ -229,6 +288,7 @@ class CitrusCoreEngine : Closeable {
                     killSwitchEnabled = killSwitch,
                     adblockEnabled = adblock,
                     rejectInsecureTls = rejectInsecure,
+                    allowInsecureHttpSubscriptions = allowInsecureHttp,
                     fingerprint = fp,
                     autoConnectOnStart = autoConnect,
                     autoFastestEnabled = autoFastest,
@@ -253,10 +313,12 @@ class CitrusCoreEngine : Closeable {
             if (!elevated) {
                 pushLog("net", LogLevel.INFO, "Без прав администратора — по умолчанию System Proxy")
             }
-            if (nodes.isNotEmpty()) pingAllNodes()
             if (autoConnect && nodes.isNotEmpty() && coreDir != null) {
                 connect()
-            } else if (zapretOn && elevated && zapretPreset.isNotEmpty()) {
+            } else if (nodes.isNotEmpty()) {
+                pingAllNodes()
+            }
+            if (!(autoConnect && nodes.isNotEmpty() && coreDir != null) && zapretOn && elevated && zapretPreset.isNotEmpty()) {
                 // Avoid resurrecting Zapret after reboot/reinstall if it previously got stuck;
                 // clear persisted flag so users always opt in cleanly.
                 pushLog("dpi", LogLevel.INFO, "Zapret сброшен после перезапуска — включите вручную при необходимости")
@@ -282,178 +344,227 @@ class CitrusCoreEngine : Closeable {
     }
 
     fun connect() {
+        val gen = connectGeneration.incrementAndGet()
         connectJob?.cancel()
         connectJob = scope.launch {
-            val s = _state.value
-            val coreDir = WindowsSystemBridge.findCoreDir()
-            if (coreDir == null) {
-                _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = "Не найден core/citrus.exe") }
-                pushLog("core", LogLevel.WARN, "core/citrus.exe не найден рядом с приложением")
-                return@launch
-            }
-            if (s.nodes.isEmpty()) {
-                _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = "Добавьте подписку или URI узла") }
-                return@launch
-            }
-            val selected = s.selectedNode
-            var effectiveMode = s.connectionMode
-            if (effectiveMode == ConnectionMode.VpnTun && !WindowsSystemBridge.isElevated()) {
-                effectiveMode = ConnectionMode.SystemProxy
+            lifecycleMutex.withLock {
+                if (gen != connectGeneration.get()) return@withLock
+                val s = _state.value
+                val coreDir = WindowsSystemBridge.findCoreDir()
+                if (coreDir == null) {
+                    _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = "Не найден core/citrus.exe") }
+                    pushLog("core", LogLevel.WARN, "core/citrus.exe не найден рядом с приложением")
+                    return@withLock
+                }
+                if (s.nodes.isEmpty()) {
+                    _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = "Добавьте подписку или URI узла") }
+                    return@withLock
+                }
+                val selected = s.selectedNode
+                var effectiveMode = s.connectionMode
+                if (effectiveMode == ConnectionMode.VpnTun && !WindowsSystemBridge.isElevated()) {
+                    effectiveMode = ConnectionMode.SystemProxy
+                    _state.update {
+                        it.copy(
+                            connectionMode = ConnectionMode.SystemProxy,
+                            statusNotice = "TUN требует прав админа — включён System Proxy",
+                        )
+                    }
+                    pushLog("tun", LogLevel.WARN, "Нет прав администратора для Wintun — переключено на System Proxy")
+                }
+
+                stopCitrusInternal()
+                if (gen != connectGeneration.get()) return@withLock
+                if (zapretProcess != null || _state.value.zapretEnabled) {
+                    stopZapretInternal()
+                    _state.update { it.copy(zapretEnabled = false, statusNotice = "Zapret остановлен для запуска VPN") }
+                    pushLog("dpi", LogLevel.INFO, "Zapret остановлен перед запуском VPN")
+                    persistAsync()
+                } else {
+                    WindowsSystemBridge.cleanupStaleWinDivertIfNoWinws()
+                }
+                lastCitrusError = null
+                _state.update { it.copy(status = VpnStatus.Connecting, isNodePickerOpen = false, downloadMbps = 0f, uploadMbps = 0f) }
+
+                val mixedPort = WindowsSystemBridge.findFreeLoopbackPort(0)
+                val ctrlPort = WindowsSystemBridge.findFreeLoopbackPort(0)
+                val dnsPort = WindowsSystemBridge.findFreeLoopbackTcpUdpPort(0)
+                activeMixedPort = mixedPort
+                activeControllerPort = ctrlPort
+
+                var vkTurnLocalPort: Int? = null
+                if (selected.protocolKind == "vkturn") {
+                    val bridgePort = WindowsSystemBridge.findFreeLoopbackTcpUdpPort(0)
+                    pushLog("turn", LogLevel.INFO, "Запуск ${selected.protocolLabel} моста на 127.0.0.1:$bridgePort…")
+                    vkTurnLocalPort = runCatching {
+                        VkTurnBridgeManager.start(coreDir, selected, bridgePort) { msg ->
+                            pushLog("turn", LogLevel.INFO, msg)
+                        }
+                    }.getOrElse { err ->
+                        _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = err.message ?: "Ошибка TURN-моста") }
+                        pushLog("turn", LogLevel.WARN, err.message ?: "Не удалось запустить VK/WB TURN мост")
+                        return@withLock
+                    }
+                }
+
+                val built = runCatching {
+                    CitrusConfigBuilder.build(
+                        state = s.copy(connectionMode = effectiveMode),
+                        selected = selected,
+                        coreDir = coreDir,
+                        mixedPort = mixedPort,
+                        controllerPort = ctrlPort,
+                        controllerSecret = controllerSecret,
+                        dnsPort = dnsPort,
+                        vkTurnLocalPort = vkTurnLocalPort,
+                    )
+                }.getOrElse { err ->
+                    VkTurnBridgeManager.stop()
+                    _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = err.message ?: "Ошибка конфига") }
+                    pushLog("core", LogLevel.WARN, err.message ?: "Ошибка генерации citrus.json")
+                    return@withLock
+                }
+
+                val runtimeCfg = WindowsSystemBridge.runtimeConfigFile()
+                runCatching {
+                    WindowsSystemBridge.writeProtectedFile(
+                        path = runtimeCfg,
+                        bytes = built.jsonText.toByteArray(StandardCharsets.UTF_8),
+                        adminOnlyWhenElevated = true,
+                    )
+                }.getOrElse { err ->
+                    VkTurnBridgeManager.stop()
+                    WindowsSystemBridge.removeRuntimeConfig()
+                    _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = "Ошибка записи citrus.json") }
+                    pushLog("core", LogLevel.WARN, "Запись защищённого конфига не удалась: ${err.message}")
+                    return@withLock
+                }
+                idToProxyName = built.idToProxyName
+
+                val citrusExe = coreDir.resolve("citrus.exe")
+                runCatching {
+                    AssetIntegrity.verifyFile("core/citrus.exe", citrusExe)
+                    if (effectiveMode == ConnectionMode.VpnTun) {
+                        AssetIntegrity.verifyFile("core/wintun.dll", coreDir.resolve("wintun.dll"))
+                    }
+                }.onFailure { err ->
+                    VkTurnBridgeManager.stop()
+                    WindowsSystemBridge.removeRuntimeConfig()
+                    _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = "Ошибка целостности ядра Citrus") }
+                    pushLog("core", LogLevel.WARN, "Проверка целостности не пройдена: ${err.message}")
+                    return@withLock
+                }
+
+                if (gen != connectGeneration.get()) {
+                    VkTurnBridgeManager.stop()
+                    WindowsSystemBridge.removeRuntimeConfig()
+                    return@withLock
+                }
+
+                val proc = runCatching {
+                    ProcessBuilder(citrusExe.toString(), "-d", coreDir.toString(), "-f", runtimeCfg.toString())
+                        .directory(coreDir.toFile())
+                        .redirectErrorStream(true)
+                        .start()
+                }.getOrElse { err ->
+                    VkTurnBridgeManager.stop()
+                    WindowsSystemBridge.removeRuntimeConfig()
+                    _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = "Не удалось запустить citrus.exe") }
+                    pushLog("core", LogLevel.WARN, "Запуск citrus.exe: ${err.message}")
+                    return@withLock
+                }
+                citrusProcess = proc
+                streamProcessLogs(proc, "citrus")
+
+                // Poll Citrus REST controller only AFTER verifying the listener PID matches our spawned citrus.exe
+                // (eliminates sending Authorization: Bearer <controllerSecret> to a squatting process — M-01).
+                val citrusPid = proc.pid()
+                var ready = false
+                var pidVerified = false
+                repeat(45) {
+                    if (gen != connectGeneration.get() || !proc.isAlive) return@repeat
+                    if (!pidVerified) {
+                        pidVerified = WindowsSystemBridge.isLoopbackTcpPortOwnedByPid(ctrlPort, citrusPid)
+                    }
+                    if (pidVerified && controllerGet("/version") != null) {
+                        ready = true
+                        return@repeat
+                    }
+                    delay(200L)
+                }
+
+                if (gen != connectGeneration.get()) {
+                    stopCitrusInternal()
+                    return@withLock
+                }
+
+                if (!ready || !proc.isAlive) {
+                    if (!proc.isAlive) delay(350L)
+                    val detail = lastCitrusError?.take(120)?.ifBlank { null }
+                    val notice = if (detail != null) "Citrus: $detail" else "Ядро Citrus не запустилось — см. логи"
+                    stopCitrusInternal()
+                    _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = notice) }
+                    pushLog("core", LogLevel.WARN, detail ?: "Citrus API не ответил вовремя")
+                    return@withLock
+                }
+
+                // Select active node explicitly
+                idToProxyName[selected.id]?.let { proxyName ->
+                    selectProxyInternal("PROXY", proxyName)
+                }
+
+                if (effectiveMode == ConnectionMode.SystemProxy) {
+                    val pacUrl = WindowsSystemBridge.readPacAutoConfigUrl()
+                    if (!pacUrl.isNullOrBlank()) {
+                        pushLog("net", LogLevel.WARN, "Обнаружен активный PAC (AutoConfigURL) — браузер может обходить системный прокси")
+                    }
+                    WindowsSystemBridge.enableSystemProxy(mixedPort)
+                    pushLog("net", LogLevel.INFO, "Системный прокси → 127.0.0.1:$mixedPort")
+                } else if (effectiveMode == ConnectionMode.Local) {
+                    WindowsSystemBridge.cleanupStaleProxyIfOurs()
+                    pushLog("net", LogLevel.INFO, "Локальный SOCKS/HTTP → 127.0.0.1:$mixedPort")
+                } else {
+                    WindowsSystemBridge.cleanupStaleProxyIfOurs()
+                    pushLog("tun", LogLevel.INFO, "Wintun интерфейс ASTAT активирован")
+                }
+
+                prevDownTotal = 0L
+                prevUpTotal = 0L
+                prevPollNanos = 0L
+
                 _state.update {
                     it.copy(
-                        connectionMode = ConnectionMode.SystemProxy,
-                        statusNotice = "TUN требует прав админа — включён System Proxy",
+                        status = VpnStatus.Connected,
+                        connectedSinceSec = System.currentTimeMillis() / 1000L,
+                        sessionDownMb = 0f,
+                        sessionUpMb = 0f,
+                        history = List(36) { TrafficSample(0f, 0f) },
                     )
                 }
-                pushLog("tun", LogLevel.WARN, "Нет прав администратора для Wintun — переключено на System Proxy")
+                pushLog("core", LogLevel.INFO, "Подключено: ${selected.city} (${selected.protocolLabel})")
+                startTelemetryLoop()
+                measureActiveNodeDelay(selected.id)
             }
-
-            stopCitrusInternal()
-            if (zapretProcess != null || _state.value.zapretEnabled) {
-                stopZapretInternal()
-                _state.update { it.copy(zapretEnabled = false, statusNotice = "Zapret остановлен для запуска VPN") }
-                pushLog("dpi", LogLevel.INFO, "Zapret остановлен перед запуском VPN")
-                persistAsync()
-            } else {
-                WindowsSystemBridge.cleanupStaleWinDivertIfNoWinws()
-            }
-            lastCitrusError = null
-            _state.update { it.copy(status = VpnStatus.Connecting, isNodePickerOpen = false, downloadMbps = 0f, uploadMbps = 0f) }
-
-            val mixedPort = WindowsSystemBridge.findFreeLoopbackPort(17890)
-            val ctrlPort = WindowsSystemBridge.findFreeLoopbackPort(19090)
-            val dnsPort = WindowsSystemBridge.findFreeLoopbackTcpUdpPort(1053)
-            activeMixedPort = mixedPort
-            activeControllerPort = ctrlPort
-
-            var vkTurnLocalPort: Int? = null
-            if (selected.protocolKind == "vkturn") {
-                val bridgePort = WindowsSystemBridge.findFreeLoopbackTcpUdpPort(19100)
-                pushLog("turn", LogLevel.INFO, "Запуск ${selected.protocolLabel} моста на 127.0.0.1:$bridgePort…")
-                vkTurnLocalPort = runCatching {
-                    VkTurnBridgeManager.start(coreDir, selected, bridgePort) { msg ->
-                        pushLog("turn", LogLevel.INFO, msg)
-                    }
-                }.getOrElse { err ->
-                    _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = err.message ?: "Ошибка TURN-моста") }
-                    pushLog("turn", LogLevel.WARN, err.message ?: "Не удалось запустить VK/WB TURN мост")
-                    return@launch
-                }
-            }
-
-            val built = runCatching {
-                CitrusConfigBuilder.build(
-                    state = s.copy(connectionMode = effectiveMode),
-                    selected = selected,
-                    coreDir = coreDir,
-                    mixedPort = mixedPort,
-                    controllerPort = ctrlPort,
-                    controllerSecret = controllerSecret,
-                    dnsPort = dnsPort,
-                    vkTurnLocalPort = vkTurnLocalPort,
-                )
-            }.getOrElse { err ->
-                VkTurnBridgeManager.stop()
-                _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = err.message ?: "Ошибка конфига") }
-                pushLog("core", LogLevel.WARN, err.message ?: "Ошибка генерации citrus.json")
-                return@launch
-            }
-
-            val runtimeCfg = WindowsSystemBridge.runtimeConfigFile()
-            runCatching {
-                SubscriptionParser.atomicWrite(runtimeCfg, built.jsonText)
-                WindowsSystemBridge.restrictFileToCurrentUser(runtimeCfg)
-            }.getOrElse { err ->
-                WindowsSystemBridge.removeRuntimeConfig()
-                _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = "Ошибка записи citrus.json") }
-                pushLog("core", LogLevel.WARN, "Запись конфига не удалась: ${err.message}")
-                return@launch
-            }
-            idToProxyName = built.idToProxyName
-
-            val citrusExe = coreDir.resolve("citrus.exe")
-            val proc = runCatching {
-                ProcessBuilder(citrusExe.toString(), "-d", coreDir.toString(), "-f", runtimeCfg.toString())
-                    .directory(coreDir.toFile())
-                    .redirectErrorStream(true)
-                    .start()
-            }.getOrElse { err ->
-                WindowsSystemBridge.removeRuntimeConfig()
-                _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = "Не удалось запустить citrus.exe") }
-                pushLog("core", LogLevel.WARN, "Запуск citrus.exe: ${err.message}")
-                return@launch
-            }
-            citrusProcess = proc
-            streamProcessLogs(proc, "citrus")
-
-            // Poll Citrus REST controller until ready (~8s max)
-            var ready = false
-            repeat(40) {
-                if (!proc.isAlive) return@repeat
-                if (controllerGet("/version") != null) {
-                    ready = true
-                    return@repeat
-                }
-                delay(200L)
-            }
-
-            if (!ready || !proc.isAlive) {
-                if (!proc.isAlive) delay(350L)
-                val detail = lastCitrusError?.take(120)?.ifBlank { null }
-                val notice = if (detail != null) "Citrus: $detail" else "Ядро Citrus не запустилось — см. логи"
-                stopCitrusInternal()
-                _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = notice) }
-                pushLog("core", LogLevel.WARN, detail ?: "Citrus API не ответил вовремя")
-                return@launch
-            }
-
-            // Select active node explicitly
-            idToProxyName[selected.id]?.let { proxyName ->
-                selectProxyInternal("PROXY", proxyName)
-            }
-
-            if (effectiveMode == ConnectionMode.SystemProxy) {
-                WindowsSystemBridge.enableSystemProxy(mixedPort)
-                pushLog("net", LogLevel.INFO, "Системный прокси → 127.0.0.1:$mixedPort")
-            } else if (effectiveMode == ConnectionMode.Local) {
-                pushLog("net", LogLevel.INFO, "Локальный SOCKS/HTTP → 127.0.0.1:$mixedPort")
-            } else {
-                pushLog("tun", LogLevel.INFO, "Wintun интерфейс ASTAT активирован")
-            }
-
-            prevDownTotal = 0L
-            prevUpTotal = 0L
-            prevPollNanos = 0L
-
-            _state.update {
-                it.copy(
-                    status = VpnStatus.Connected,
-                    connectedSinceSec = System.currentTimeMillis() / 1000L,
-                    sessionDownMb = 0f,
-                    sessionUpMb = 0f,
-                    history = List(36) { TrafficSample(0f, 0f) },
-                )
-            }
-            pushLog("core", LogLevel.INFO, "Подключено: ${selected.city} (${selected.protocolLabel})")
-            startTelemetryLoop()
-            measureActiveNodeDelay(selected.id)
         }
     }
 
     fun disconnect() {
+        connectGeneration.incrementAndGet()
         connectJob?.cancel()
         scope.launch {
-            stopCitrusInternal()
-            _state.update {
-                it.copy(
-                    status = VpnStatus.Disconnected,
-                    downloadMbps = 0f,
-                    uploadMbps = 0f,
-                    connections = emptyList(),
-                    history = List(36) { TrafficSample(0f, 0f) },
-                )
+            lifecycleMutex.withLock {
+                stopCitrusInternal()
+                _state.update {
+                    it.copy(
+                        status = VpnStatus.Disconnected,
+                        downloadMbps = 0f,
+                        uploadMbps = 0f,
+                        connections = emptyList(),
+                        history = List(36) { TrafficSample(0f, 0f) },
+                    )
+                }
+                pushLog("core", LogLevel.INFO, "Туннель остановлен")
             }
-            pushLog("core", LogLevel.INFO, "Туннель остановлен")
         }
     }
 
@@ -503,14 +614,17 @@ class CitrusCoreEngine : Closeable {
         scope.launch {
             val connected = _state.value.status == VpnStatus.Connected
             val nodes = _state.value.nodes
+            val sem = Semaphore(6)
             val results = nodes.map { node ->
                 async {
-                    val delayMs = if (connected && node.id in idToProxyName) {
-                        measureCitrusDelay(idToProxyName.getValue(node.id))
-                    } else {
-                        measureTcpDelay(node.server, node.port)
+                    sem.withPermit {
+                        val delayMs = if (connected && node.id in idToProxyName) {
+                            measureCitrusDelay(idToProxyName.getValue(node.id))
+                        } else {
+                            measureTcpDelay(node.server, node.port)
+                        }
+                        node.id to (delayMs ?: 0)
                     }
-                    node.id to (delayMs ?: 0)
                 }
             }.awaitAll().toMap()
 
@@ -530,19 +644,35 @@ class CitrusCoreEngine : Closeable {
         val sub = _state.value.subscriptions.firstOrNull { it.id == subId } ?: return
         if (sub.url.isBlank()) return
         _state.update { s ->
-            s.copy(subscriptions = s.subscriptions.map { if (it.id == subId) it.copy(isUpdating = true) else it })
+            s.copy(subscriptions = s.subscriptions.map { if (it.id == subId) it.copy(isUpdating = true, lastError = null) else it })
         }
         scope.launch {
-            val res = runCatching { SubscriptionParser.fetchSubscription(sub.url, subId) }
+            val allowHttp = _state.value.allowInsecureHttpSubscriptions
+            val res = runCatching { SubscriptionParser.fetchSubscription(sub.url, subId, allowInsecureHttp = allowHttp) }
             res.onSuccess { fetched ->
-                val nextNodes = _state.value.nodes.filterNot { it.subscriptionId == subId } + fetched.nodes
-                val selId = _state.value.selectedNodeId.takeIf { id -> nextNodes.any { it.id == id } } ?: nextNodes.firstOrNull()?.id.orEmpty()
+                if (fetched.nodes.isEmpty()) {
+                    val msg = "Пустой список серверов — кэш сохранён"
+                    _state.update { s ->
+                        s.copy(
+                            subscriptions = s.subscriptions.map {
+                                if (it.id == subId) it.copy(isUpdating = false, lastError = msg) else it
+                            },
+                            statusNotice = if (s.status == VpnStatus.Disconnected) "${sub.name}: $msg" else s.statusNotice,
+                        )
+                    }
+                    pushLog("sub", LogLevel.WARN, "${sub.name}: $msg")
+                    return@onSuccess
+                }
                 _state.update { s ->
+                    val nextNodes = s.nodes.filterNot { it.subscriptionId == subId } + fetched.nodes
+                    val selId = s.selectedNodeId.takeIf { id -> nextNodes.any { it.id == id } } ?: nextNodes.firstOrNull()?.id.orEmpty()
+                    val inspId = s.inspectedNodeId.takeIf { id -> nextNodes.any { it.id == id } } ?: selId
                     s.copy(
                         subscriptions = s.subscriptions.map {
                             if (it.id == subId) it.copy(
                                 name = fetched.title ?: it.name,
                                 isUpdating = false,
+                                lastError = null,
                                 updatedLabel = SubscriptionParser.nowShortTime(),
                                 nodeCount = fetched.nodes.size,
                                 usedGb = fetched.usedBytes?.let { b -> b / (1024f * 1024f * 1024f) } ?: it.usedGb,
@@ -552,7 +682,7 @@ class CitrusCoreEngine : Closeable {
                         },
                         nodes = nextNodes,
                         selectedNodeId = selId,
-                        inspectedNodeId = selId,
+                        inspectedNodeId = inspId,
                     )
                 }
                 persistCurrentState()
@@ -562,8 +692,10 @@ class CitrusCoreEngine : Closeable {
                 val safeMsg = CitrusConfigBuilder.redactSensitive(err.message.orEmpty()).take(48)
                 _state.update { s ->
                     s.copy(
-                        subscriptions = s.subscriptions.map { if (it.id == subId) it.copy(isUpdating = false) else it },
-                        statusNotice = "Ошибка подписки: $safeMsg",
+                        subscriptions = s.subscriptions.map {
+                            if (it.id == subId) it.copy(isUpdating = false, lastError = safeMsg) else it
+                        },
+                        statusNotice = if (s.status == VpnStatus.Disconnected) "Ошибка подписки: $safeMsg" else s.statusNotice,
                     )
                 }
                 pushLog("sub", LogLevel.WARN, "${sub.name}: ${err.message}")
@@ -580,7 +712,8 @@ class CitrusCoreEngine : Closeable {
                 val subId = "sub-${SubscriptionParser.stableId(raw)}"
                 val placeholderName = label.ifEmpty { runCatching { URI.create(raw).host }.getOrNull() ?: "Подписка" }
                 _state.update { it.copy(showImportForm = false, importName = "", importValue = "", statusNotice = "Загрузка подписки…") }
-                runCatching { SubscriptionParser.fetchSubscription(raw, subId) }
+                val allowHttp = _state.value.allowInsecureHttpSubscriptions
+                runCatching { SubscriptionParser.fetchSubscription(raw, subId, allowInsecureHttp = allowHttp) }
                     .onSuccess { fetched ->
                         if (fetched.nodes.isEmpty()) {
                             _state.update { it.copy(statusNotice = "В подписке не найдены серверы") }
@@ -674,49 +807,48 @@ class CitrusCoreEngine : Closeable {
         _state.update { it.copy(updateChecking = true, updateStatus = "Проверка…") }
         scope.launch {
             val result = runCatching {
-                val req = HttpRequest.newBuilder(URI.create("https://api.github.com/repos/TheFunder/ASTAT/releases/latest"))
-                    .timeout(Duration.ofSeconds(8))
-                    .header("User-Agent", "ASTAT/6.2.0 (Windows)")
-                    .header("Accept", "application/vnd.github+json")
-                    .GET()
-                    .build()
-                val resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream())
-                val status = resp.statusCode()
-                val body = resp.body().use { stream ->
-                    if (status !in 200..299) error("HTTP $status")
-                    val out = ByteArrayOutputStream(8192)
-                    val buf = ByteArray(4096)
-                    var total = 0
-                    while (true) {
-                        val n = stream.read(buf)
-                        if (n <= 0) break
-                        total += n
-                        if (total > 1024 * 1024) error("Ответ слишком большой")
-                        out.write(buf, 0, n)
-                    }
-                    out.toString(StandardCharsets.UTF_8)
-                }
+                val body = fetchHttpsTextCapped(
+                    url = "https://api.github.com/repos/TheFunder/ASTAT/releases/latest",
+                    maxBytes = 1024 * 1024,
+                    timeoutSec = 8,
+                    accept = "application/vnd.github+json",
+                )
                 val obj = SubscriptionParser.json.parseToJsonElement(body).jsonObject
+                val isPrerelease = (obj["prerelease"] as? JsonPrimitive)?.contentOrNull?.equals("true", true) == true
                 val tag = (obj["tag_name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 val rawUrl = (obj["html_url"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-                val safeUrl = if (rawUrl.startsWith("https://github.com/TheFunder/ASTAT/", ignoreCase = true)) {
-                    rawUrl
-                } else {
-                    "https://github.com/TheFunder/ASTAT/releases/latest"
+                val safeUrl = if (releaseUrlRegex.matches(rawUrl)) rawUrl else DEFAULT_RELEASE_URL
+
+                // Optional Ed25519 manifest verification hook (fails closed if pinned pubkey is configured
+                // and manifest.json / manifest.json.sig assets are present with an invalid signature).
+                var sigStatusSuffix = ""
+                if (PINNED_RELEASE_PUBKEY_BASE64.isNotBlank()) {
+                    val assets = obj["assets"] as? JsonArray
+                    val manifestUrl = findAssetUrl(assets, "manifest.json")
+                    val sigUrl = findAssetUrl(assets, "manifest.json.sig")
+                    if (manifestUrl != null && sigUrl != null) {
+                        val manifestBytes = fetchHttpsTextCapped(manifestUrl, 256 * 1024, 8, "*/*")
+                            .toByteArray(StandardCharsets.UTF_8)
+                        val sigB64 = fetchHttpsTextCapped(sigUrl, 4096, 8, "*/*").trim()
+                        if (!Ed25519Verifier.verifyBase64(manifestBytes, sigB64, PINNED_RELEASE_PUBKEY_BASE64)) {
+                            throw SecurityException("Подпись Ed25519 манифеста релиза недействительна")
+                        }
+                        sigStatusSuffix = " (подпись OK)"
+                    }
                 }
-                tag to safeUrl
+                Triple(if (isPrerelease) "" else tag, safeUrl, sigStatusSuffix)
             }
-            result.onSuccess { (tag, url) ->
-                val newer = tag.isNotEmpty() && isNewerSemver(tag, "6.2.0")
+            result.onSuccess { (tag, url, sigNote) ->
+                val newer = tag.isNotEmpty() && isNewerSemver(tag, APP_VERSION)
                 _state.update {
                     it.copy(
                         updateChecking = false,
                         updateAvailableTag = if (newer) tag else null,
                         latestReleaseUrl = url,
-                        updateStatus = if (newer) "Доступна $tag" else "Обновлений нет",
+                        updateStatus = if (newer) "Доступна $tag$sigNote" else "Обновлений нет",
                     )
                 }
-                pushLog("core", LogLevel.INFO, if (newer) "Найдено обновление: $tag" else "Установлена актуальная версия v6.2.0")
+                pushLog("core", LogLevel.INFO, if (newer) "Найдено обновление: $tag$sigNote" else "Установлена актуальная версия v$APP_VERSION")
             }.onFailure { err ->
                 _state.update {
                     it.copy(
@@ -729,32 +861,56 @@ class CitrusCoreEngine : Closeable {
         }
     }
 
-    fun openLatestRelease() {
-        val url = _state.value.latestReleaseUrl
-            ?.takeIf { it.startsWith("https://github.com/TheFunder/ASTAT/", ignoreCase = true) }
-            ?: "https://github.com/TheFunder/ASTAT/releases/latest"
-        runQuietly {
-            if (Desktop.isDesktopSupported()) {
-                Desktop.getDesktop().browse(URI.create(url))
+    private fun findAssetUrl(assets: JsonArray?, fileName: String): String? {
+        if (assets == null) return null
+        for (el in assets) {
+            val o = el as? JsonObject ?: continue
+            val name = (o["name"] as? JsonPrimitive)?.contentOrNull ?: continue
+            if (!name.equals(fileName, ignoreCase = false)) continue
+            val dl = (o["browser_download_url"] as? JsonPrimitive)?.contentOrNull?.trim() ?: continue
+            if (assetUrlRegex.matches(dl)) return dl
+        }
+        return null
+    }
+
+    private fun fetchHttpsTextCapped(url: String, maxBytes: Int, timeoutSec: Long, accept: String): String {
+        val req = HttpRequest.newBuilder(URI.create(url))
+            .timeout(Duration.ofSeconds(timeoutSec))
+            .header("User-Agent", "ASTAT/$APP_VERSION (Windows)")
+            .header("Accept", accept)
+            .GET()
+            .build()
+        val resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream())
+        val status = resp.statusCode()
+        return resp.body().use { stream ->
+            if (status !in 200..299) error("HTTP $status")
+            val out = ByteArrayOutputStream(minOf(8192, maxBytes))
+            val buf = ByteArray(4096)
+            var total = 0
+            while (true) {
+                val n = stream.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) error("Ответ слишком большой")
+                out.write(buf, 0, n)
             }
+            out.toString(StandardCharsets.UTF_8)
         }
     }
 
-    private fun isNewerSemver(candidateRaw: String, currentRaw: String): Boolean {
-        fun parts(s: String): List<Int> = s.trim()
-            .removePrefix("v").removePrefix("V")
-            .substringBefore('-').substringBefore('+')
-            .split('.')
-            .mapNotNull { it.toIntOrNull() }
-        val a = parts(candidateRaw)
-        val b = parts(currentRaw)
-        val len = max(a.size, b.size)
-        for (i in 0 until len) {
-            val av = a.getOrElse(i) { 0 }
-            val bv = b.getOrElse(i) { 0 }
-            if (av != bv) return av > bv
+    fun openLatestRelease() {
+        val url = _state.value.latestReleaseUrl
+            ?.takeIf { releaseUrlRegex.matches(it) }
+            ?: DEFAULT_RELEASE_URL
+        // Launch via explorer.exe so an elevated ASTAT.exe does not spawn an Administrator browser (M-11).
+        runQuietly {
+            val sysRoot = System.getenv("SystemRoot")?.takeIf { it.isNotBlank() } ?: "C:\\Windows"
+            val explorer = Paths.get(sysRoot, "explorer.exe").toString()
+            ProcessBuilder(explorer, url)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
         }
-        return false
     }
 
     fun deleteNode(id: String) {
@@ -930,12 +1086,15 @@ class CitrusCoreEngine : Closeable {
     }
 
     private fun stopZapretInternal() {
-        val hadProc = zapretProcess != null
+        val pid = zapretProcess?.pid()
         zapretProcess?.let { p ->
             terminateProcessTree(p, 800L)
         }
         zapretProcess = null
-        WindowsSystemBridge.cleanupZapretAndWinDivert(killAllWinws = hadProc || _state.value.zapretEnabled)
+        if (pid != null) {
+            WindowsSystemBridge.untrackZapretPid(pid)
+        }
+        WindowsSystemBridge.cleanupZapretAndWinDivert(killAllWinws = false)
     }
 
     private fun terminateProcessTree(proc: Process, waitMs: Long) {
@@ -959,7 +1118,7 @@ class CitrusCoreEngine : Closeable {
     fun copyNodeUri(nodeId: String) {
         val node = _state.value.nodes.firstOrNull { it.id == nodeId } ?: return
         val text = node.rawUri ?: "${node.protocolKind}://${node.endpoint}"
-        if (WindowsSystemBridge.copyToClipboard(text)) {
+        if (WindowsSystemBridge.copyToClipboard(text, sensitive = true)) {
             _state.update { it.copy(uriCopiedId = nodeId) }
         }
     }
@@ -967,7 +1126,7 @@ class CitrusCoreEngine : Closeable {
     fun copyDiagnosticsReport() {
         val s = _state.value
         val report = buildString {
-            appendLine("ASTAT v6.2.0 Core Diagnostic Report")
+            appendLine("ASTAT v$APP_VERSION Core Diagnostic Report")
             appendLine("Status=${s.status} Mode=${s.connectionMode} Routing=${s.routingMode}")
             appendLine("Elevated=${s.isElevated} CoreAvailable=${s.coreAvailable} Nodes=${s.nodes.size} Subs=${s.subscriptions.size}")
             appendLine("DNS=${s.dnsPreset} FakeIP=${s.fakeIpEnabled} TunStack=${s.tunStack} AdBlock=${s.adblockEnabled} KillSwitch=${s.killSwitchEnabled}")
@@ -1066,7 +1225,7 @@ class CitrusCoreEngine : Closeable {
 
     private fun measureCitrusDelay(proxyName: String): Int? = runCatching {
         val enc = URLEncoder.encode(proxyName, StandardCharsets.UTF_8).replace("+", "%20")
-        val body = controllerGet("/proxies/$enc/delay?timeout=4000&url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204") ?: return null
+        val body = controllerGet("/proxies/$enc/delay?timeout=4000&url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204", timeoutMs = 4500L) ?: return null
         val obj = SubscriptionParser.json.parseToJsonElement(body).jsonObject
         (obj["delay"] as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }
     }.getOrNull()
@@ -1091,9 +1250,9 @@ class CitrusCoreEngine : Closeable {
         httpClient.send(req, HttpResponse.BodyHandlers.discarding()).statusCode() in 200..299
     }.getOrDefault(false)
 
-    private fun controllerGet(path: String): String? = runCatching {
+    private fun controllerGet(path: String, timeoutMs: Long = 1200L): String? = runCatching {
         val req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$activeControllerPort$path"))
-            .timeout(Duration.ofMillis(1200))
+            .timeout(Duration.ofMillis(timeoutMs))
             .header("Authorization", "Bearer $controllerSecret")
             .GET()
             .build()
@@ -1143,6 +1302,9 @@ class CitrusCoreEngine : Closeable {
             WindowsSystemBridge.emergencySyncDisableTun(activeControllerPort, controllerSecret)
             terminateProcessTree(proc, 1200L)
         }
+        WindowsSystemBridge.findCoreDir()?.let { coreDir ->
+            WindowsSystemBridge.cleanupOrphanCitrusProcesses(coreDir)
+        }
         WindowsSystemBridge.restoreSystemProxy()
         WindowsSystemBridge.removeRuntimeConfig()
         VkTurnBridgeManager.stop()
@@ -1179,6 +1341,7 @@ class CitrusCoreEngine : Closeable {
             killSwitchEnabled = s.killSwitchEnabled,
             adblockEnabled = s.adblockEnabled,
             rejectInsecureTls = s.rejectInsecureTls,
+            allowInsecureHttpSubscriptions = s.allowInsecureHttpSubscriptions,
             fingerprint = s.fingerprint.name,
             autoConnectOnStart = s.autoConnectOnStart,
             autoFastestEnabled = s.autoFastestEnabled,

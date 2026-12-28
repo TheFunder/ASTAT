@@ -5,7 +5,16 @@ if exist "build\compose\binaries\main\app\ASTAT\ASTAT.exe" (
     start "" "build\compose\binaries\main\app\ASTAT\ASTAT.exe"
     exit /b 0
 )
-set "JAVA_HOME=C:\Users\vladi\AppData\Local\Android\jdk-17"
-set "PATH=%JAVA_HOME%\bin;%PATH%"
-set "GRADLE_BIN=C:\Users\vladi\.gradle\wrapper\dists\gradle-9.3.1-all\9ot9r568e8zfvvd4mn8rbu1j0\gradle-9.3.1\bin\gradle.bat"
-call "%GRADLE_BIN%" run --no-daemon %*
+if defined JAVA_HOME (
+    set "PATH=%JAVA_HOME%\bin;%PATH%"
+)
+if exist "gradlew.bat" (
+    call "gradlew.bat" run --no-daemon %*
+    exit /b %ERRORLEVEL%
+)
+where gradle >nul 2>&1
+if errorlevel 1 (
+    echo [ASTAT] gradle not found on PATH and gradlew.bat is missing. Set JAVA_HOME and install Gradle.
+    exit /b 1
+)
+call gradle run --no-daemon %*

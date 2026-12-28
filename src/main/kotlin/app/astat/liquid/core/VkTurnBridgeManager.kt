@@ -65,6 +65,17 @@ object VkTurnBridgeManager {
         stop()
         val exe = findBinary(coreDir)
             ?: error("Не найден core/vkturn-client.exe для режима ${node.protocolLabel}")
+        AssetIntegrity.verifyFile("core/vkturn-client.exe", exe)
+        val brokerUrl = node.turnBrokerUrl?.trim().orEmpty()
+        if (brokerUrl.isNotEmpty()) {
+            require(SubscriptionParser.isValidBrokerUrl(brokerUrl)) {
+                "Недопустимый URL TURN-брокера"
+            }
+            val brokerHost = java.net.URI.create(brokerUrl).host
+                ?: error("Недопустимый хост TURN-брокера")
+            // Fail-closed DNS SSRF check right before launching vkturn-client.exe
+            SubscriptionParser.validateResolvedHostNotSsrf(brokerHost)
+        }
         val source = (node.turnSource ?: "wb").lowercase()
         val peer = "${node.server}:${node.port}"
         val streams = (node.turnStreams ?: 4).coerceIn(1, 8)
@@ -96,9 +107,14 @@ object VkTurnBridgeManager {
             .redirectErrorStream(false)
 
         val proc = pb.start()
-        proc.outputStream.use { os ->
-            os.write(payload.toByteArray(StandardCharsets.UTF_8))
-            os.flush()
+        try {
+            proc.outputStream.use { os ->
+                os.write(payload.toByteArray(StandardCharsets.UTF_8))
+                os.flush()
+            }
+        } catch (t: Throwable) {
+            runCatching { proc.destroyForcibly() }
+            throw t
         }
         process = proc
         localPort = listenPort

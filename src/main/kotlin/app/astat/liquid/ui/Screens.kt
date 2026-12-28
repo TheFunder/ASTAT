@@ -1078,7 +1078,21 @@ private fun SubscriptionTile(
                     MiniTag("${sub.nodeCount} узл.", LiquidPalette.TextSecondary)
                 }
                 Spacer(Modifier.height(2.dp))
-                BasicText("${sub.urlHint} · ${sub.updatedLabel}", maxLines = 1, overflow = TextOverflow.Ellipsis, style = TextStyle(fontFamily = LiquidFonts.Mono, fontSize = 9.5.sp, color = LiquidPalette.TextMuted))
+                val subMeta = if (!sub.lastError.isNullOrBlank()) {
+                    "Ошибка: ${sub.lastError} (кэш)"
+                } else {
+                    "${sub.urlHint} · ${sub.updatedLabel}"
+                }
+                BasicText(
+                    subMeta,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = TextStyle(
+                        fontFamily = LiquidFonts.Mono,
+                        fontSize = 9.5.sp,
+                        color = if (!sub.lastError.isNullOrBlank()) LiquidPalette.AccentWarn else LiquidPalette.TextMuted,
+                    ),
+                )
             }
             Spacer(Modifier.width(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1424,6 +1438,7 @@ fun SettingsTabContent(
     onToggleKillSwitch: () -> Unit,
     onToggleAdblock: () -> Unit,
     onToggleRejectInsecure: () -> Unit,
+    onToggleAllowInsecureHttp: () -> Unit,
     onToggleAutoConnect: () -> Unit,
     onToggleAutoStart: () -> Unit,
     onToggleAutoFastest: () -> Unit,
@@ -1495,6 +1510,7 @@ fun SettingsTabContent(
                     )
                 }
                 SettingSwitchRow("Fake-IP", "Быстрый резолвинг внутри туннеля", vpn.fakeIpEnabled, onToggleFakeIp)
+                SettingSwitchRow("HTTP-подписки", "Небезопасный режим (только по доверию)", vpn.allowInsecureHttpSubscriptions, onToggleAllowInsecureHttp)
             } else {
                 SettingSwitchRow("Автоподключение при старте", "Поднимать выбранный узел сразу", vpn.autoConnectOnStart, onToggleAutoConnect)
                 SettingSwitchRow("Запускать с Windows", "Тихий старт в системном трее", vpn.autoStartWindows, onToggleAutoStart)
@@ -1536,11 +1552,11 @@ fun SettingsTabContent(
                                         .background(Color.White.copy(alpha = 0.04f))
                                         .padding(horizontal = 10.dp, vertical = 7.dp),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
+                                    verticalAlignment = Alignment.Top,
                                 ) {
                                     BasicText(log.time, style = TextStyle(fontFamily = LiquidFonts.Mono, fontSize = 9.5.sp, color = LiquidPalette.TextMuted))
                                     MiniTag(log.level.name, if (log.level == LogLevel.WARN) LiquidPalette.AccentWarn else LiquidPalette.TextSecondary)
-                                    BasicText(log.message, maxLines = 1, overflow = TextOverflow.Ellipsis, style = TextStyle(fontFamily = LiquidFonts.Sans, fontSize = 11.sp, color = LiquidPalette.TextPrimary))
+                                    BasicText(log.message, maxLines = 4, overflow = TextOverflow.Ellipsis, style = TextStyle(fontFamily = LiquidFonts.Sans, fontSize = 11.sp, color = LiquidPalette.TextPrimary))
                                 }
                             }
                         }
@@ -1593,7 +1609,7 @@ fun SettingsTabContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    BasicText("ASTAT v6.1.0 · core", maxLines = 1, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = LiquidPalette.TextPrimary))
+                    BasicText("ASTAT v6.2.3 · core", maxLines = 1, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = LiquidPalette.TextPrimary))
                     BasicText(
                         vpn.updateStatus,
                         maxLines = 1,

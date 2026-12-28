@@ -57,6 +57,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -72,6 +73,7 @@ import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -109,7 +111,7 @@ import kotlin.random.Random
 @Composable
 fun LiquidVpnScreen(
     engine: CitrusCoreEngine,
-    shaders: ShaderLibrary,
+    shaders: ShaderLibrary?,
     showDiagnostics: Boolean,
     isMinimized: Boolean,
     isFocused: Boolean,
@@ -122,7 +124,7 @@ fun LiquidVpnScreen(
     draggableChrome: @Composable (content: @Composable () -> Unit) -> Unit,
     onFrameRendered: () -> Unit,
 ) {
-    val renderer = remember(shaders) { LiquidGlassRenderer(shaders) }
+    val renderer = remember(shaders) { shaders?.let { LiquidGlassRenderer(it) } }
     val switchRegistry = remember { GlassSwitchRegistry() }
     val vpn by engine.state.collectAsState()
     LaunchedEffect(isMinimized) {
@@ -130,7 +132,7 @@ fun LiquidVpnScreen(
     }
     DisposableEffect(renderer) {
         onDispose {
-            renderer.close()
+            renderer?.close()
         }
     }
 
@@ -217,15 +219,32 @@ fun LiquidVpnScreen(
     var lastDt by remember { mutableStateOf(1f / 60f) }
     var frameTick by remember { mutableLongStateOf(0L) }
     var initialized by remember { mutableStateOf(false) }
+    val lastInteractionNanos = remember { AtomicLong(System.nanoTime()) }
 
-    // Continuous vsync loop — automatically yields when minimized, drops to ~20 FPS when unfocused,
-    // and yields during active window border drag (<140ms) to prevent D3D12 stalls & idle GPU burn!
-    LaunchedEffect(isMinimized, isFocused) {
+    LaunchedEffect(vpn.activeTab, vpn.backdropPreset, vpn.backdropShape, vpn.isNodePickerOpen, vpn.status, showConnectedGreen) {
+        lastInteractionNanos.set(System.nanoTime())
+    }
+
+    // Adaptive vsync loop:
+    // - Full monitor refresh during pointer input, hover/press, tab/preset/drawer transitions, or Connecting.
+    // - Calm ~30 FPS breathing while focused and idle (>1.5s) — virtually identical visuals on 720p & 4K, 3-6x lower GPU burn.
+    // - ~15 FPS when unfocused, 0 FPS when minimized/hidden in tray.
+    LaunchedEffect(isMinimized, isFocused, shaders) {
         if (isMinimized) return@LaunchedEffect
         var lastNanos = 0L
         while (true) {
-            if (!isFocused) {
-                delay(50L)
+            val nowWall = System.nanoTime()
+            val activelyAnimating =
+                orbHovered ||
+                orbPressed ||
+                vpn.isNodePickerOpen ||
+                vpn.status == VpnStatus.Connecting ||
+                showConnectedGreen ||
+                (nowWall - lastInteractionNanos.get()) < 1_500_000_000L
+            when {
+                !isFocused -> delay(60L)
+                shaders == null -> delay(33L)
+                !activelyAnimating -> delay(28L)
             }
             withFrameNanos { now ->
                 val dt = if (lastNanos == 0L) 1f / 60f else ((now - lastNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
@@ -250,9 +269,16 @@ fun LiquidVpnScreen(
                 val pos = event.changes.firstOrNull()?.position ?: return@onPointerEvent
                 rawPointer = pos
                 pointerInside = true
+                lastInteractionNanos.set(System.nanoTime())
             }
-            .onPointerEvent(PointerEventType.Enter) { pointerInside = true }
-            .onPointerEvent(PointerEventType.Exit) { pointerInside = false },
+            .onPointerEvent(PointerEventType.Enter) {
+                pointerInside = true
+                lastInteractionNanos.set(System.nanoTime())
+            }
+            .onPointerEvent(PointerEventType.Exit) {
+                pointerInside = false
+                lastInteractionNanos.set(System.nanoTime())
+            },
     ) {
         val widthPx = with(density) { maxWidth.toPx() }
         val heightPx = with(density) { maxHeight.toPx() }
@@ -476,13 +502,76 @@ fun LiquidVpnScreen(
         Canvas(modifier = Modifier.fillMaxSize()) {
             @Suppress("UNUSED_EXPRESSION")
             frameTick
+            val activeRenderer = renderer
             val (swTracks, swThumbs) = switchRegistry.snapshot(maxCount = 6)
-            renderer.render(
-                drawScope = this,
-                frame = frame.copy(switchTracks = swTracks, switchThumbs = swThumbs),
-                connected = vpn.status == VpnStatus.Connected,
-                connecting = vpn.status == VpnStatus.Connecting,
-            )
+            if (activeRenderer != null) {
+                activeRenderer.render(
+                    drawScope = this,
+                    frame = frame.copy(switchTracks = swTracks, switchThumbs = swThumbs),
+                    connected = vpn.status == VpnStatus.Connected,
+                    connecting = vpn.status == VpnStatus.Connecting,
+                )
+            } else {
+                // Sleek obsidian placeholder matching exact bento geometry during shader warmup
+                val baseCol = Color(0xFF000000.toInt() or vpn.backdropPreset.baseHex)
+                val primaryCol = Color(0xFF000000.toInt() or vpn.backdropPreset.primaryHex)
+                val cardFill = Color(0xFF0E1420).copy(alpha = 0.72f)
+                val cardBorder = Color.White.copy(alpha = 0.085f)
+                val borderStroke = Stroke(width = (1f * scale).coerceAtLeast(1f))
+
+                drawRect(baseCol)
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(primaryCol.copy(alpha = 0.22f), Color.Transparent),
+                        center = Offset(size.width * 0.64f, size.height * 0.42f),
+                        radius = size.maxDimension * 0.58f,
+                    ),
+                )
+
+                fun drawPlaceholderCard(rect: GlassRect) {
+                    if (rect.width <= 4f || rect.height <= 4f) return
+                    val cr = CornerRadius(rect.radius, rect.radius)
+                    val tl = Offset(rect.left, rect.top)
+                    val sz = Size(rect.width, rect.height)
+                    drawRoundRect(color = cardFill, topLeft = tl, size = sz, cornerRadius = cr)
+                    drawRoundRect(color = cardBorder, topLeft = tl, size = sz, cornerRadius = cr, style = borderStroke)
+                }
+
+                drawPlaceholderCard(navRailRect)
+                drawPlaceholderCard(card0)
+                drawPlaceholderCard(card1)
+                drawPlaceholderCard(card2)
+                drawPlaceholderCard(nodePillRect)
+
+                if (orbRect.width > 12f) {
+                    val orbCenter = Offset(orbRect.cx, orbRect.cy)
+                    val orbR = orbRect.halfW.coerceAtMost(orbRect.halfH)
+                    val accentRing = if (vpn.status == VpnStatus.Connected) Color(0xFF3FD6A8) else primaryCol
+                    drawCircle(color = Color(0xFF121926).copy(alpha = 0.85f), radius = orbR, center = orbCenter)
+                    drawCircle(
+                        color = accentRing.copy(alpha = if (vpn.status == VpnStatus.Connected) 0.42f else 0.16f),
+                        radius = orbR,
+                        center = orbCenter,
+                        style = Stroke(width = (1.5f * scale).coerceAtLeast(1f)),
+                    )
+                }
+
+                swTracks.forEach { tr ->
+                    if (tr.width > 4f && tr.height > 4f) {
+                        val cr = CornerRadius(tr.height * 0.5f, tr.height * 0.5f)
+                        val tl = Offset(tr.left, tr.top)
+                        val sz = Size(tr.width, tr.height)
+                        drawRoundRect(Color.White.copy(alpha = 0.05f), tl, sz, cr)
+                        drawRoundRect(Color.White.copy(alpha = 0.10f), tl, sz, cr, style = borderStroke)
+                    }
+                }
+                swThumbs.forEach { th ->
+                    if (th.width > 4f && th.height > 4f) {
+                        val cr = CornerRadius(th.height * 0.5f, th.height * 0.5f)
+                        drawRoundRect(Color.White.copy(alpha = 0.14f), Offset(th.left, th.top), Size(th.width, th.height), cr)
+                    }
+                }
+            }
             onFrameRendered()
         }
 
@@ -765,6 +854,7 @@ fun LiquidVpnScreen(
                 onToggleKillSwitch = { engine.toggleSetting({ it.copy(killSwitchEnabled = !it.killSwitchEnabled) }, requiresRestart = true) },
                 onToggleAdblock = { engine.toggleSetting({ it.copy(adblockEnabled = !it.adblockEnabled) }, requiresRestart = true) },
                 onToggleRejectInsecure = { engine.toggleSetting({ it.copy(rejectInsecureTls = !it.rejectInsecureTls) }, requiresRestart = true) },
+                onToggleAllowInsecureHttp = { engine.toggleSetting({ it.copy(allowInsecureHttpSubscriptions = !it.allowInsecureHttpSubscriptions) }) },
                 onToggleAutoConnect = { engine.toggleSetting({ it.copy(autoConnectOnStart = !it.autoConnectOnStart) }) },
                 onToggleAutoStart = { engine.toggleSetting({ it.copy(autoStartWindows = !it.autoStartWindows) }) },
                 onToggleAutoFastest = { engine.toggleSetting({ it.copy(autoFastestEnabled = !it.autoFastestEnabled) }, requiresRestart = true) },
@@ -971,11 +1061,20 @@ private fun HomeTabContent(
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onToggleNodePicker)
             .padding(horizontal = 15.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
             CountryFlagBadge(node.countryCode, widthDp = 22.dp, heightDp = 15.dp)
-            BasicText(node.city, maxLines = 1, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.Medium, fontSize = 12.2.sp, color = LiquidPalette.TextPrimary))
+            BasicText(
+                node.city,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.Medium, fontSize = 12.2.sp, color = LiquidPalette.TextPrimary),
+            )
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             BasicText("${vpn.currentPingMs} мс", style = TextStyle(fontFamily = LiquidFonts.Mono, fontWeight = FontWeight.Medium, fontSize = 11.sp, color = LiquidPalette.TextSecondary))

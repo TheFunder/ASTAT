@@ -74,9 +74,13 @@ class LiquidGlassRenderer(
                 cachedSubFont?.close()
 
                 // Lighter, crisper blur kernels so thick fluted glass shows sharp stepped refraction!
-                cachedSoftBlur = ImageFilter.makeBlur(3.2f * s, 3.2f * s, FilterTileMode.CLAMP)
-                cachedDeepBlur = ImageFilter.makeBlur(9.5f * s, 9.5f * s, FilterTileMode.CLAMP)
-                cachedFastBlur = ImageFilter.makeBlur(2.6f * s, 2.6f * s, FilterTileMode.CLAMP)
+                // Cap sigma on ultra-high-DPI 4K monitors to avoid bloated Gaussian tap counts with near-zero visual delta.
+                val softSigma = (3.2f * s).coerceAtMost(5.2f)
+                val deepSigma = (9.5f * s).coerceAtMost(14.0f)
+                val fastSigma = (2.6f * s).coerceAtMost(4.2f)
+                cachedSoftBlur = ImageFilter.makeBlur(softSigma, softSigma, FilterTileMode.CLAMP)
+                cachedDeepBlur = ImageFilter.makeBlur(deepSigma, deepSigma, FilterTileMode.CLAMP)
+                cachedFastBlur = ImageFilter.makeBlur(fastSigma, fastSigma, FilterTileMode.CLAMP)
 
                 val hf = Font(brandTypeface, (68f * s).roundToInt().toFloat()).apply {
                     isSubpixel = true

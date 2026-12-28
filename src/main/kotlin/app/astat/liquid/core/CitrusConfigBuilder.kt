@@ -42,6 +42,7 @@ object CitrusConfigBuilder {
     private val ipv4CidrRegex = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/(\d{1,2})$""")
     private val ipv6CidrRegex = Regex("""^[0-9a-fA-F:]+/(\d{1,3})$""")
     private val processNameRegex = Regex("""^[A-Za-z0-9._()\-]{1,128}$""")
+    private val alpnRegex = Regex("""^[A-Za-z0-9.\-_/]{1,32}$""")
 
     private val reservedNames = setOf(
         "proxy", "auto", "direct", "reject", "reject-drop", "pass", "compatible", "global",
@@ -56,6 +57,9 @@ object CitrusConfigBuilder {
         "obfs-min-packet-size", "obfs-max-packet-size", "auth-str", "hop-interval",
         "congestion-controller", "udp-relay-mode", "reduce-rtt", "disable-sni",
         "heartbeat-interval", "request-timeout", "max-udp-relay-packet-size", "fast-open",
+        "disable-mtu-discovery", "udp-mtu", "bbr-profile", "cwnd",
+        "initial-stream-receive-window", "max-stream-receive-window",
+        "initial-connection-receive-window", "max-connection-receive-window",
         "ip", "ipv6", "private-key", "public-key", "pre-shared-key", "reserved", "mtu",
         "peers", "remote-dns-resolve", "dns", "username", "idle-session-check-interval",
         "idle-session-timeout", "min-idle-session", "udp-over-tcp", "udp-over-tcp-version",
@@ -141,6 +145,8 @@ object CitrusConfigBuilder {
             "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
             "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
             "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
+            "IP-CIDR6,::1/128,DIRECT,no-resolve",
+            "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
             "IP-CIDR6,::/0,REJECT,no-resolve",
         )
 
@@ -222,6 +228,7 @@ object CitrusConfigBuilder {
             DnsPreset.YandexDoh -> listOf(YANDEX_DOH, "https://1.1.1.1/dns-query")
         }
 
+        val isAetheria = selected.protocolKind == "hysteria2" && selected.obfsKind.equals("webrtc", ignoreCase = true)
         val tunEnable = state.connectionMode == ConnectionMode.VpnTun
         val tunStack = when (state.tunStack) {
             TunStack.System -> "system"
@@ -295,17 +302,20 @@ object CitrusConfigBuilder {
                 put("fake-ip-range", JsonPrimitive("198.18.0.1/16"))
                 put("fake-ip-filter-mode", JsonPrimitive("blacklist"))
                 put("fake-ip-filter", buildJsonArray {
-                    listOf("*.lan", "*.local", "localhost.ptlogin2.qq.com", "+.msftconnecttest.com", "+.msftncsi.com", "time.*.com", "ntp.*.com")
+                    listOf("*.lan", "*.local", "+.home.arpa", "localhost.ptlogin2.qq.com", "+.msftconnecttest.com", "+.msftncsi.com", "time.*.com", "ntp.*.com")
                         .forEach { add(JsonPrimitive(it)) }
                 })
                 put("proxy-server-nameserver", buildJsonArray {
                     add(JsonPrimitive("https://1.1.1.1/dns-query"))
                     add(JsonPrimitive("https://9.9.9.9/dns-query"))
                     add(JsonPrimitive("tls://1.1.1.1:853"))
+                    add(JsonPrimitive("1.1.1.1"))
+                    add(JsonPrimitive("9.9.9.9"))
                 })
                 put("default-nameserver", buildJsonArray {
+                    add(JsonPrimitive("1.1.1.1"))
+                    add(JsonPrimitive("9.9.9.9"))
                     add(JsonPrimitive("https://1.1.1.1/dns-query"))
-                    add(JsonPrimitive("https://9.9.9.9/dns-query"))
                 })
                 put("nameserver", JsonArray(dnsServers.map(::JsonPrimitive)))
                 put("nameserver-policy", buildJsonObject {
@@ -320,8 +330,12 @@ object CitrusConfigBuilder {
                 put("enable", JsonPrimitive(tunEnable))
                 put("device", JsonPrimitive("ASTAT"))
                 put("stack", JsonPrimitive(tunStack))
-                put("mtu", JsonPrimitive(if (selected.protocolKind == "vkturn") (selected.turnMtu ?: 1280) else 1500))
-                put("gso", JsonPrimitive(true))
+                put("mtu", JsonPrimitive(when {
+                    selected.protocolKind == "vkturn" -> selected.turnMtu ?: 1280
+                    isAetheria -> 1280
+                    else -> 1500
+                }))
+                put("gso", JsonPrimitive(!isAetheria))
                 put("gso-max-size", JsonPrimitive(65536))
                 put("inet6-address", buildJsonArray { add(JsonPrimitive("fdfe:dcba:9876::1/126")) })
                 put("auto-route", JsonPrimitive(true))
@@ -435,20 +449,52 @@ object CitrusConfigBuilder {
             if (rejectInsecure && (lk == "skip-cert-verify" || lk == "insecure")) return@forEach
             if (lk in objectKeys && v !is JsonObject) return@forEach
             if (lk == "alpn") {
-                when (v) {
-                    is JsonArray -> if (v.isNotEmpty()) out[lk] = v
-                    is JsonPrimitive -> if (v.isString && v.content.isNotBlank()) out[lk] = JsonArray(listOf(JsonPrimitive(v.content)))
-                    else -> {}
+                val safeAlpn = when (v) {
+                    is JsonArray -> v.take(8).mapNotNull { el ->
+                        val s = (el as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return@mapNotNull null
+                        if (s.any { it.code < 0x20 || it.code == 0x7F }) null
+                        else s.takeIf { alpnRegex.matches(it) }?.let(::JsonPrimitive)
+                    }
+                    is JsonPrimitive -> if (v.isString) {
+                        val s = v.content
+                        if (s.none { it.code < 0x20 || it.code == 0x7F } && alpnRegex.matches(s)) {
+                            listOf(JsonPrimitive(s))
+                        } else emptyList()
+                    } else emptyList()
+                    else -> emptyList()
                 }
+                if (safeAlpn.isNotEmpty()) out[lk] = JsonArray(safeAlpn)
                 return@forEach
             }
             if (lk in arrayKeys && v !is JsonArray) return@forEach
             if (lk in allowedRawKeys) {
-                if (lk == "port") {
-                    val p = (v as? JsonPrimitive)?.intOrNull
-                    out[lk] = JsonPrimitive(if (p != null && p in 1..65535) p else node.port)
-                } else {
-                    sanitizeJsonElement(v, rejectInsecure, depth = 1)?.let { out[lk] = it }
+                when (lk) {
+                    "server" -> {
+                        val srv = (v as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+                        out[lk] = JsonPrimitive(if (SubscriptionParser.isValidServerHost(srv)) srv else node.server)
+                    }
+                    "port" -> {
+                        val p = (v as? JsonPrimitive)?.intOrNull
+                        out[lk] = JsonPrimitive(if (p != null && p in 1..65535) p else node.port)
+                    }
+                    "mtu" -> {
+                        val m = (v as? JsonPrimitive)?.intOrNull
+                        if (m != null && m in 576..9000) out[lk] = JsonPrimitive(m)
+                    }
+                    "udp-mtu" -> {
+                        val m = (v as? JsonPrimitive)?.intOrNull
+                        if (m != null && m in 576..1420) out[lk] = JsonPrimitive(m)
+                    }
+                    "cwnd" -> {
+                        val c = (v as? JsonPrimitive)?.intOrNull
+                        if (c != null && c in 1..65536) out[lk] = JsonPrimitive(c)
+                    }
+                    "initial-stream-receive-window", "max-stream-receive-window",
+                    "initial-connection-receive-window", "max-connection-receive-window" -> {
+                        val w = (v as? JsonPrimitive)?.content?.toLongOrNull()
+                        if (w != null && w > 0L) out[lk] = JsonPrimitive(w)
+                    }
+                    else -> sanitizeJsonElement(v, rejectInsecure, depth = 1)?.let { out[lk] = it }
                 }
             }
         }
@@ -492,9 +538,32 @@ object CitrusConfigBuilder {
                 val map = repaired.toMutableMap()
                 map["name"] = JsonPrimitive(sanitizeControlChars(uniqueName, 128))
                 if ("udp" !in map) map["udp"] = JsonPrimitive(true)
+                val rawType = (map["type"] as? JsonPrimitive)?.content?.lowercase(Locale.ROOT).orEmpty()
+                if (node.protocolKind == "vkturn" || rawType == "vkturn") {
+                    // Always pin vkturn sidecar traffic strictly to loopback listener (M-10)
+                    val localPort = (vkTurnLocalPort ?: node.port).coerceIn(1, 65535)
+                    map["type"] = JsonPrimitive("wireguard")
+                    map["server"] = JsonPrimitive("127.0.0.1")
+                    map["port"] = JsonPrimitive(localPort)
+                    map["remote-dns-resolve"] = JsonPrimitive(true)
+                } else {
+                    val srv = (map["server"] as? JsonPrimitive)?.content?.trim().orEmpty()
+                    if (!SubscriptionParser.isValidServerHost(srv)) {
+                        map["server"] = JsonPrimitive(node.server)
+                    }
+                    val p = (map["port"] as? JsonPrimitive)?.intOrNull
+                    if (p == null || p !in 1..65535) {
+                        map["port"] = JsonPrimitive(node.port)
+                    }
+                }
                 val pType = (map["type"] as? JsonPrimitive)?.content.orEmpty()
                 if (pType in setOf("vless", "trojan", "anytls") && "client-fingerprint" !in map) {
                     map["client-fingerprint"] = JsonPrimitive(defaultFp)
+                }
+                val isRawAetheria = (map["obfs"] as? JsonPrimitive)?.content?.equals("webrtc", ignoreCase = true) == true
+                if (isRawAetheria) {
+                    if ("disable-mtu-discovery" !in map) map["disable-mtu-discovery"] = JsonPrimitive(true)
+                    if ("udp-mtu" !in map) map["udp-mtu"] = JsonPrimitive(1120)
                 }
                 return JsonObject(map)
             }
@@ -521,6 +590,10 @@ object CitrusConfigBuilder {
                     node.backupPorts?.takeIf { it.isNotBlank() }?.let { m["backup-ports"] = JsonPrimitive(it) }
                     node.obfsMinPacketSize?.let { m["obfs-min-packet-size"] = JsonPrimitive(it) }
                     node.obfsMaxPacketSize?.let { m["obfs-max-packet-size"] = JsonPrimitive(it) }
+                    if (kind.equals("webrtc", ignoreCase = true)) {
+                        m["disable-mtu-discovery"] = JsonPrimitive(true)
+                        m["udp-mtu"] = JsonPrimitive(1120)
+                    }
                 }
                 node.congestionController?.takeIf { it.isNotBlank() }?.let { m["congestion-controller"] = JsonPrimitive(it) }
                 node.sni.takeIf { it.isNotBlank() && it != "—" }?.let { m["sni"] = JsonPrimitive(it) }
@@ -670,26 +743,40 @@ object CitrusConfigBuilder {
         val kindStr = when (rule.kind) {
             RuleKind.DomainSuffix -> if (domainRegex.matches(v)) "DOMAIN-SUFFIX" else return null
             RuleKind.Domain -> if (domainRegex.matches(v)) "DOMAIN" else return null
-            RuleKind.IpCidr -> if (isValidIpCidr(v)) "IP-CIDR" else return null
+            RuleKind.IpCidr -> if (isValidIpCidr(v)) {
+                if (v.contains(':')) "IP-CIDR6" else "IP-CIDR"
+            } else return null
             RuleKind.ProcessName -> if (!v.contains("..") && processNameRegex.matches(v)) "PROCESS-NAME" else return null
         }
         val extra = if (rule.kind == RuleKind.IpCidr) ",no-resolve" else ""
         return "$kindStr,$v,${rule.action.label}$extra"
     }
 
-    private val uriRegex = Regex("""(vless|hysteria2|hy2|aetheria|vkturn|turn|trojan|ss|tuic|wireguard|wg|anytls)://\S+""", RegexOption.IGNORE_CASE)
+    private val uriRegex = Regex("""(vless|vmess|hysteria2|hysteria|hy2|aetheria|vkturn|turn|trojan|ssr|ss|ssconf|tuic|wireguard|wg|anytls|socks5|socks4|socks|warp)://\S+""", RegexOption.IGNORE_CASE)
+    private val httpUrlWithPathOrCredsRegex = Regex("""(https?)://(?:[^\s/@]+@)?([A-Za-z0-9.\-:\[\]]+)(/[^\s"'<>&#)]*|\?[^\s"'<>&#)]+)""", RegexOption.IGNORE_CASE)
     private val vkCallRegex = Regex("""https?://(?:www\.|m\.)?vk\.(?:com|ru)/call/join/[^\s"'<>&#)]+""", RegexOption.IGNORE_CASE)
-    private val brokerUrlKvRegex = Regex("""(?i)\b(broker(?:[-_]url)?)=https?%3A%2F%2F[^\s&,;"')]+|\b(broker(?:[-_]url)?)=https?://[^\s&,;"')]+""")
+    private val brokerUrlKvRegex = Regex("""(?i)\b(broker(?:[-_]?url)?)(?:\\?"?\s*[:=]\s*\\?"?)(?:https?%3A%2F%2F|https?://)[^\s&,;"')\\]+""")
     private val uuidRegex = Regex("""\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b""")
-    private val secretKvRegex = Regex("""(password|obfs-password|public-key|private-key|short-id|secret|token|bearer|vk-link|vk_link|wg_pub|wg-key|broker_key|broker-key|broker_token|broker-token|refresh_token|refresh-token)=[^\s&,;"')]+""", RegexOption.IGNORE_CASE)
-    private val bearerRegex = Regex("""Bearer\s+[A-Za-z0-9._\-]+""", RegexOption.IGNORE_CASE)
+    private val hyphenlessUuidRegex = Regex("""(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])""")
+    private val secretKeyAlt = """password|obfs[-_]?password|public[-_]?key|private[-_]?key|pre[-_]?shared[-_]?key|short[-_]?id|auth[-_]?str|psk|pinsha256|client[-_]?secret|authorization|secret|token|bearer|uuid|vk[-_]?link|wg[-_]?pub|wg[-_]?key|broker[-_]?key|broker[-_]?token|refresh[-_]?token"""
+    private val secretYamlKeyAlt = """password|obfs[-_]?password|public[-_]?key|private[-_]?key|pre[-_]?shared[-_]?key|short[-_]?id|auth[-_]?str|psk|pinsha256|client[-_]?secret|secret|token|bearer|uuid|vk[-_]?link|wg[-_]?pub|wg[-_]?key|broker[-_]?key|broker[-_]?token|refresh[-_]?token"""
+    private val bearerRegex = Regex("""Bearer\s+[A-Za-z0-9._\-+/=]+""", RegexOption.IGNORE_CASE)
+    private val authHeaderValueRegex = Regex("""(?i)\b(authorization|proxy-authorization|set-cookie|cookie)\s*:(?!\s*(?:Bearer\s+)?\[REDACTED\])\s*[^,;\r\n}]+""")
+    private val secretKvRegex = Regex("""(?i)\b($secretKeyAlt)=(?!\[(?:UUID|REDACTED)\])[^\s&,;"')\\]+""")
+    private val secretJsonYamlRegex = Regex("""(?i)(?:\\?"|\b)($secretKeyAlt)(?:\\?")\s*:\s*(?:\\?")(?!\[(?:UUID|REDACTED)\])([^"\\\r\n]+)(?:\\?")""")
+    private val secretYamlUnquotedRegex = Regex("""(?i)(?<=^|[\s,{])($secretYamlKeyAlt)\s*:(?!\s*\[(?:UUID|REDACTED)\])\s*[^\s,}"'\\]+""")
 
     fun redactSensitive(input: String): String =
         input
             .replace(uriRegex) { "${it.groupValues[1]}://[REDACTED]" }
             .replace(vkCallRegex, "https://vk.com/call/join/[REDACTED]")
-            .replace(brokerUrlKvRegex) { "${it.groupValues[1].ifEmpty { it.groupValues[2] }}=[REDACTED]" }
+            .replace(brokerUrlKvRegex) { "${it.groupValues[1]}=[REDACTED]" }
+            .replace(httpUrlWithPathOrCredsRegex) { "${it.groupValues[1]}://${it.groupValues[2]}/[REDACTED]" }
             .replace(uuidRegex, "[UUID]")
-            .replace(secretKvRegex) { "${it.groupValues[1]}=[REDACTED]" }
             .replace(bearerRegex, "Bearer [REDACTED]")
+            .replace(authHeaderValueRegex) { "${it.groupValues[1]}: [REDACTED]" }
+            .replace(secretKvRegex) { "${it.groupValues[1]}=[REDACTED]" }
+            .replace(secretJsonYamlRegex) { "\"${it.groupValues[1]}\":\"[REDACTED]\"" }
+            .replace(secretYamlUnquotedRegex) { "${it.groupValues[1]}: [REDACTED]" }
+            .replace(hyphenlessUuidRegex, "[HEX32]")
 }

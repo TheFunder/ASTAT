@@ -230,6 +230,7 @@ data class Subscription(
     val expireLabel: String,
     val isUpdating: Boolean = false,
     val url: String = "",
+    val lastError: String? = null,
 )
 
 @Immutable
@@ -385,6 +386,7 @@ data class VpnUiState(
     val tunStack: TunStack = TunStack.Mixed,
     val killSwitchEnabled: Boolean = true,
     val adblockEnabled: Boolean = true,
+    val allowInsecureHttpSubscriptions: Boolean = false,
     val rejectInsecureTls: Boolean = true,
     val fingerprint: ClientFingerprint = ClientFingerprint.Chrome,
     val autoConnectOnStart: Boolean = false,
@@ -396,7 +398,7 @@ data class VpnUiState(
     val isElevated: Boolean = false,
     val coreAvailable: Boolean = false,
     val updateChecking: Boolean = false,
-    val updateStatus: String = "v6.2.0",
+    val updateStatus: String = "v6.2.3",
     val latestReleaseUrl: String? = null,
     val updateAvailableTag: String? = null,
 ) {

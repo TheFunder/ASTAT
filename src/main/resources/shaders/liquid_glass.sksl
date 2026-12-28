@@ -529,7 +529,7 @@ half4 main(float2 fragCoord) {
                 float innerR = abs(dOrb + 10.0 * s);
                 float iris = exp(-pow(innerR / (1.8 * s), 2.0));
                 float2 rel = fragCoord - uOrbRect.xy;
-                float ang = atan(rel.y, rel.x);
+                float ang = (length(rel) > 1e-4) ? atan(rel.y, rel.x) : 0.0;
                 float sweep = mix(1.0, 0.24 + 0.76 * pow(max(0.0, 0.5 + 0.5 * cos(ang - uTime * 1.25)), 2.5), uConnectingPulse);
                 float irisStrength = (0.09 + 0.22 * uConnectMix + 0.25 * uConnectingPulse + 0.06 * uOrbHover) * sweep;
                 col += mix(float3(0.88, 0.92, 0.98), accent, clamp(uConnectMix + uConnectingPulse, 0.0, 1.0)) * iris * irisStrength;

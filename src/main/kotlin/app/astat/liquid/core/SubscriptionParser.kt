@@ -59,6 +59,7 @@ data class PersistedAppData(
     val killSwitchEnabled: Boolean = true,
     val adblockEnabled: Boolean = true,
     val rejectInsecureTls: Boolean = true,
+    val allowInsecureHttpSubscriptions: Boolean = false,
     val fingerprint: String = "Chrome",
     val autoConnectOnStart: Boolean = false,
     val autoFastestEnabled: Boolean = true,
@@ -159,12 +160,19 @@ object SubscriptionParser {
         prettyPrint = true
     }
 
-    private const val MAX_SUBSCRIPTION_BYTES = 16 * 1024 * 1024
+    private const val MAX_SUBSCRIPTION_BYTES = 8 * 1024 * 1024
     private const val MAX_STATE_BYTES = 8L * 1024L * 1024L
     private const val MAX_REDIRECTS = 5
     private const val MAX_NODES = 2000
     private const val MAX_YAML_LINES = 50_000
+    private const val MAX_YAML_KEYS = 64
+    private const val MAX_YAML_LIST_ITEMS = 128
     private const val MAX_FLOW_DEPTH = 8
+    private const val MAX_URI_LINE_LEN = 8192
+    private const val MAX_QUERY_PARAMS = 64
+    private val base64AlphabetRegex = Regex("""^[A-Za-z0-9+/\-_=\s]+$""")
+    private val ipv4CanonicalRegex = Regex("""^(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})$""")
+    private val ipv4NonCanonicalRegex = Regex("""^(?:\d+|0x[0-9a-fA-F]+|0[0-7]+)(?:\.(?:\d+|0x[0-9a-fA-F]+|0[0-7]+)){0,3}$""")
 
     private val httpClient: HttpClient by lazy {
         HttpClient.newBuilder()
@@ -211,7 +219,32 @@ object SubscriptionParser {
         return s.all { it.isLetterOrDigit() || it in charArrayOf('.', '-', ':', '_') }
     }
 
-    private fun isDisallowedSsrfAddress(addr: InetAddress): Boolean {
+    private fun isNonCanonicalIpv4Literal(host: String): Boolean {
+        if (host.contains(':')) return false
+        if (!ipv4NonCanonicalRegex.matches(host)) return false
+        if (!ipv4CanonicalRegex.matches(host)) return true
+        val octets = host.split('.').map { it.toIntOrNull() ?: return true }
+        return octets.size != 4 || octets.any { it !in 0..255 }
+    }
+
+    private fun isDisallowedIpv4Bytes(b: ByteArray, offset: Int = 0): Boolean {
+        val a = b[offset].toInt() and 0xFF
+        val c = b[offset + 1].toInt() and 0xFF
+        val d = b[offset + 2].toInt() and 0xFF
+        // 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10 (CGNAT), 127.0.0.0/8, 169.254.0.0/16,
+        // 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15,
+        // 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4 (multicast), 240.0.0.0/4 (reserved)
+        if (a == 0 || a == 10 || a == 127 || a >= 224) return true
+        if (a == 100 && c in 64..127) return true
+        if (a == 169 && c == 254) return true
+        if (a == 172 && c in 16..31) return true
+        if (a == 192 && (c == 168 || (c == 0 && (d == 0 || d == 2)))) return true
+        if (a == 198 && (c in 18..19 || (c == 51 && d == 100))) return true
+        if (a == 203 && c == 0 && d == 113) return true
+        return false
+    }
+
+    internal fun isDisallowedSsrfAddress(addr: InetAddress): Boolean {
         if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress ||
             addr.isMulticastAddress || addr.isSiteLocalAddress
         ) {
@@ -219,36 +252,51 @@ object SubscriptionParser {
         }
         val b = addr.address
         if (b.size == 4) {
-            val a = b[0].toInt() and 0xFF
-            val c = b[1].toInt() and 0xFF
-            // 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16
-            if (a == 0 || a == 10 || a == 127) return true
-            if (a == 100 && c in 64..127) return true
-            if (a == 169 && c == 254) return true
-            if (a == 172 && c in 16..31) return true
-            if (a == 192 && c == 168) return true
+            return isDisallowedIpv4Bytes(b, 0)
         } else if (b.size == 16) {
-            val first = b[0].toInt() and 0xFF
-            // IPv6 ULA fc00::/7
-            if (first and 0xFE == 0xFC) return true
+            val b0 = b[0].toInt() and 0xFF
+            val b1 = b[1].toInt() and 0xFF
+            val b2 = b[2].toInt() and 0xFF
+            val b3 = b[3].toInt() and 0xFF
+            // ::/128 or ::1/128
+            if ((0..14).all { b[it].toInt() == 0 } && (b[15].toInt() == 0 || b[15].toInt() == 1)) return true
+            // ULA fc00::/7, link-local fe80::/10, multicast ff00::/8
+            if ((b0 and 0xFE) == 0xFC) return true
+            if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true
+            if (b0 == 0xFF) return true
+            // IPv4-mapped ::ffff:0:0/96
+            if ((0..9).all { b[it].toInt() == 0 } && (b[10].toInt() and 0xFF) == 0xFF && (b[11].toInt() and 0xFF) == 0xFF) {
+                return isDisallowedIpv4Bytes(b, 12)
+            }
+            // NAT64 well-known 64:ff9b::/96 & local 64:ff9b:1::/48
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B) {
+                return true
+            }
+            // 6to4 2002::/16 (check embedded IPv4 bytes [2..5] and block entirely)
+            if (b0 == 0x20 && b1 == 0x02) return true
+            // Teredo 2001:0000::/32 & Documentation 2001:0db8::/32
+            if (b0 == 0x20 && b1 == 0x01 && ((b2 == 0x00 && b3 == 0x00) || (b2 == 0x0D && b3 == 0xB8))) return true
         }
         return false
     }
 
-    internal fun validateSubscriptionUri(raw: String): URI {
+    internal fun validateSubscriptionUri(raw: String, allowInsecureHttp: Boolean = false): URI {
         require(raw.isNotEmpty() && raw.length <= 4096) { "Недопустимая длина ссылки подписки" }
         require(raw.none { it.code < 0x20 || it.code == 0x7F || it == '\\' }) {
             "Ссылка подписки содержит недопустимые символы"
         }
         val uri = URI.create(raw)
-        require(uri.scheme.equals("https", true) || uri.scheme.equals("http", true)) {
-            "Поддерживаются только http:// или https:// ссылки"
+        val isHttps = uri.scheme.equals("https", true)
+        val isHttp = uri.scheme.equals("http", true)
+        require(isHttps || (allowInsecureHttp && isHttp)) {
+            if (isHttp) "HTTP-подписки отключены — используйте https:// или включите разрешение в настройках"
+            else "Поддерживаются только https:// ссылки"
         }
         require(uri.rawUserInfo.isNullOrEmpty()) {
             "Ссылки подписки с userinfo не поддерживаются"
         }
         val host = uri.host?.trim()?.trim('[', ']')
-        require(!host.isNullOrBlank() && isValidServerHost(host)) {
+        require(!host.isNullOrBlank() && isValidServerHost(host) && !isNonCanonicalIpv4Literal(host)) {
             "Недопустимый хост подписки"
         }
         require(uri.port == -1 || uri.port in 1..65535) {
@@ -258,8 +306,12 @@ object SubscriptionParser {
         require(lowerHost != "localhost" && !lowerHost.endsWith(".localhost") && !lowerHost.endsWith(".local")) {
             "Локальные адреса подписок запрещены"
         }
+        // Fail closed if DNS resolution fails or returns empty (prevents fail-open SSRF)
         val addrs = runCatching { InetAddress.getAllByName(host) }.getOrNull()
-        if (addrs != null && addrs.any(::isDisallowedSsrfAddress)) {
+        require(!addrs.isNullOrEmpty()) {
+            "Не удалось разрешить адрес подписки"
+        }
+        if (addrs.any(::isDisallowedSsrfAddress)) {
             throw IllegalArgumentException("Адрес подписки указывает на локальную или служебную сеть")
         }
         return uri
@@ -323,14 +375,18 @@ object SubscriptionParser {
         return s.ifEmpty { countryLabel(cc) }
     }
 
-    fun fetchSubscription(url: String, subId: String): SubscriptionFetchOutput {
-        var currentUri = validateSubscriptionUri(url.trim())
+    fun fetchSubscription(
+        url: String,
+        subId: String,
+        allowInsecureHttp: Boolean = false,
+    ): SubscriptionFetchOutput {
+        var currentUri = validateSubscriptionUri(url.trim(), allowInsecureHttp = allowInsecureHttp)
         var resp: HttpResponse<java.io.InputStream>? = null
         var redirects = 0
         while (true) {
             val req = HttpRequest.newBuilder(currentUri)
                 .timeout(Duration.ofSeconds(18))
-                .header("User-Agent", "ASTAT/6.2.0/Windows (citrus/1.0.0-beta.5; webrtc)")
+                .header("User-Agent", "ASTAT/6.2.3/Windows (citrus/1.0.0-beta.5; webrtc)")
                 .header("Accept", "*/*")
                 .GET()
                 .build()
@@ -345,7 +401,7 @@ object SubscriptionParser {
                 val location = r.headers().firstValue("location").orElse(null)
                     ?: error("Сервер подписки вернул пустой Location")
                 val nextUri = currentUri.resolve(location.trim()).toString()
-                currentUri = validateSubscriptionUri(nextUri)
+                currentUri = validateSubscriptionUri(nextUri, allowInsecureHttp = allowInsecureHttp)
                 continue
             }
             resp = r
@@ -435,13 +491,14 @@ object SubscriptionParser {
     private fun parseUriLines(text: String, subId: String): List<ServerNode> =
         text.lineSequence()
             .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .filter { it.isNotEmpty() && it.length <= MAX_URI_LINE_LEN && !it.startsWith("#") }
             .mapNotNull { parseSingleUri(it, subId) }
             .distinctBy { it.id }
             .toList()
 
     fun parseSingleUri(raw: String, subId: String): ServerNode? {
         val line = raw.trim()
+        if (line.length > MAX_URI_LINE_LEN) return null
         val lower = line.lowercase(Locale.ROOT)
         return runCatching {
             when {
@@ -459,7 +516,7 @@ object SubscriptionParser {
 
     private fun parseQuery(query: String?): Map<String, String> {
         if (query.isNullOrEmpty()) return emptyMap()
-        return query.split('&').mapNotNull { pair ->
+        return query.split('&').take(MAX_QUERY_PARAMS).mapNotNull { pair ->
             val idx = pair.indexOf('=')
             if (idx <= 0) null
             else urlDecode(pair.substring(0, idx)).lowercase(Locale.ROOT) to urlDecode(pair.substring(idx + 1))
@@ -832,13 +889,41 @@ object SubscriptionParser {
         )
     }
 
-    private fun isValidBrokerUrl(raw: String): Boolean {
+    internal fun isValidBrokerUrl(raw: String): Boolean {
+        if (raw.isEmpty() || raw.length > 2048) return false
+        if (raw.any { it.code < 0x20 || it.code == 0x7F || it == '\\' }) return false
         val uri = runCatching { URI.create(raw) }.getOrNull() ?: return false
         if (!uri.rawUserInfo.isNullOrEmpty()) return false
-        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
-        val host = uri.host?.lowercase(Locale.ROOT) ?: return false
-        if (scheme == "https") return true
-        return scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1")
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        val host = uri.host?.trim()?.trim('[', ']') ?: return false
+        if (!isValidServerHost(host) || isNonCanonicalIpv4Literal(host)) return false
+        val lowerHost = host.lowercase(Locale.ROOT)
+        if (lowerHost == "localhost" || lowerHost.endsWith(".localhost") ||
+            lowerHost.endsWith(".local") || lowerHost.endsWith(".internal")
+        ) return false
+        if (uri.port != -1 && uri.port !in 1..65535) return false
+        // Check IP literals strictly right away without performing blocking DNS lookup during URI parsing;
+        // DNS resolution + fail-closed SSRF check happens right before launch in VkTurnBridgeManager.start().
+        val isIpLiteral = host.contains(':') || ipv4CanonicalRegex.matches(host)
+        if (isIpLiteral) {
+            val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
+            if (isDisallowedSsrfAddress(addr)) return false
+        }
+        return true
+    }
+
+    internal fun validateResolvedHostNotSsrf(host: String) {
+        val clean = host.trim().trim('[', ']')
+        require(clean.isNotBlank() && isValidServerHost(clean) && !isNonCanonicalIpv4Literal(clean)) {
+            "Недопустимый хост TURN-брокера"
+        }
+        val addrs = runCatching { InetAddress.getAllByName(clean) }.getOrNull()
+        require(!addrs.isNullOrEmpty()) {
+            "Не удалось разрешить адрес TURN-брокера"
+        }
+        if (addrs.any(::isDisallowedSsrfAddress)) {
+            throw SecurityException("Адрес TURN-брокера указывает на локальную или служебную сеть")
+        }
     }
 
     private fun parseClashJsonProxies(body: String, subId: String): List<ServerNode> {
@@ -976,7 +1061,7 @@ object SubscriptionParser {
         if (depth > MAX_FLOW_DEPTH) return JsonObject(emptyMap()) to lines.size
         val map = linkedMapOf<String, JsonElement>()
         var idx = startIdx
-        while (idx < lines.size) {
+        while (idx < lines.size && map.size < MAX_YAML_KEYS) {
             val (indent, text) = lines[idx]
             if (indent < minIndent) break
             if (text.startsWith("- ") || text == "-") break
@@ -1019,7 +1104,7 @@ object SubscriptionParser {
         if (depth > MAX_FLOW_DEPTH) return JsonArray(emptyList()) to lines.size
         val items = mutableListOf<JsonElement>()
         var idx = startIdx
-        while (idx < lines.size && items.size < 128) {
+        while (idx < lines.size && items.size < MAX_YAML_LIST_ITEMS) {
             val (indent, text) = lines[idx]
             if (indent < minIndent) break
             if (!text.startsWith("-")) break
@@ -1225,6 +1310,8 @@ object SubscriptionParser {
 
     private fun tryDecodeBase64(input: String): String? {
         if (input.length > MAX_SUBSCRIPTION_BYTES) return null
+        // Pre-validate alphabet before allocating compact copy (prevents Base64 DoS spikes)
+        if (!base64AlphabetRegex.matches(input)) return null
         val compact = input.filterNot { it.isWhitespace() }
         if (compact.length < 16 || compact.length > MAX_SUBSCRIPTION_BYTES) return null
         val candidates = listOf(
@@ -1386,28 +1473,36 @@ object SubscriptionParser {
     }
 
     fun atomicWrite(path: Path, text: String) {
-        Files.createDirectories(path.parent)
-        val tmp = path.resolveSibling("${path.fileName}.tmp")
-        Files.writeString(tmp, text, StandardCharsets.UTF_8)
-        runCatching {
-            Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        }.onFailure {
-            Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING)
-        }
+        WindowsSystemBridge.writeProtectedFile(
+            path = path,
+            bytes = text.toByteArray(StandardCharsets.UTF_8),
+            adminOnlyWhenElevated = false,
+        )
     }
 
     fun loadState(path: Path): PersistedAppData? {
-        if (!Files.isRegularFile(path)) return null
+        if (!AssetIntegrity.isRegularNonReparseFile(path)) return null
         val size = runCatching { Files.size(path) }.getOrDefault(Long.MAX_VALUE)
-        if (size <= 0L || size > MAX_STATE_BYTES) return null
-        return runCatching {
-            json.decodeFromString<PersistedAppData>(Files.readString(path, StandardCharsets.UTF_8))
-        }.getOrNull()
+        if (size <= 0L || size > MAX_STATE_BYTES * 2L) return null
+        val raw = runCatching { Files.readString(path, StandardCharsets.UTF_8) }.getOrNull() ?: return null
+        val decrypted = if (WindowsDpapiStorage.isEncrypted(raw)) {
+            WindowsDpapiStorage.unprotectUtf8(raw) ?: return null
+        } else {
+            raw
+        }
+        val parsed = runCatching { json.decodeFromString<PersistedAppData>(decrypted) }.getOrNull() ?: return null
+        // Transparently migrate legacy plaintext state.json to DPAPI-protected storage
+        if (!WindowsDpapiStorage.isEncrypted(raw)) {
+            runCatching { saveState(path, parsed) }
+        }
+        return parsed
     }
 
     fun saveState(path: Path, data: PersistedAppData) {
         try {
-            atomicWrite(path, json.encodeToString(PersistedAppData.serializer(), data))
+            val plaintext = json.encodeToString(PersistedAppData.serializer(), data)
+            val payload = WindowsDpapiStorage.protectUtf8(plaintext) ?: plaintext
+            atomicWrite(path, payload)
         } catch (_: Throwable) {
         }
     }

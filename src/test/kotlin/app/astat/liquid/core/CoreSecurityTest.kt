@@ -347,4 +347,243 @@ class CoreSecurityTest {
         assertTrue(redacted.contains("Bearer [REDACTED]"))
         assertTrue(redacted.contains("[UUID]"))
     }
+
+    // -------------------------------------------------------------------------
+    // v6.2.3 Security Hardening Regression Tests
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun subscriptionUriDefaultsToHttpsOnlyAndBlocksTransitionalAndNonCanonicalIps() {
+        // Default HTTPS-only rejects plaintext http://
+        assertFailsWith<IllegalArgumentException> {
+            SubscriptionParser.validateSubscriptionUri("http://93.184.216.34/sub")
+        }
+        // Allowed only when user explicitly opts in
+        val allowedHttp = SubscriptionParser.validateSubscriptionUri("http://93.184.216.34/sub", allowInsecureHttp = true)
+        assertEquals("http", allowedHttp.scheme)
+
+        // Non-canonical IPv4 literals & transitional IPv6 SSRF ranges must be blocked
+        val blocked = listOf(
+            "https://2130706433/sub",          // decimal 127.0.0.1
+            "https://0x7f000001/sub",          // hex 127.0.0.1
+            "https://0177.0.0.1/sub",          // octal 127.0.0.1
+            "https://127.1/sub",               // shorthand 127.0.0.1
+            "https://[64:ff9b::7f00:1]/sub",   // NAT64
+            "https://[2002:7f00:0001::]/sub",  // 6to4
+            "https://[2001:0000::1]/sub",      // Teredo
+            "https://[2001:db8::1]/sub",       // documentation
+            "https://[fe80::1]/sub",           // link-local
+            "https://[::ffff:127.0.0.1]/sub",  // IPv4-mapped loopback
+            "https://100.64.0.1/sub",          // CGNAT
+            "https://198.18.0.1/sub",          // benchmarking / fake-ip
+            "https://nonexistent.invalid.astat-test-domain-does-not-exist/sub", // fail-closed DNS
+        )
+        for (url in blocked) {
+            assertFailsWith<IllegalArgumentException>("Expected SSRF/validation rejection for: $url") {
+                SubscriptionParser.validateSubscriptionUri(url, allowInsecureHttp = true)
+            }
+        }
+    }
+
+    @Test
+    fun brokerUrlBlocksHttpLoopbackAndPrivateIps() {
+        assertFalse(SubscriptionParser.isValidBrokerUrl("http://localhost:8080/room"))
+        assertFalse(SubscriptionParser.isValidBrokerUrl("http://127.0.0.1:8080/room"))
+        assertFalse(SubscriptionParser.isValidBrokerUrl("http://[::1]:8080/room"))
+        assertFalse(SubscriptionParser.isValidBrokerUrl("https://127.0.0.1/room"))
+        assertFalse(SubscriptionParser.isValidBrokerUrl("https://169.254.169.254/latest"))
+        assertFalse(SubscriptionParser.isValidBrokerUrl("https://192.168.1.1/room"))
+        assertFalse(SubscriptionParser.isValidBrokerUrl("https://2130706433/room"))
+        assertFalse(SubscriptionParser.isValidBrokerUrl("https://user:pass@93.184.216.34/room"))
+        assertTrue(SubscriptionParser.isValidBrokerUrl("https://93.184.216.34/room"))
+    }
+
+    @Test
+    fun formatValidRuleEmitsIpCidr6ForIpv6Rules() {
+        assertEquals(
+            "IP-CIDR6,2001:db8::/32,REJECT,no-resolve",
+            CitrusConfigBuilder.formatValidRule(CustomRule("ip6", RuleKind.IpCidr, "2001:db8::/32", RuleAction.Reject)),
+        )
+        assertEquals(
+            "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+            CitrusConfigBuilder.formatValidRule(CustomRule("ip4", RuleKind.IpCidr, "192.168.0.0/16", RuleAction.Direct)),
+        )
+    }
+
+    @Test
+    fun redactSensitiveCoversExpandedSchemesJsonYamlAndHyphenlessUuids() {
+        val sample = listOf(
+            "https://sub.example.com/api/v1/SECRET_SUB_TOKEN?key=abc",
+            "socks5://alice:s3cr3t@proxy.example.com:1080",
+            """{"password":"jsonPwValue","brokerKey":"bk_999","private-key":"privXYZ"}""",
+            """\"obfs-password\":\"escapedPw\"""",
+            "token: yamlTokValue",
+            "Authorization: Bearer headerBearerTok.xyz",
+            "Authorization: Basic dXNlcjpzZWNyZXQ=",
+            "Cookie: session=cookieSecretVal; theme=dark",
+            "id=0123456789abcdef0123456789abcdef",
+            "vmess://eyJhZGQiOiIxLjIuMy40In0=",
+        ).joinToString(" | ")
+        val out = CitrusConfigBuilder.redactSensitive(sample)
+        assertFalse(out.contains("SECRET_SUB_TOKEN"))
+        assertFalse(out.contains("s3cr3t"))
+        assertFalse(out.contains("jsonPwValue"))
+        assertFalse(out.contains("bk_999"))
+        assertFalse(out.contains("privXYZ"))
+        assertFalse(out.contains("escapedPw"))
+        assertFalse(out.contains("yamlTokValue"))
+        assertFalse(out.contains("headerBearerTok"))
+        assertFalse(out.contains("dXNlcjpzZWNyZXQ="))
+        assertFalse(out.contains("cookieSecretVal"))
+        assertTrue(out.contains("Bearer [REDACTED]"))
+        assertFalse(out.contains("0123456789abcdef0123456789abcdef"))
+        assertFalse(out.contains("eyJhZGQiOiIxLjIuMy40In0="))
+        assertTrue(out.contains("[HEX32]"))
+    }
+
+    @Test
+    fun extractWinwsArgsEnforcesAllowlistEmbeddedVarsAndLuaSafety() {
+        val dir = Files.createTempDirectory("astat-zapret-sec-test")
+        try {
+            val badFlag = dir.resolve("bad-flag.bat")
+            Files.writeString(badFlag, "@echo off\nwinws2.exe --unknown-flag=1 --wf-tcp-out=443")
+            assertTrue(WindowsSystemBridge.extractWinwsArgs(badFlag, dir).isEmpty())
+
+            val embeddedVar = dir.resolve("embedded-var.bat")
+            Files.writeString(embeddedVar, "@echo off\nwinws2.exe --hostlist=%EVIL_PATH%")
+            assertTrue(WindowsSystemBridge.extractWinwsArgs(embeddedVar, dir).isEmpty())
+
+            val inlineLua = dir.resolve("inline-lua.bat")
+            Files.writeString(inlineLua, """@echo off
+winws2.exe --lua-init="os.execute('whoami')" --wf-tcp-out=443""")
+            assertTrue(WindowsSystemBridge.extractWinwsArgs(inlineLua, dir).isEmpty())
+
+            val condCode = dir.resolve("cond-code.bat")
+            Files.writeString(condCode, """@echo off
+winws2.exe --lua-desync=fake:cond_code="return true" --wf-tcp-out=443""")
+            assertTrue(WindowsSystemBridge.extractWinwsArgs(condCode, dir).isEmpty())
+
+            val validZero256 = dir.resolve("valid-zero.bat")
+            Files.writeString(validZero256, """@echo off
+winws2.exe --lua-init="zero256=string.rep(string.char(0),256)" --wf-tcp-out=443""")
+            val args = WindowsSystemBridge.extractWinwsArgs(validZero256, dir)
+            assertEquals(2, args.size)
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun citrusConfigSanitizesAlpnAndPinsVkTurnLoopbackFromRawProxyJson() {
+        val tempDir = Files.createTempDirectory("astat-m10-test")
+        try {
+            val node = ServerNode(
+                id = "turn1",
+                code = "FI",
+                countryCode = "FI",
+                city = "TurnPinned",
+                country = "Finland",
+                protocolKind = "vkturn",
+                protocolLabel = "VK · TURN",
+                transport = "TURN",
+                security = "WG",
+                sni = "—",
+                endpoint = "203.0.113.10:56000",
+                server = "203.0.113.10",
+                port = 56000,
+                basePingMs = 10,
+                loadPercent = 0,
+                subscriptionId = "sub1",
+                credential = "dummyPriv==",
+                rawProxyJson = """{"type":"wireguard","server":"8.8.8.8","port":51820,"alpn":["h3","bad\nvalue"],"mtu":99999}""",
+            )
+            val built = CitrusConfigBuilder.build(
+                state = VpnUiState(nodes = listOf(node), selectedNodeId = node.id),
+                selected = node,
+                coreDir = tempDir,
+                mixedPort = 17890,
+                controllerPort = 19090,
+                controllerSecret = "test-secret",
+                vkTurnLocalPort = 45678,
+            )
+            val root = SubscriptionParser.json.parseToJsonElement(built.jsonText) as kotlinx.serialization.json.JsonObject
+            val proxy = (root["proxies"] as kotlinx.serialization.json.JsonArray)[0] as kotlinx.serialization.json.JsonObject
+            assertEquals("127.0.0.1", (proxy["server"] as kotlinx.serialization.json.JsonPrimitive).content)
+            assertEquals("45678", (proxy["port"] as kotlinx.serialization.json.JsonPrimitive).content)
+            assertFalse(proxy.containsKey("mtu"), "out-of-range mtu must be dropped")
+            val alpn = proxy["alpn"] as kotlinx.serialization.json.JsonArray
+            assertEquals(1, alpn.size)
+            assertEquals("h3", (alpn[0] as kotlinx.serialization.json.JsonPrimitive).content)
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun assetIntegrityVerifiesAndRejectsTamperedAssets() {
+        val dir = Files.createTempDirectory("astat-integrity-test")
+        try {
+            val file = dir.resolve("citrus.exe")
+            Files.writeString(file, "good-binary-bytes")
+            val digest = AssetIntegrity.sha256Hex(file)
+            val manifest = AssetIntegrity.parseManifestText("$digest  core/citrus.exe\n")
+            AssetIntegrity.verifyFile("core/citrus.exe", file, manifest)
+
+            // Tampering must fail closed
+            Files.writeString(file, "tampered-bytes")
+            assertFailsWith<SecurityException> {
+                AssetIntegrity.verifyFile("core/citrus.exe", file, manifest)
+            }
+            // Unlisted file must fail closed
+            assertFailsWith<SecurityException> {
+                AssetIntegrity.verifyFile("core/unknown.exe", file, manifest)
+            }
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun ed25519VerifierValidatesRfc8032VectorAndRejectsTampering() {
+        // RFC 8032 Section 7.1 TEST 1 (empty message)
+        val pubHex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        val sigHex = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155" +
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        fun hex(s: String) = ByteArray(s.length / 2) { i -> s.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+        val pub = hex(pubHex)
+        val sig = hex(sigHex)
+
+        assertTrue(Ed25519Verifier.verify(ByteArray(0), sig, pub))
+        assertTrue(Ed25519Verifier.verifyPureKotlin(ByteArray(0), sig, pub))
+        assertFalse(Ed25519Verifier.verify(byteArrayOf(1), sig, pub))
+        assertFalse(Ed25519Verifier.verifyPureKotlin(byteArrayOf(1), sig, pub))
+
+        val badSig = sig.copyOf().also { it[0] = (it[0].toInt() xor 0xFF).toByte() }
+        assertFalse(Ed25519Verifier.verify(ByteArray(0), badSig, pub))
+        assertFalse(Ed25519Verifier.verifyPureKotlin(ByteArray(0), badSig, pub))
+    }
+
+    @Test
+    fun updateVersionCheckRejectsPrereleases() {
+        assertTrue(CitrusCoreEngine.isNewerSemver("v6.2.4", "6.2.3"))
+        assertFalse(CitrusCoreEngine.isNewerSemver("v6.2.3", "6.2.3"))
+        assertFalse(CitrusCoreEngine.isNewerSemver("v6.2.2", "6.2.3"))
+        assertFalse(CitrusCoreEngine.isNewerSemver("v6.3.0-alpha.1", "6.2.3"))
+    }
+
+    @Test
+    fun staleAstatProxyDetectionHandlesLegacyMigrationAndPreservesExternalProxy() {
+        val markers = setOf("127.0.0.1:64048", "127.0.0.1:17890")
+        // Matches current or legacy marker
+        assertTrue(WindowsSystemBridge.isStaleAstatProxy(1, "127.0.0.1:64048", markers, legacyPortListening = true))
+        assertTrue(WindowsSystemBridge.isStaleAstatProxy(1, "127.0.0.1:17890", markers, legacyPortListening = true))
+        // Dead legacy v6.2.0 port even if marker file was already removed
+        assertTrue(WindowsSystemBridge.isStaleAstatProxy(1, "127.0.0.1:17890", emptySet(), legacyPortListening = false))
+        // Live listener on 17890 without any ASTAT marker is preserved (may belong to another tool)
+        assertFalse(WindowsSystemBridge.isStaleAstatProxy(1, "127.0.0.1:17890", emptySet(), legacyPortListening = true))
+        // Unrelated user proxy is preserved
+        assertFalse(WindowsSystemBridge.isStaleAstatProxy(1, "127.0.0.1:8080", markers, legacyPortListening = false))
+        // Disabled proxy needs no reset
+        assertFalse(WindowsSystemBridge.isStaleAstatProxy(0, "127.0.0.1:17890", markers, legacyPortListening = false))
+    }
 }

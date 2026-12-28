@@ -51,7 +51,7 @@ float3 evalArc(float2 p, float2 center, float2 axisScale, float rot, float major
     float distCenter = length(r);
     float dRing = abs(distCenter - majorR) - tubeW;
     float crossTube = (distCenter - majorR) / max(tubeW, 1e-4);
-    float ang = atan(r.y, r.x);
+    float ang = (distCenter > 1e-4) ? atan(r.y, r.x) : 0.0;
     return float3(dRing, crossTube, ang);
 }
 
@@ -291,7 +291,8 @@ half4 main(float2 fragCoord) {
         float d = sdRoundBox2(q, float2(0.31, 0.31), 0.105);
         float2 qIn = rot2(p - float2(-0.04, 0.0), -0.45 - t * speed * 0.55);
         float ribT = (abs(sdRoundBox2(qIn, float2(0.19, 0.19), 0.068)) - 0.018) / 0.046;
-        float3 hero = shadeGlassVolume(d, normalize(q + float2(1e-4)), clamp(length(q) / 0.38, 0.0, 1.0), ribT, atan(q.y, q.x) * 0.15915 + t * speed * 0.85, cPrim, cSec, cHi, Lkey, Lrim, rgbStr);
+        float qAng = (length(q) > 1e-4) ? atan(q.y, q.x) : 0.0;
+        float3 hero = shadeGlassVolume(d, normalize(q + float2(1e-4)), clamp(length(q) / 0.38, 0.0, 1.0), ribT, qAng * 0.15915 + t * speed * 0.85, cPrim, cSec, cHi, Lkey, Lrim, rgbStr);
 
         float2 q1 = rot2(p - float2(-0.62, -0.22 + sin(t * 0.14) * 0.03), -0.28 + cos(t * 0.08) * 0.12);
         float2 q2 = rot2(p - float2(0.56, -0.20 + cos(t * 0.13) * 0.03), 0.52 + sin(t * 0.09) * 0.14);

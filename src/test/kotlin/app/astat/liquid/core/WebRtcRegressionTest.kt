@@ -43,6 +43,48 @@ class WebRtcRegressionTest {
             assertTrue(compact.contains("\"obfs-strict\":true"))
             assertTrue(compact.contains("\"backup-ports\":\"19303-19340\""))
             assertTrue(compact.contains("\"congestion-controller\":\"smart-brutal\""))
+            assertTrue(compact.contains("\"disable-mtu-discovery\":true"))
+            assertTrue(compact.contains("\"udp-mtu\":1120"))
+            assertTrue(compact.contains("\"mtu\":1280"))
+            assertTrue(compact.contains("\"gso\":false"))
+            assertTrue(compact.contains("\"stack\":\"mixed\""))
+            assertTrue(compact.contains("\"IP-CIDR6,::1/128,DIRECT,no-resolve\""))
+            assertTrue(compact.contains("\"IP-CIDR6,fc00::/7,DIRECT,no-resolve\""))
+            assertTrue(compact.contains("\"1.1.1.1\""))
+            assertTrue(compact.contains("\"9.9.9.9\""))
+            assertTrue(compact.contains("\"+.home.arpa\""))
+        } finally {
+            tmpDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rawAetheriaProxyPreservesTuningKeys() {
+        val raw = """
+            {"type":"hysteria2","server":"203.0.113.10","port":3478,"password":"pw",
+             "obfs":"webrtc","obfs-strict":true,"backup-ports":"19303-19340",
+             "congestion-controller":"smart-brutal","disable-mtu-discovery":true,"udp-mtu":1100,"cwnd":32}
+        """.trimIndent()
+        val node = SubscriptionParser.parsePayload(
+            """{"proxies":[$raw]}""",
+            "sub-raw",
+        ).first()
+        val tmpDir = Files.createTempDirectory("astat-webrtc-raw-test")
+        try {
+            val built = CitrusConfigBuilder.build(
+                state = VpnUiState(nodes = listOf(node)),
+                selected = node,
+                coreDir = tmpDir,
+                mixedPort = 17890,
+                controllerPort = 19090,
+                controllerSecret = "test-secret",
+            )
+            val compact = built.jsonText.replace(" ", "")
+            assertTrue(compact.contains("\"disable-mtu-discovery\":true"))
+            assertTrue(compact.contains("\"udp-mtu\":1100"))
+            assertTrue(compact.contains("\"cwnd\":32"))
+            assertTrue(compact.contains("\"mtu\":1280"))
+            assertTrue(compact.contains("\"gso\":false"))
         } finally {
             tmpDir.toFile().deleteRecursively()
         }
