@@ -856,7 +856,7 @@ fun LiquidVpnScreen(
                 onToggleRejectInsecure = { engine.toggleSetting({ it.copy(rejectInsecureTls = !it.rejectInsecureTls) }, requiresRestart = true) },
                 onToggleAllowInsecureHttp = { engine.toggleSetting({ it.copy(allowInsecureHttpSubscriptions = !it.allowInsecureHttpSubscriptions) }) },
                 onToggleAutoConnect = { engine.toggleSetting({ it.copy(autoConnectOnStart = !it.autoConnectOnStart) }) },
-                onToggleAutoStart = { engine.toggleSetting({ it.copy(autoStartWindows = !it.autoStartWindows) }) },
+                onToggleAutoStart = { engine.toggleAutostartWindows() },
                 onToggleAutoFastest = { engine.toggleSetting({ it.copy(autoFastestEnabled = !it.autoFastestEnabled) }, requiresRestart = true) },
                 onCopyDiag = { engine.copyDiagnosticsReport() },
                 onCheckUpdates = {

@@ -4,8 +4,6 @@ import app.astat.liquid.model.ZapretPreset
 import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -19,6 +17,7 @@ import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.Timer
 import java.util.TimerTask
@@ -31,10 +30,12 @@ import kotlin.io.path.nameWithoutExtension
 
 /**
  * Windows OS integration bridge:
- * - Locates bundled `core/citrus.exe` and `zapret/bin/winws2.exe`.
- * - Safely manages HKCU System Proxy with save/restore & stale cleanup.
+ * - Locates bundled `core/citrus.exe`, `core/wininet-refresh.exe`, and `zapret/bin/winws2.exe`.
+ * - Safely manages HKCU System Proxy with save/restore & stale cleanup (zero PowerShell/Add-Type).
  * - Handles graceful Citrus TUN teardown (`PATCH /configs` + `DELETE /connections`).
- * - Checks elevation status, discovers Zapret `.bat` strategies, and copies text to clipboard.
+ * - Tracks Zapret (`winws.pid`) and VK TURN (`vkturn.pid`) PIDs with exact real-path orphan cleanup.
+ * - Manages real `ASTATAutostart` scheduled task via UTF-16LE XML and `schtasks.exe`.
+ * - Hashes clipboard secrets (SHA-256) so plaintext never lingers in JVM heap.
  */
 object WindowsSystemBridge {
     private const val REG_INET_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
@@ -45,12 +46,14 @@ object WindowsSystemBridge {
     private const val MAX_WINWS_ARGS = 256
     private const val MAX_ARG_LENGTH = 4096
     private const val CLIPBOARD_CLEAR_DELAY_MS = 45_000L
+    private const val AUTOSTART_TASK_NAME = "ASTATAutostart"
 
     private const val SID_SYSTEM = "*S-1-5-18"
     private const val SID_ADMINS = "*S-1-5-32-544"
     private val sidRegex = Regex("""^S-1-\d+(?:-\d+)+$""")
     private val unexpandedVarRegex = Regex("""%[A-Za-z_][A-Za-z0-9_]*%""")
     private val blobHexRegex = Regex("""^[A-Za-z0-9_]+:0x[0-9a-fA-F]{2,512}$""")
+    private val templateNameRegex = Regex("""^[A-Za-z0-9_-]{1,32}$""")
     private const val ALLOWED_ZERO256_LUA_INIT = "zero256=string.rep(string.char(0),256)"
 
     private val allowedWinwsFlags = setOf(
@@ -67,9 +70,10 @@ object WindowsSystemBridge {
 
     private val clipboardTimer = Timer("astat-clipboard-clear", true)
     private val ownedZapretPids = CopyOnWriteArraySet<Long>()
+    private val ownedVkTurnPids = CopyOnWriteArraySet<Long>()
     @Volatile private var cachedUserSid: String? = null
     @Volatile private var cachedIsElevated: Boolean? = null
-    @Volatile private var lastClipboardSecret: String? = null
+    @Volatile internal var lastClipboardSecretHash: String? = null
 
     private data class SavedProxy(val enabled: Int, val server: String?, val override: String?)
 
@@ -105,6 +109,12 @@ object WindowsSystemBridge {
 
     private fun zapretPidFile(): Path = runtimeDir().resolve("winws.pid")
 
+    private fun vkTurnPidFile(): Path = runtimeDir().resolve("vkturn.pid")
+
+    fun ownTrackedZapretPids(): Set<Long> = ownedZapretPids.toSet()
+
+    fun ownTrackedVkTurnPids(): Set<Long> = ownedVkTurnPids.toSet()
+
     fun appDataDir(): Path {
         val base = System.getenv("APPDATA")?.takeIf { it.isNotBlank() }
             ?: System.getProperty("user.home")
@@ -112,10 +122,10 @@ object WindowsSystemBridge {
     }
 
     /**
-     * When elevated, isolate privileged runtime config (`citrus.json`, `proxy.marker`,
-     * `winws.pid`) under `%ProgramData%\ASTAT\runtime` protected by a SYSTEM+Admins-only
-     * DACL so medium-integrity processes of the same user cannot tamper with them.
-     * Falls back to `%APPDATA%\ASTAT-Liquid\runtime` when running unelevated (dev mode).
+     * When elevated, isolate privileged runtime state (`citrus.json`, `proxy.marker`,
+     * `winws.pid`, `vkturn.pid`, `instance.lock`) under `%ProgramData%\ASTAT\runtime` protected
+     * by a SYSTEM+Admins-only DACL so medium-integrity processes of the same user cannot tamper
+     * with or lock out the elevated instance (WIN-L3).
      */
     fun runtimeDir(): Path {
         if (isElevated()) {
@@ -125,9 +135,21 @@ object WindowsSystemBridge {
         return appDataDir().resolve("runtime")
     }
 
+    fun prepareRuntimeDir(): Path {
+        val dir = runtimeDir()
+        if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
+            Files.createDirectories(dir)
+        }
+        rejectReparsePoint(dir)
+        if (isElevated()) {
+            applySidAclOrThrow(dir, isDirectory = true, adminOnlyWhenElevated = true)
+        }
+        return dir
+    }
+
     fun stateFile(): Path = appDataDir().resolve("state.json")
 
-    fun instanceLockFile(): Path = appDataDir().resolve("instance.lock")
+    fun instanceLockFile(): Path = runtimeDir().resolve("instance.lock")
 
     fun runtimeConfigFile(): Path = runtimeDir().resolve("citrus.json")
 
@@ -159,6 +181,19 @@ object WindowsSystemBridge {
             Paths.get(cmd).toAbsolutePath().parent?.let(roots::add)
         }
         return roots.toList()
+    }
+
+    fun ownInstallRootDirs(): Set<Path> = buildSet {
+        findCoreDir()?.parent?.let(this::add)
+        findZapretDir()?.parent?.let(this::add)
+        ProcessHandle.current().info().command().orElse(null)?.let { cmd ->
+            runCatching {
+                val exe = Paths.get(cmd).toAbsolutePath()
+                if (exe.fileName?.toString()?.equals("ASTAT.exe", ignoreCase = true) == true) {
+                    exe.parent?.let(this::add)
+                }
+            }
+        }
     }
 
     fun findCoreDir(): Path? {
@@ -215,11 +250,8 @@ object WindowsSystemBridge {
             val p = ProcessBuilder(system32Exe("netstat.exe"), "-ano", "-p", "tcp")
                 .redirectErrorStream(true)
                 .start()
-            val out = BufferedReader(InputStreamReader(p.inputStream, StandardCharsets.UTF_8)).use { it.readText() }
-            if (!p.waitFor(2, TimeUnit.SECONDS)) {
-                p.destroyForcibly()
-                return@runCatching false
-            }
+            val (_, out) = ExternalConflictGuard.readProcessOutputBounded(p, timeoutMs = 2000L, maxChars = 2 * 1024 * 1024)
+                ?: return@runCatching false
             val needle = "127.0.0.1:$port"
             val pidStr = expectedPid.toString()
             out.lineSequence().any { raw ->
@@ -237,13 +269,9 @@ object WindowsSystemBridge {
         val p = ProcessBuilder(system32Exe("tasklist.exe"), "/FI", "IMAGENAME eq $imageName", "/NH")
             .redirectErrorStream(true)
             .start()
-        val out = BufferedReader(InputStreamReader(p.inputStream, StandardCharsets.UTF_8)).use { it.readText() }
-        if (!p.waitFor(2, TimeUnit.SECONDS)) {
-            p.destroyForcibly()
-            false
-        } else {
-            out.contains(imageName, ignoreCase = true)
-        }
+        val (_, out) = ExternalConflictGuard.readProcessOutputBounded(p, timeoutMs = 2000L, maxChars = 1024 * 1024)
+            ?: return@runCatching false
+        out.contains(imageName, ignoreCase = true)
     }.getOrDefault(false)
 
     private fun runSystemExeQuiet(exeName: String, vararg args: String, timeoutSec: Long = 3L) {
@@ -252,56 +280,69 @@ object WindowsSystemBridge {
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .start()
-            if (!p.waitFor(timeoutSec, TimeUnit.SECONDS)) p.destroyForcibly()
+            if (!p.waitFor(timeoutSec, TimeUnit.SECONDS)) {
+                p.destroyForcibly()
+                p.waitFor(500, TimeUnit.MILLISECONDS)
+            }
+        }
+    }
+
+    private fun isServiceStoppedOrMissing(serviceName: String): Boolean = runCatching {
+        val p = ProcessBuilder(system32Exe("sc.exe"), "query", serviceName)
+            .redirectErrorStream(true)
+            .start()
+        val (exit, out) = ExternalConflictGuard.readProcessOutputBounded(p, timeoutMs = 2000L, maxChars = 64 * 1024)
+            ?: return@runCatching false
+        if (exit == 1060 || out.contains("1060")) return@runCatching true
+        val parsed = ExternalConflictGuard.parseScQueryOutput(out)
+        val match = parsed.firstOrNull { it.name.equals(serviceName, ignoreCase = true) }
+        match == null || !ExternalConflictGuard.isActiveServiceState(match.state)
+    }.getOrDefault(false)
+
+    private fun stopAndPollDriverService(serviceName: String, maxWaitMs: Long = 2000L) {
+        if (isServiceStoppedOrMissing(serviceName)) {
+            runSystemExeQuiet("sc.exe", "delete", serviceName, timeoutSec = 3L)
+            return
+        }
+        runSystemExeQuiet("sc.exe", "stop", serviceName, timeoutSec = 3L)
+        runSystemExeQuiet("sc.exe", "delete", serviceName, timeoutSec = 3L)
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxWaitMs)
+        while (System.nanoTime() < deadline) {
+            if (isServiceStoppedOrMissing(serviceName)) return
+            runQuietly { Thread.sleep(150L) }
         }
     }
 
     /**
      * Stops and removes stale WinDivert kernel driver services (`WinDivert` / `WinDivert14`)
      * that can remain in RUNNING / STOP_PENDING state after an abrupt `winws2.exe` exit.
+     * Polls `sc query` up to 2s to wait for driver teardown (WIN-L2).
      */
     fun cleanupStaleWinDivertIfNoWinws() {
         if (!isElevated()) return
         if (isProcessRunning("winws2.exe") || isProcessRunning("winws.exe")) return
-        runSystemExeQuiet("sc.exe", "stop", "WinDivert", timeoutSec = 3L)
-        runSystemExeQuiet("sc.exe", "delete", "WinDivert", timeoutSec = 3L)
-        runSystemExeQuiet("sc.exe", "stop", "WinDivert14", timeoutSec = 3L)
-        runSystemExeQuiet("sc.exe", "delete", "WinDivert14", timeoutSec = 3L)
+        stopAndPollDriverService("WinDivert", maxWaitMs = 2000L)
+        stopAndPollDriverService("WinDivert14", maxWaitMs = 2000L)
     }
 
-    fun trackZapretPid(pid: Long) {
-        if (pid <= 0L) return
-        ownedZapretPids.add(pid)
+    private fun persistPidSet(file: Path, pids: Set<Long>) {
         runQuietly {
-            writeProtectedFile(
-                zapretPidFile(),
-                ownedZapretPids.joinToString("\n").toByteArray(StandardCharsets.UTF_8),
-                adminOnlyWhenElevated = true,
-            )
-        }
-    }
-
-    fun untrackZapretPid(pid: Long) {
-        ownedZapretPids.remove(pid)
-        runQuietly {
-            val pf = zapretPidFile()
-            if (ownedZapretPids.isEmpty()) {
-                Files.deleteIfExists(pf)
+            if (pids.isEmpty()) {
+                Files.deleteIfExists(file)
             } else {
                 writeProtectedFile(
-                    pf,
-                    ownedZapretPids.joinToString("\n").toByteArray(StandardCharsets.UTF_8),
+                    file,
+                    pids.joinToString("\n").toByteArray(StandardCharsets.UTF_8),
                     adminOnlyWhenElevated = true,
                 )
             }
         }
     }
 
-    private fun readPersistedZapretPids(): Set<Long> {
-        val pf = zapretPidFile()
-        if (!AssetIntegrity.isRegularNonReparseFile(pf)) return emptySet()
+    private fun readPersistedPids(file: Path): Set<Long> {
+        if (!AssetIntegrity.isRegularNonReparseFile(file)) return emptySet()
         return runCatching {
-            Files.readString(pf, StandardCharsets.UTF_8)
+            Files.readString(file, StandardCharsets.UTF_8)
                 .lineSequence()
                 .mapNotNull { it.trim().toLongOrNull() }
                 .filter { it > 0L }
@@ -309,39 +350,142 @@ object WindowsSystemBridge {
         }.getOrDefault(emptySet())
     }
 
+    fun trackZapretPid(pid: Long) {
+        if (pid <= 0L) return
+        ownedZapretPids.add(pid)
+        persistPidSet(zapretPidFile(), ownedZapretPids)
+    }
+
+    fun untrackZapretPid(pid: Long) {
+        ownedZapretPids.remove(pid)
+        persistPidSet(zapretPidFile(), ownedZapretPids)
+    }
+
+    fun trackVkTurnPid(pid: Long) {
+        if (pid <= 0L) return
+        ownedVkTurnPids.add(pid)
+        persistPidSet(vkTurnPidFile(), ownedVkTurnPids)
+    }
+
+    fun untrackVkTurnPid(pid: Long) {
+        ownedVkTurnPids.remove(pid)
+        persistPidSet(vkTurnPidFile(), ownedVkTurnPids)
+    }
+
+    private fun canonicalPathString(path: Path): String =
+        runCatching { path.toRealPath(LinkOption.NOFOLLOW_LINKS).toString() }
+            .getOrElse { path.toAbsolutePath().normalize().toString() }
+
+    private fun matchesExactExecutable(ph: ProcessHandle, allowedRealPaths: Set<String>): Boolean {
+        val cmd = ph.info().command().orElse(null) ?: return false
+        val actual = runCatching { canonicalPathString(Paths.get(cmd)) }.getOrNull() ?: return false
+        return allowedRealPaths.any { actual.equals(it, ignoreCase = true) }
+    }
+
+    private fun killAndWaitProcessHandle(ph: ProcessHandle, waitMs: Long = 800L): Boolean {
+        if (!ph.isAlive) return true
+        runQuietly { ph.destroy() }
+        val graceful = runCatching {
+            ph.onExit().get(minOf(400L, waitMs), TimeUnit.MILLISECONDS)
+            true
+        }.getOrDefault(!ph.isAlive)
+        if (graceful && !ph.isAlive) return true
+        runQuietly { ph.destroyForcibly() }
+        return runCatching {
+            ph.onExit().get(waitMs, TimeUnit.MILLISECONDS)
+            true
+        }.getOrDefault(!ph.isAlive)
+    }
+
+    /**
+     * Cleans up tracked orphan `winws2.exe`/`winws.exe` processes matching our exact bundled
+     * `zapret\bin\` executable real path (WIN-H5). Removes PID from `winws.pid` only after exit.
+     */
     fun cleanupZapretAndWinDivert(killAllWinws: Boolean = false) {
         if (!isElevated()) return
-        val pidsToKill = (ownedZapretPids + readPersistedZapretPids()).toSet()
-        for (pid in pidsToKill) {
-            // Only kill the PID if it is actually a winws2/winws process
-            val isWinws = runCatching {
-                val p = ProcessBuilder(system32Exe("tasklist.exe"), "/FI", "PID eq $pid", "/NH")
-                    .redirectErrorStream(true)
-                    .start()
-                val out = BufferedReader(InputStreamReader(p.inputStream, StandardCharsets.UTF_8)).use { it.readText() }
-                if (!p.waitFor(2, TimeUnit.SECONDS)) {
-                    p.destroyForcibly()
-                    false
-                } else {
-                    out.contains("winws2.exe", ignoreCase = true) || out.contains("winws.exe", ignoreCase = true)
-                }
-            }.getOrDefault(false)
-            if (isWinws) {
-                runSystemExeQuiet("taskkill.exe", "/F", "/PID", pid.toString(), timeoutSec = 3L)
+        val zapretDir = findZapretDir()
+        val allowedPaths = if (zapretDir != null) {
+            setOf(
+                canonicalPathString(zapretDir.resolve("bin").resolve("winws2.exe")),
+                canonicalPathString(zapretDir.resolve("bin").resolve("winws.exe")),
+            )
+        } else {
+            emptySet()
+        }
+        val pidsToCheck = (ownedZapretPids + readPersistedPids(zapretPidFile())).toSet()
+        var anyKilled = false
+        for (pid in pidsToCheck) {
+            val ph = ProcessHandle.of(pid).orElse(null)
+            if (ph == null || !ph.isAlive) {
+                ownedZapretPids.remove(pid)
+                continue
             }
-            ownedZapretPids.remove(pid)
+            val matchesOurs = allowedPaths.isNotEmpty() && matchesExactExecutable(ph, allowedPaths)
+            if (matchesOurs) {
+                anyKilled = true
+                if (killAndWaitProcessHandle(ph, 800L)) {
+                    ownedZapretPids.remove(pid)
+                }
+            } else {
+                // PID was reused by a foreign process or does not belong to our zapret binary; untrack safely.
+                ownedZapretPids.remove(pid)
+            }
         }
-        runQuietly { Files.deleteIfExists(zapretPidFile()) }
-        if (killAllWinws && pidsToKill.isEmpty()) {
-            // Only fall back to legacy global cleanup when explicitly requested and no PID was tracked
-            runSystemExeQuiet("taskkill.exe", "/F", "/IM", "winws2.exe", timeoutSec = 3L)
-            runSystemExeQuiet("taskkill.exe", "/F", "/IM", "winws.exe", timeoutSec = 3L)
-            runQuietly { Thread.sleep(150L) }
+        persistPidSet(zapretPidFile(), ownedZapretPids)
+
+        if (killAllWinws && pidsToCheck.isEmpty() && allowedPaths.isNotEmpty()) {
+            ProcessHandle.allProcesses().forEach { ph ->
+                if (matchesExactExecutable(ph, allowedPaths)) {
+                    anyKilled = true
+                    killAndWaitProcessHandle(ph, 800L)
+                }
+            }
         }
-        if (pidsToKill.isNotEmpty()) {
+        if (anyKilled) {
             runQuietly { Thread.sleep(150L) }
         }
         cleanupStaleWinDivertIfNoWinws()
+    }
+
+    /**
+     * Cleans up tracked orphan `vkturn-client.exe` processes by PID file + exact `toRealPath()` (WIN-H3/H5).
+     */
+    fun cleanupOrphanVkTurnProcesses(coreDir: Path, excludePid: Long = -1L): Int {
+        val targetReal = canonicalPathString(coreDir.resolve("vkturn-client.exe"))
+        val allowed = setOf(targetReal)
+        val tracked = (ownedVkTurnPids + readPersistedPids(vkTurnPidFile())).toSet()
+        var killed = 0
+        for (pid in tracked) {
+            if (pid == excludePid) continue
+            val ph = ProcessHandle.of(pid).orElse(null)
+            if (ph == null || !ph.isAlive) {
+                ownedVkTurnPids.remove(pid)
+                continue
+            }
+            if (matchesExactExecutable(ph, allowed)) {
+                if (killAndWaitProcessHandle(ph, 800L)) {
+                    ownedVkTurnPids.remove(pid)
+                    killed++
+                }
+            } else {
+                ownedVkTurnPids.remove(pid)
+            }
+        }
+        // Also scan for any untracked vkturn-client.exe running from our exact coreDir
+        runQuietly {
+            ProcessHandle.allProcesses().forEach { ph ->
+                val pid = ph.pid()
+                if (pid == excludePid) return@forEach
+                if (matchesExactExecutable(ph, allowed)) {
+                    if (killAndWaitProcessHandle(ph, 800L)) {
+                        ownedVkTurnPids.remove(pid)
+                        killed++
+                    }
+                }
+            }
+        }
+        persistPidSet(vkTurnPidFile(), ownedVkTurnPids)
+        return killed
     }
 
     /**
@@ -355,14 +499,9 @@ object WindowsSystemBridge {
             val p = ProcessBuilder(system32Exe("whoami.exe"), "/groups", "/fo", "csv", "/nh")
                 .redirectErrorStream(true)
                 .start()
-            val out = BufferedReader(InputStreamReader(p.inputStream, StandardCharsets.UTF_8)).use { it.readText() }
-            val finished = p.waitFor(3, TimeUnit.SECONDS)
-            if (!finished) {
-                p.destroyForcibly()
-                false
-            } else {
-                p.exitValue() == 0 && (out.contains("S-1-16-12288") || out.contains("S-1-16-16384"))
-            }
+            val (exit, out) = ExternalConflictGuard.readProcessOutputBounded(p, timeoutMs = 3000L, maxChars = 256 * 1024)
+                ?: return@runCatching false
+            exit == 0 && (out.contains("S-1-16-12288") || out.contains("S-1-16-16384"))
         }.getOrDefault(false)
         cachedIsElevated = result
         return result
@@ -374,12 +513,10 @@ object WindowsSystemBridge {
             val p = ProcessBuilder(system32Exe("whoami.exe"), "/user", "/fo", "csv", "/nh")
                 .redirectErrorStream(true)
                 .start()
-            val out = BufferedReader(InputStreamReader(p.inputStream, StandardCharsets.UTF_8)).use { it.readText().trim() }
-            if (!p.waitFor(3, TimeUnit.SECONDS)) {
-                p.destroyForcibly()
-                return@runCatching null
-            }
-            if (p.exitValue() != 0 || out.isEmpty()) return@runCatching null
+            val (exit, rawOut) = ExternalConflictGuard.readProcessOutputBounded(p, timeoutMs = 3000L, maxChars = 16 * 1024)
+                ?: return@runCatching null
+            val out = rawOut.trim()
+            if (exit != 0 || out.isEmpty()) return@runCatching null
             val sid = out.substringAfterLast(',').trim().trim('"')
             sid.takeIf { sidRegex.matches(it) }
         }.getOrNull()
@@ -387,28 +524,42 @@ object WindowsSystemBridge {
         return resolved
     }
 
+    internal fun sha256HexString(text: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        return md.digest(text.toByteArray(StandardCharsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+
+    internal fun shouldClearClipboardByHash(expectedHash: String?, currentClipboardText: String?): Boolean {
+        if (expectedHash.isNullOrEmpty() || currentClipboardText == null) return false
+        val actual = sha256HexString(currentClipboardText)
+        return MessageDigest.isEqual(
+            expectedHash.toByteArray(StandardCharsets.US_ASCII),
+            actual.toByteArray(StandardCharsets.US_ASCII),
+        )
+    }
+
     /**
-     * Copies text to the Windows clipboard. When [sensitive] is true, schedules a daemon
-     * auto-clear after 45s if the clipboard contents still match the copied secret.
-     * Note: Win32 `ExcludeClipboardContentFromMonitorProcessing` requires native API not
-     * exposed in pure JDK 17 Swing.
+     * Copies text to the Windows clipboard. When [sensitive] is true, stores ONLY the SHA-256
+     * digest (WIN-L2) and schedules a daemon auto-clear after 45s if the clipboard contents
+     * still hash-match the copied secret.
      */
     fun copyToClipboard(text: String, sensitive: Boolean = false): Boolean = runCatching {
         val sel = StringSelection(text)
         Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, sel)
         if (sensitive) {
-            lastClipboardSecret = text
+            val expectedHash = sha256HexString(text)
+            lastClipboardSecretHash = expectedHash
             clipboardTimer.schedule(object : TimerTask() {
                 override fun run() {
                     runQuietly {
-                        if (lastClipboardSecret != text) return@runQuietly
+                        if (lastClipboardSecretHash != expectedHash) return@runQuietly
                         val cb = Toolkit.getDefaultToolkit().systemClipboard
                         val cur = runCatching { cb.getData(DataFlavor.stringFlavor) as? String }.getOrNull()
-                        if (cur == text) {
+                        if (shouldClearClipboardByHash(expectedHash, cur)) {
                             val empty = StringSelection("")
                             cb.setContents(empty, empty)
                         }
-                        if (lastClipboardSecret == text) lastClipboardSecret = null
+                        if (lastClipboardSecretHash == expectedHash) lastClipboardSecretHash = null
                     }
                 }
             }, CLIPBOARD_CLEAR_DELAY_MS)
@@ -416,16 +567,162 @@ object WindowsSystemBridge {
         true
     }.getOrDefault(false)
 
+    // -------------------------------------------------------------------------
+    // Real ASTATAutostart Task Scheduler integration (WIN-M9, zero PowerShell)
+    // -------------------------------------------------------------------------
+
+    internal fun xmlEscape(raw: String): String = buildString(raw.length) {
+        for (ch in raw) {
+            when (ch) {
+                '&' -> append("&amp;")
+                '<' -> append("&lt;")
+                '>' -> append("&gt;")
+                '"' -> append("&quot;")
+                '\'' -> append("&apos;")
+                else -> append(ch)
+            }
+        }
+    }
+
+    internal fun buildAutostartTaskXml(userId: String, exePath: String, workDir: String): String {
+        require(userId.isNotBlank() && userId.none { it.code < 0x20 || it.code == 0x7F }) {
+            "Недопустимый идентификатор пользователя для задачи автозапуска"
+        }
+        require(exePath.isNotBlank() && !exePath.contains("..") && exePath.none { it.code < 0x20 || it.code == 0x7F }) {
+            "Недопустимый путь исполняемого файла для задачи автозапуска"
+        }
+        require(workDir.isNotBlank() && !workDir.contains("..") && workDir.none { it.code < 0x20 || it.code == 0x7F }) {
+            "Недопустимый рабочий каталог для задачи автозапуска"
+        }
+        val escUser = xmlEscape(userId)
+        val escExe = xmlEscape(exePath)
+        val escDir = xmlEscape(workDir)
+        return buildString {
+            append("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n")
+            append("<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n")
+            append("  <RegistrationInfo>\r\n")
+            append("    <Author>TheFunder</Author>\r\n")
+            append("    <Description>ASTAT ${CitrusCoreEngine.APP_VERSION}</Description>\r\n")
+            append("  </RegistrationInfo>\r\n")
+            append("  <Triggers>\r\n")
+            append("    <LogonTrigger>\r\n")
+            append("      <Enabled>true</Enabled>\r\n")
+            append("      <UserId>$escUser</UserId>\r\n")
+            append("    </LogonTrigger>\r\n")
+            append("  </Triggers>\r\n")
+            append("  <Principals>\r\n")
+            append("    <Principal id=\"Author\">\r\n")
+            append("      <UserId>$escUser</UserId>\r\n")
+            append("      <LogonType>InteractiveToken</LogonType>\r\n")
+            append("      <RunLevel>HighestAvailable</RunLevel>\r\n")
+            append("    </Principal>\r\n")
+            append("  </Principals>\r\n")
+            append("  <Settings>\r\n")
+            append("    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n")
+            append("    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n")
+            append("    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n")
+            append("    <AllowHardTerminate>true</AllowHardTerminate>\r\n")
+            append("    <StartWhenAvailable>false</StartWhenAvailable>\r\n")
+            append("    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n")
+            append("    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n")
+            append("    <Enabled>true</Enabled>\r\n")
+            append("    <Hidden>false</Hidden>\r\n")
+            append("    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n")
+            append("  </Settings>\r\n")
+            append("  <Actions Context=\"Author\">\r\n")
+            append("    <Exec>\r\n")
+            append("      <Command>$escExe</Command>\r\n")
+            append("      <Arguments>--minimized</Arguments>\r\n")
+            append("      <WorkingDirectory>$escDir</WorkingDirectory>\r\n")
+            append("    </Exec>\r\n")
+            append("  </Actions>\r\n")
+            append("</Task>\r\n")
+        }
+    }
+
+    internal fun encodeUtf16LeWithBom(text: String): ByteArray {
+        val body = text.toByteArray(StandardCharsets.UTF_16LE)
+        val out = ByteArray(2 + body.size)
+        out[0] = 0xFF.toByte()
+        out[1] = 0xFE.toByte()
+        System.arraycopy(body, 0, out, 2, body.size)
+        return out
+    }
+
+    fun isAutostartTaskEnabled(): Boolean = runCatching {
+        val p = ProcessBuilder(system32Exe("schtasks.exe"), "/Query", "/TN", AUTOSTART_TASK_NAME)
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+        if (!p.waitFor(3, TimeUnit.SECONDS)) {
+            p.destroyForcibly()
+            return@runCatching false
+        }
+        p.exitValue() == 0
+    }.getOrDefault(false)
+
+    fun setAutostartTaskEnabled(enabled: Boolean): Result<Unit> = runCatching {
+        if (!enabled) {
+            val p = ProcessBuilder(system32Exe("schtasks.exe"), "/Delete", "/TN", AUTOSTART_TASK_NAME, "/F")
+                .redirectErrorStream(true)
+                .start()
+            val (exit, out) = ExternalConflictGuard.readProcessOutputBounded(p, timeoutMs = 5000L, maxChars = 64 * 1024)
+                ?: error("Таймаут удаления задачи $AUTOSTART_TASK_NAME")
+            if (exit != 0 && !out.contains("cannot find", true) && !out.contains("не удается найти", true) && isAutostartTaskEnabled()) {
+                error("Не удалось удалить задачу $AUTOSTART_TASK_NAME (код $exit)")
+            }
+            return@runCatching
+        }
+
+        val currentCmd = ProcessHandle.current().info().command().orElse(null)
+            ?: error("Не удалось определить путь ASTAT.exe")
+        val exePath = Paths.get(currentCmd).toAbsolutePath()
+        if (!exePath.fileName?.toString().equals("ASTAT.exe", ignoreCase = true)) {
+            error("Автозапуск доступен только в установленной версии ASTAT.exe")
+        }
+        rejectReparsePoint(exePath)
+        val realExe = exePath.toRealPath(LinkOption.NOFOLLOW_LINKS)
+        val workDir = realExe.parent ?: error("Не удалось определить каталог ASTAT.exe")
+        val userSid = currentUserSid() ?: error("Не удалось определить SID пользователя")
+        val xmlBytes = encodeUtf16LeWithBom(
+            buildAutostartTaskXml(
+                userId = userSid,
+                exePath = realExe.toString(),
+                workDir = workDir.toString(),
+            ),
+        )
+        val xmlFile = runtimeDir().resolve("autostart-task.xml")
+        try {
+            writeProtectedFile(xmlFile, xmlBytes, adminOnlyWhenElevated = true)
+            val p = ProcessBuilder(
+                system32Exe("schtasks.exe"),
+                "/Create",
+                "/TN", AUTOSTART_TASK_NAME,
+                "/XML", xmlFile.toString(),
+                "/F",
+            )
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
+            if (!p.waitFor(5, TimeUnit.SECONDS)) {
+                p.destroyForcibly()
+                error("Таймаут создания задачи $AUTOSTART_TASK_NAME")
+            }
+            if (p.exitValue() != 0) {
+                error("schtasks вернул код ${p.exitValue()} (нужны права администратора)")
+            }
+        } finally {
+            runQuietly { Files.deleteIfExists(xmlFile) }
+        }
+    }
+
     fun readPacAutoConfigUrl(): String? = runCatching {
         val p = ProcessBuilder(system32Exe("reg.exe"), "query", REG_INET_KEY, "/v", "AutoConfigURL")
             .redirectErrorStream(true)
             .start()
-        val out = BufferedReader(InputStreamReader(p.inputStream, StandardCharsets.UTF_8)).use { it.readText() }
-        if (!p.waitFor(2, TimeUnit.SECONDS)) {
-            p.destroyForcibly()
-            return@runCatching null
-        }
-        if (p.exitValue() != 0) return@runCatching null
+        val (exit, out) = ExternalConflictGuard.readProcessOutputBounded(p, timeoutMs = 2000L, maxChars = 64 * 1024)
+            ?: return@runCatching null
+        if (exit != 0) return@runCatching null
         out.lineSequence()
             .map { it.trim() }
             .firstOrNull { it.startsWith("AutoConfigURL", ignoreCase = true) }
@@ -468,23 +765,22 @@ object WindowsSystemBridge {
         return srv == "127.0.0.1:$LEGACY_PROXY_PORT" && !legacyPortListening
     }
 
+    /**
+     * Terminates orphan `citrus.exe` processes from [coreDir] and waits up to 800ms for exit
+     * after `destroyForcibly()` so Wintun and `cache.db` handles are released (WIN-M7).
+     */
     fun cleanupOrphanCitrusProcesses(coreDir: Path, excludePid: Long = -1L): Int {
-        val targetExe = runCatching { coreDir.resolve("citrus.exe").toRealPath() }
-            .getOrElse { coreDir.resolve("citrus.exe").toAbsolutePath().normalize() }
+        val targetExe = canonicalPathString(coreDir.resolve("citrus.exe"))
+        val allowed = setOf(targetExe)
         var killed = 0
         runQuietly {
             ProcessHandle.allProcesses().forEach { ph ->
                 val pid = ph.pid()
                 if (pid == excludePid) return@forEach
-                val cmd = ph.info().command().orElse(null) ?: return@forEach
-                val matches = runCatching {
-                    val p = Paths.get(cmd)
-                    val norm = runCatching { p.toRealPath() }.getOrElse { p.toAbsolutePath().normalize() }
-                    norm.toString().equals(targetExe.toString(), ignoreCase = true)
-                }.getOrDefault(false)
-                if (matches) {
-                    runQuietly { ph.destroyForcibly() }
-                    killed++
+                if (matchesExactExecutable(ph, allowed)) {
+                    if (killAndWaitProcessHandle(ph, 800L)) {
+                        killed++
+                    }
                 }
             }
         }
@@ -531,8 +827,6 @@ object WindowsSystemBridge {
             } else {
                 true
             }
-            // Never save our own stale/legacy proxy as the "user's previous proxy", otherwise
-            // switching to TUN later would resurrect a dead loopback proxy (e.g. 127.0.0.1:17890).
             savedProxy = if (cur != null && isStaleAstatProxy(cur.enabled, cur.server, markers, legacyListening)) {
                 SavedProxy(0, null, null)
             } else {
@@ -563,7 +857,6 @@ object WindowsSystemBridge {
         proxyAppliedByUs = false
         appliedProxyServer = null
         val cur = readCurrentProxy()
-        // Only restore if the active proxy is still ours (don't clobber unrelated user changes!)
         if (cur == null || applied == null || cur.server.orEmpty() == applied) {
             val prevIsStale = prev != null && isStaleAstatProxy(
                 prev.enabled,
@@ -598,11 +891,8 @@ object WindowsSystemBridge {
         val p = ProcessBuilder(system32Exe("reg.exe"), "query", REG_INET_KEY)
             .redirectErrorStream(true)
             .start()
-        val out = BufferedReader(InputStreamReader(p.inputStream, StandardCharsets.UTF_8)).use { it.readText() }
-        if (!p.waitFor(3, TimeUnit.SECONDS)) {
-            p.destroyForcibly()
-            return@runCatching null
-        }
+        val (_, out) = ExternalConflictGuard.readProcessOutputBounded(p, timeoutMs = 3000L, maxChars = 64 * 1024)
+            ?: return@runCatching null
         var enabled = 0
         var server: String? = null
         var override: String? = null
@@ -660,22 +950,27 @@ object WindowsSystemBridge {
         }
     }
 
+    /**
+     * Broadcasts `INTERNET_OPTION_SETTINGS_CHANGED` (39) and `INTERNET_OPTION_REFRESH` (37)
+     * via the static SHA-256-verified helper `core/wininet-refresh.exe` — zero PowerShell,
+     * zero `Add-Type`/`csc.exe` compilation, zero temp `.cs`/`.dll` files in `%TEMP%` (WIN-H7).
+     */
     private fun refreshWinInet() {
-        // Note: pure JDK 17 lacks built-in WinInet / Foreign Function & Memory bindings.
-        // Invokes System32 PowerShell with absolute path and minimal flags to broadcast
-        // INTERNET_OPTION_SETTINGS_CHANGED (39) and INTERNET_OPTION_REFRESH (37).
         runQuietly {
-            val script = """
-                Add-Type -Namespace Win -Name Inet -MemberDefinition '[DllImport("wininet.dll")] public static extern bool InternetSetOption(IntPtr h, int o, IntPtr b, int l);';
-                [Win.Inet]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null;
-                [Win.Inet]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null;
-            """.trimIndent()
-            val psExe = system32Exe("WindowsPowerShell\\v1.0\\powershell.exe")
-            val p = ProcessBuilder(psExe, "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
+            val coreDir = findCoreDir() ?: return@runQuietly
+            val helper = coreDir.resolve("wininet-refresh.exe")
+            if (!AssetIntegrity.isRegularNonReparseFile(helper)) return@runQuietly
+            AssetIntegrity.verifyFile("core/wininet-refresh.exe", helper)
+            val realHelper = helper.toRealPath(LinkOption.NOFOLLOW_LINKS)
+            val p = ProcessBuilder(realHelper.toString())
+                .directory(coreDir.toFile())
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .start()
-            if (!p.waitFor(3, TimeUnit.SECONDS)) p.destroyForcibly()
+            if (!p.waitFor(2, TimeUnit.SECONDS)) {
+                p.destroyForcibly()
+                p.waitFor(500, TimeUnit.MILLISECONDS)
+            }
         }
     }
 
@@ -722,13 +1017,6 @@ object WindowsSystemBridge {
         }
     }
 
-    /**
-     * Atomically writes [bytes] to [path] inside a protected directory:
-     * 1. Rejects symlinks/junctions on directory and target.
-     * 2. Creates a randomized temp file (`Files.createTempFile`).
-     * 3. Applies strict SID-based ACLs *before* writing any bytes (fails closed on error).
-     * 4. Atomically moves into place.
-     */
     fun writeProtectedFile(path: Path, bytes: ByteArray, adminOnlyWhenElevated: Boolean = true) {
         val parent = path.toAbsolutePath().parent
             ?: throw SecurityException("Missing parent directory for ${path.fileName}")
@@ -841,32 +1129,40 @@ object WindowsSystemBridge {
             onLog("Zapret DPI требует запуска от имени администратора")
             return null
         }
-        val realDir = runCatching { dir.toRealPath() }.getOrElse { dir.toAbsolutePath().normalize() }
+        val realDir = runCatching { dir.toRealPath(LinkOption.NOFOLLOW_LINKS) }.getOrNull() ?: run {
+            onLog("Каталог zapret недоступен или является ссылкой")
+            return null
+        }
         val batPath = realDir.resolve("$presetId.bat").normalize()
-        if (!batPath.startsWith(realDir) || !batPath.exists() || !batPath.isRegularFile()) {
+        if (!batPath.startsWith(realDir) || !AssetIntegrity.isRegularNonReparseFile(batPath)) {
             onLog("Профиль не найден: $presetId.bat")
             return null
         }
-        val realBat = runCatching { batPath.toRealPath() }.getOrNull() ?: return null
+        val realBat = runCatching { batPath.toRealPath(LinkOption.NOFOLLOW_LINKS) }.getOrNull() ?: return null
         if (!realBat.startsWith(realDir) || !realBat.name.endsWith(".bat", true) || realBat.name.equals("service.bat", true)) {
             onLog("Профиль выходит за пределы каталога zapret")
             return null
         }
-        val winwsExe = runCatching { realDir.resolve("bin").resolve("winws2.exe").toRealPath() }.getOrNull()
-        if (winwsExe == null || !winwsExe.startsWith(realDir.resolve("bin"))) {
+        val binDir = realDir.resolve("bin")
+        val luaDir = realDir.resolve("lua")
+        val listsDir = realDir.resolve("lists")
+        val winwsExe = runCatching { binDir.resolve("winws2.exe").toRealPath(LinkOption.NOFOLLOW_LINKS) }.getOrNull()
+        if (winwsExe == null || !winwsExe.startsWith(binDir)) {
             onLog("zapret/bin/winws2.exe не найден или недоступен")
             return null
         }
-        val binDir = realDir.resolve("bin")
-        val luaDir = realDir.resolve("lua")
-        // Fail-closed SHA-256 verification of Zapret binaries, target preset, and all Lua scripts
+        // Fail-closed SHA-256 verification of Zapret binaries, fake payloads (.bin), lists, preset, and Lua scripts (WIN-L1)
         runCatching {
             AssetIntegrity.verifyFile("zapret/bin/winws2.exe", winwsExe)
             AssetIntegrity.verifyFile("zapret/bin/WinDivert.dll", binDir.resolve("WinDivert.dll"))
             AssetIntegrity.verifyFile("zapret/bin/WinDivert64.sys", binDir.resolve("WinDivert64.sys"))
             AssetIntegrity.verifyFile("zapret/bin/cygwin1.dll", binDir.resolve("cygwin1.dll"))
             AssetIntegrity.verifyFile("zapret/${realBat.name}", realBat)
+            AssetIntegrity.verifyDirectoryFiles(binDir, "zapret/bin", ".bin")
             AssetIntegrity.verifyDirectoryFiles(luaDir, "zapret/lua", ".lua")
+            if (Files.exists(listsDir, LinkOption.NOFOLLOW_LINKS)) {
+                AssetIntegrity.verifyDirectoryFiles(listsDir, "zapret/lists", "")
+            }
         }.onFailure { err ->
             onLog("Проверка целостности Zapret не пройдена: ${err.message}")
             return null
@@ -888,6 +1184,20 @@ object WindowsSystemBridge {
         }.getOrNull()
     }
 
+    /**
+     * Resolves [rawPath] strictly via `toRealPath(LinkOption.NOFOLLOW_LINKS)` and verifies
+     * that neither the target nor any path segment is a symlink/reparse point and that the
+     * resolved file stays inside [allowedBaseRealDir] (WIN-L1).
+     */
+    private fun resolveSafeRealFile(rawPath: String, allowedBaseRealDir: Path, requiredExt: String? = null): Path? {
+        val candidate = runCatching { Paths.get(rawPath) }.getOrNull() ?: return null
+        if (!AssetIntegrity.isRegularNonReparseFile(candidate)) return null
+        val realFile = runCatching { candidate.toRealPath(LinkOption.NOFOLLOW_LINKS) }.getOrNull() ?: return null
+        if (!realFile.startsWith(allowedBaseRealDir)) return null
+        if (requiredExt != null && !realFile.name.endsWith(requiredExt, ignoreCase = true)) return null
+        return realFile
+    }
+
     internal fun extractWinwsArgs(batPath: Path, zapretDir: Path): List<String> {
         val size = runCatching { Files.size(batPath) }.getOrDefault(Long.MAX_VALUE)
         if (size <= 0L || size > MAX_BAT_BYTES) return emptyList()
@@ -899,15 +1209,19 @@ object WindowsSystemBridge {
             .trim()
             .removePrefix("\"")
             .trim()
-        val normZapret = zapretDir.toAbsolutePath().normalize()
-        val binDir = normZapret.resolve("bin")
-        val listsDir = normZapret.resolve("lists")
-        val luaDir = normZapret.resolve("lua")
+        val realZapret = runCatching { zapretDir.toRealPath(LinkOption.NOFOLLOW_LINKS) }.getOrNull() ?: return emptyList()
+        val binDir = realZapret.resolve("bin")
+        val listsDir = realZapret.resolve("lists")
+        val luaDir = realZapret.resolve("lua")
+        val realBinDir = runCatching { binDir.toRealPath(LinkOption.NOFOLLOW_LINKS) }.getOrNull()
+        val realListsDir = runCatching { listsDir.toRealPath(LinkOption.NOFOLLOW_LINKS) }.getOrNull()
+        val realLuaDir = runCatching { luaDir.toRealPath(LinkOption.NOFOLLOW_LINKS) }.getOrNull()
+
         val expanded = afterExe
             .replace("%BIN%", binDir.toString() + "\\", true)
             .replace("%LISTS%", listsDir.toString() + "\\", true)
             .replace("%LUA%", luaDir.toString() + "\\", true)
-            .replace("%~dp0", normZapret.toString() + "\\", true)
+            .replace("%~dp0", realZapret.toString() + "\\", true)
             .replace("%GameFilter%", "1024-65535", true)
             .replace("%GameFilterTCP%", "1024-65535", true)
             .replace("%GameFilterUDP%", "1024-65535", true)
@@ -938,28 +1252,33 @@ object WindowsSystemBridge {
             }
         }
         val filtered = mutableListOf<String>()
+        val declaredTemplates = mutableSetOf<String>()
         for (tok in tokens) {
-            // Drop standalone unexpanded %VAR% placeholders (compatibility with optional env vars)
             if (unexpandedVarRegex.matches(tok)) continue
-            // Reject shell redirection/operators and embedded unexpanded %VAR% inside flags (e.g. --arg=%VAR%)
             if (tok.startsWith(">") || tok.startsWith("<") || tok == "|" || tok == "&" || tok == "&&") continue
             if (unexpandedVarRegex.containsMatchIn(tok)) return emptyList()
-            // Strict CLI flag allowlist
             val flagName = tok.substringBefore('=').lowercase(Locale.ROOT)
             if (flagName !in allowedWinwsFlags) return emptyList()
             val hasValue = tok.contains('=')
             val value = if (hasValue) tok.substringAfter('=') else ""
             when (flagName) {
+                "--template" -> {
+                    if (!hasValue || !templateNameRegex.matches(value)) return emptyList()
+                    declaredTemplates.add(value)
+                }
+                "--import" -> {
+                    // In winws2 (zapret2), --import=<name> references an earlier inline --template=<name>
+                    // (NOT a file path). Reject any path-like value or undeclared template name!
+                    if (!hasValue || !templateNameRegex.matches(value) || value !in declaredTemplates) return emptyList()
+                }
                 "--lua-init" -> {
                     if (!hasValue) return emptyList()
                     if (value == ALLOWED_ZERO256_LUA_INIT) {
                         // Benign static buffer initializer used in bundled presets
                     } else if (value.startsWith("@")) {
-                        val refPath = runCatching { Paths.get(value.substring(1)).toAbsolutePath().normalize() }.getOrNull()
-                            ?: return emptyList()
-                        if (!refPath.startsWith(luaDir) || !refPath.name.endsWith(".lua", true)) return emptyList()
+                        val base = realLuaDir ?: return emptyList()
+                        resolveSafeRealFile(value.substring(1), base, requiredExt = ".lua") ?: return emptyList()
                     } else {
-                        // Reject arbitrary inline Lua code execution
                         return emptyList()
                     }
                 }
@@ -969,18 +1288,16 @@ object WindowsSystemBridge {
                 }
                 "--hostlist", "--hostlist-exclude", "--ipset", "--ipset-exclude" -> {
                     if (!hasValue) return emptyList()
-                    val refPath = runCatching { Paths.get(value).toAbsolutePath().normalize() }.getOrNull()
-                        ?: return emptyList()
-                    if (!refPath.startsWith(listsDir)) return emptyList()
+                    val base = realListsDir ?: return emptyList()
+                    resolveSafeRealFile(value, base) ?: return emptyList()
                 }
                 "--blob" -> {
                     if (!hasValue) return emptyList()
                     if (!blobHexRegex.matches(value)) {
                         val rawRef = value.substringAfter(':', missingDelimiterValue = "")
                         if (!rawRef.startsWith("@")) return emptyList()
-                        val refPath = runCatching { Paths.get(rawRef.substring(1)).toAbsolutePath().normalize() }.getOrNull()
-                            ?: return emptyList()
-                        if (!refPath.startsWith(binDir)) return emptyList()
+                        val base = realBinDir ?: return emptyList()
+                        resolveSafeRealFile(rawRef.substring(1), base) ?: return emptyList()
                     }
                 }
             }

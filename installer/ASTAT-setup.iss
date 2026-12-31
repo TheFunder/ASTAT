@@ -1,5 +1,5 @@
 #define MyAppName "ASTAT"
-#define MyAppVersion "6.2.3"
+#define MyAppVersion "6.2.4"
 #define MyAppPublisher "TheFunder"
 #define MyAppURL "https://github.com/TheFunder/ASTAT"
 #define MyAppExeName "ASTAT.exe"
@@ -102,6 +102,189 @@ Type: filesandordirs; Name: "{app}\core"
 Type: filesandordirs; Name: "{app}\zapret"
 
 [Code]
+type
+  TServiceStatus = record
+    dwServiceType: DWORD;
+    dwCurrentState: DWORD;
+    dwControlsAccepted: DWORD;
+    dwWin32ExitCode: DWORD;
+    dwServiceSpecificExitCode: DWORD;
+    dwCheckPoint: DWORD;
+    dwWaitHint: DWORD;
+  end;
+
+const
+  SC_MANAGER_CONNECT = $0001;
+  SERVICE_QUERY_STATUS = $0004;
+  SERVICE_STOPPED = 1;
+  PROCESS_QUERY_LIMITED_INFORMATION = $1000;
+  TOKEN_QUERY = $0008;
+  TokenUserInfoClass = 1;
+
+function OpenSCManagerW(lpMachineName: DWORD; lpDatabaseName: String; dwDesiredAccess: DWORD): THandle;
+  external 'OpenSCManagerW@advapi32.dll stdcall';
+function OpenServiceW(hSCManager: THandle; lpServiceName: String; dwDesiredAccess: DWORD): THandle;
+  external 'OpenServiceW@advapi32.dll stdcall';
+function QueryServiceStatus(hService: THandle; var lpServiceStatus: TServiceStatus): BOOL;
+  external 'QueryServiceStatus@advapi32.dll stdcall';
+function CloseServiceHandle(hSCObject: THandle): BOOL;
+  external 'CloseServiceHandle@advapi32.dll stdcall';
+
+function GetShellWindow(): THandle;
+  external 'GetShellWindow@user32.dll stdcall';
+function GetWindowThreadProcessId(hWnd: THandle; var lpdwProcessId: DWORD): DWORD;
+  external 'GetWindowThreadProcessId@user32.dll stdcall';
+function OpenProcess(dwDesiredAccess: DWORD; bInheritHandle: BOOL; dwProcessId: DWORD): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function GetCurrentProcess(): THandle;
+  external 'GetCurrentProcess@kernel32.dll stdcall';
+function CloseHandle(hObject: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+function OpenProcessToken(ProcessHandle: THandle; DesiredAccess: DWORD; var TokenHandle: THandle): BOOL;
+  external 'OpenProcessToken@advapi32.dll stdcall';
+function GetTokenInformationBuf(TokenHandle: THandle; TokenInformationClass: DWORD; var TokenInformation: DWORD; TokenInformationLength: DWORD; var ReturnLength: DWORD): BOOL;
+  external 'GetTokenInformation@advapi32.dll stdcall';
+function ConvertSidToStringSidW(Sid: DWORD; var StringSid: DWORD): BOOL;
+  external 'ConvertSidToStringSidW@advapi32.dll stdcall';
+function lstrcpynW(lpString1: String; lpString2: DWORD; iMaxLength: Integer): DWORD;
+  external 'lstrcpynW@kernel32.dll stdcall';
+function LocalFree(hMem: DWORD): DWORD;
+  external 'LocalFree@kernel32.dll stdcall';
+
+function ResolveTokenUserSid(hToken: THandle): String;
+var
+  Buf: array[0..63] of DWORD;
+  RetLen, SidPtr, StrPtr: DWORD;
+  NullPos: Integer;
+  OutBuf: String;
+begin
+  Result := '';
+  RetLen := 0;
+  if not GetTokenInformationBuf(hToken, TokenUserInfoClass, Buf[0], 256, RetLen) then
+    Exit;
+  // On 32-bit Inno Setup stub, TOKEN_USER.User.Sid pointer sits at offset 0 (4-byte aligned DWORD)
+  SidPtr := Buf[0];
+  if SidPtr = 0 then
+    Exit;
+  StrPtr := 0;
+  if ConvertSidToStringSidW(SidPtr, StrPtr) then
+  begin
+    if StrPtr <> 0 then
+    begin
+      try
+        SetLength(OutBuf, 128);
+        if lstrcpynW(OutBuf, StrPtr, 128) <> 0 then
+        begin
+          NullPos := Pos(#0, OutBuf);
+          if NullPos > 0 then
+            Result := Trim(Copy(OutBuf, 1, NullPos - 1))
+          else
+            Result := Trim(OutBuf);
+        end;
+      finally
+        LocalFree(StrPtr);
+      end;
+    end;
+  end;
+end;
+
+function ResolveInteractiveUserId(): String;
+var
+  ShellWnd, hProc, hToken: THandle;
+  ShellPid: DWORD;
+  UserDomain, UserName: String;
+begin
+  Result := '';
+  // Prefer the interactive shell (explorer.exe) token SID: handles UAC over-the-shoulder & MSA (WIN-M8)
+  ShellWnd := GetShellWindow();
+  if ShellWnd <> 0 then
+  begin
+    ShellPid := 0;
+    GetWindowThreadProcessId(ShellWnd, ShellPid);
+    if ShellPid <> 0 then
+    begin
+      hProc := OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, ShellPid);
+      if hProc <> 0 then
+      begin
+        try
+          hToken := 0;
+          if OpenProcessToken(hProc, TOKEN_QUERY, hToken) then
+          begin
+            try
+              Result := ResolveTokenUserSid(hToken);
+            finally
+              CloseHandle(hToken);
+            end;
+          end;
+        finally
+          CloseHandle(hProc);
+        end;
+      end;
+    end;
+  end;
+
+  // Fallback 1: current process token SID (works for MSA/EntraID in silent or session-0 installs)
+  if Result = '' then
+  begin
+    hToken := 0;
+    if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, hToken) then
+    begin
+      try
+        Result := ResolveTokenUserSid(hToken);
+      finally
+        CloseHandle(hToken);
+      end;
+    end;
+  end;
+
+  // Fallback 2: DOMAIN\User environment variables
+  if Result = '' then
+  begin
+    UserDomain := GetEnv('USERDOMAIN');
+    UserName := GetEnv('USERNAME');
+    if UserDomain <> '' then
+      Result := UserDomain + '\' + UserName
+    else
+      Result := UserName;
+  end;
+end;
+
+function IsServiceStoppedOrMissing(const SvcName: String): Boolean;
+var
+  hScm, hSvc: THandle;
+  Status: TServiceStatus;
+begin
+  Result := True;
+  hScm := OpenSCManagerW(0, 'ServicesActive', SC_MANAGER_CONNECT);
+  if hScm = 0 then
+    Exit;
+  try
+    hSvc := OpenServiceW(hScm, SvcName, SERVICE_QUERY_STATUS);
+    if hSvc = 0 then
+      Exit; // Missing service (ERROR_SERVICE_DOES_NOT_EXIST) counts as stopped
+    try
+      if QueryServiceStatus(hSvc, Status) then
+        Result := (Status.dwCurrentState = SERVICE_STOPPED);
+    finally
+      CloseServiceHandle(hSvc);
+    end;
+  finally
+    CloseServiceHandle(hScm);
+  end;
+end;
+
+procedure WaitForServiceStopped(const SvcName: String; const MaxWaitMs: Integer);
+var
+  Elapsed: Integer;
+begin
+  Elapsed := 0;
+  while (Elapsed < MaxWaitMs) and (not IsServiceStoppedOrMissing(SvcName)) do
+  begin
+    Sleep(150);
+    Elapsed := Elapsed + 150;
+  end;
+end;
+
 function XmlEscape(const S: String): String;
 begin
   Result := S;
@@ -279,7 +462,9 @@ begin
 
   Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "ASTATElevated" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "ASTATAutostart" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(400);
+  // WIN-M8: poll WinDivert / WinDivert14 until stopped (up to 3s each) before [InstallDelete] removes WinDivert64.sys
+  WaitForServiceStopped('WinDivert', 3000);
+  WaitForServiceStopped('WinDivert14', 3000);
   Result := '';
 end;
 
@@ -305,7 +490,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  AppDir, ExePath, UserDomain, UserName, UserId: String;
+  AppDir, ExePath, UserId: String;
   TaskExitCode: Integer;
 begin
   if CurStep = ssPostInstall then
@@ -314,12 +499,7 @@ begin
     ExePath := AppDir + '\{#MyAppExeName}';
     HardenInstallAcl(AppDir);
 
-    UserDomain := GetEnv('USERDOMAIN');
-    UserName := GetEnv('USERNAME');
-    if UserDomain <> '' then
-      UserId := UserDomain + '\' + UserName
-    else
-      UserId := UserName;
+    UserId := ResolveInteractiveUserId();
 
     // Register tasks via schtasks.exe /Create /XML (UTF-16LE with BOM) with strict XML escaping — zero PowerShell (H-01)
     if not RegisterTaskFromXml('ASTATElevated', UserId, ExePath, AppDir, False, TaskExitCode) then

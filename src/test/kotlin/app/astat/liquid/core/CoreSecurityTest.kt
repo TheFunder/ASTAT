@@ -5,6 +5,9 @@ import app.astat.liquid.model.RuleAction
 import app.astat.liquid.model.RuleKind
 import app.astat.liquid.model.ServerNode
 import app.astat.liquid.model.VpnUiState
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.util.Base64
 import kotlin.test.Test
@@ -191,6 +194,8 @@ class CoreSecurityTest {
     fun extractWinwsArgsStripsUnexpandedYoutubeVarsAndHandlesBlankLines() {
         val dir = Files.createTempDirectory("astat-zapret-test")
         try {
+            val luaDir = dir.resolve("lua").also { Files.createDirectories(it) }
+            Files.writeString(luaDir.resolve("blobs.lua"), "-- dummy lua\n")
             val bat = dir.resolve("general-test.bat")
             Files.writeString(
                 bat,
@@ -210,8 +215,7 @@ class CoreSecurityTest {
             assertFalse(args.any { it.contains("%YoutubeWSProfile%") })
             assertFalse(args.any { it.contains("%UnknownCustomVar%") })
         } finally {
-            Files.deleteIfExists(dir.resolve("general-test.bat"))
-            Files.deleteIfExists(dir)
+            dir.toFile().deleteRecursively()
         }
     }
 
@@ -565,10 +569,288 @@ winws2.exe --lua-init="zero256=string.rep(string.char(0),256)" --wf-tcp-out=443"
 
     @Test
     fun updateVersionCheckRejectsPrereleases() {
-        assertTrue(CitrusCoreEngine.isNewerSemver("v6.2.4", "6.2.3"))
-        assertFalse(CitrusCoreEngine.isNewerSemver("v6.2.3", "6.2.3"))
-        assertFalse(CitrusCoreEngine.isNewerSemver("v6.2.2", "6.2.3"))
-        assertFalse(CitrusCoreEngine.isNewerSemver("v6.3.0-alpha.1", "6.2.3"))
+        assertTrue(CitrusCoreEngine.isNewerSemver("v6.2.5", "6.2.4"))
+        assertFalse(CitrusCoreEngine.isNewerSemver("v6.2.4", "6.2.4"))
+        assertFalse(CitrusCoreEngine.isNewerSemver("v6.2.3", "6.2.4"))
+        assertFalse(CitrusCoreEngine.isNewerSemver("v6.3.0-alpha.1", "6.2.4"))
+    }
+
+    // -------------------------------------------------------------------------
+    // v6.2.4 Leak / Security Hardening Regression Tests
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun dpapiRoundTripHandlesPayloadOver512KbWithoutPipeDeadlock() {
+        if (!System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)) return
+        val sb = StringBuilder(620 * 1024)
+        repeat(7200) { i ->
+            sb.append("""{"idx":$i,"pad":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},""")
+        }
+        val payload = sb.toString()
+        assertTrue(payload.length > 512 * 1024)
+        val enc = WindowsDpapiStorage.protectUtf8(payload)
+        assertNotNull(enc, "DPAPI protectUtf8 must succeed on >512KB payload")
+        assertTrue(WindowsDpapiStorage.isEncrypted(enc))
+        val dec = WindowsDpapiStorage.unprotectUtf8(enc)
+        assertEquals(payload, dec)
+    }
+
+    @Test
+    fun saveStateIsFailClosedAndPreservesExistingEncryptedFile() {
+        val dir = Files.createTempDirectory("astat-failclosed-state")
+        try {
+            val statePath = dir.resolve("state.json")
+            val sentinel = "ASTAT-DPAPI-V1:PREVIOUS_ENCRYPTED_BLOB"
+            Files.writeString(statePath, sentinel)
+            val data = PersistedAppData(selectedNodeId = "secret-node-1")
+
+            assertFalse(SubscriptionParser.saveStateWithProtector(statePath, data) { null })
+            assertEquals(sentinel, Files.readString(statePath), "Existing encrypted file must remain untouched")
+
+            assertFalse(SubscriptionParser.saveStateWithProtector(statePath, data) { "{\"plaintext\":true}" })
+            assertEquals(sentinel, Files.readString(statePath), "Unencrypted return value must be rejected")
+
+            assertTrue(SubscriptionParser.saveStateWithProtector(statePath, data) { "ASTAT-DPAPI-V1:NEW_BLOB" })
+            assertEquals("ASTAT-DPAPI-V1:NEW_BLOB", Files.readString(statePath))
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun subscriptionRefreshNeverResurrectsDeletedSubscription() {
+        val keptNode = ServerNode("n-kept", "DE", "DE", "Frankfurt", "DE", "VLESS", "TCP", "TLS", "de.test", "de.test:443", 20, 0, "sub-kept")
+        val keptSub = app.astat.liquid.model.Subscription("sub-kept", "Kept", "url", "now", 1, 0f, 0f, "—")
+        val state = VpnUiState(subscriptions = listOf(keptSub), nodes = listOf(keptNode), selectedNodeId = "n-kept")
+        val staleNode = keptNode.copy(id = "n-deleted", subscriptionId = "sub-deleted")
+        val fetched = SubscriptionFetchOutput(nodes = listOf(staleNode), title = "Zombie", usedBytes = 1L, totalBytes = 2L, expireTs = null)
+
+        val after = CitrusCoreEngine.applySubscriptionRefreshResult(state, "sub-deleted", fetched, "12:00")
+        assertEquals(state, after)
+        assertTrue(after.nodes.none { it.id == "n-deleted" })
+        assertTrue(after.subscriptions.none { it.id == "sub-deleted" })
+    }
+
+    @Test
+    fun updateRedirectAllowlistEnforcesHttpsGithubHostsAndHopLimit() {
+        assertTrue(CitrusCoreEngine.isAllowedUpdateUrl("https://api.github.com/repos/TheFunder/ASTAT/releases/latest", allowApiHost = true))
+        assertFalse(CitrusCoreEngine.isAllowedUpdateUrl("https://api.github.com/repos/EvilOrg/Repo/releases/latest", allowApiHost = true))
+        assertTrue(CitrusCoreEngine.isAllowedUpdateUrl("https://github.com/TheFunder/ASTAT/releases/download/v6.2.4/manifest.json"))
+        assertTrue(CitrusCoreEngine.isAllowedUpdateUrl("https://objects.githubusercontent.com/github-production-release-asset/123"))
+        assertTrue(CitrusCoreEngine.isAllowedUpdateUrl("https://release-assets.githubusercontent.com/github-production-release-asset/456"))
+
+        val rejected = listOf(
+            "http://github.com/TheFunder/ASTAT/releases/latest",
+            "https://evil.example.com/manifest.json",
+            "https://github.com/EvilOrg/ASTAT/releases/latest",
+            "https://user:pass@objects.githubusercontent.com/x",
+            "https://objects.githubusercontent.com:8443/x",
+        )
+        for (url in rejected) {
+            assertFalse(CitrusCoreEngine.isAllowedUpdateUrl(url), "Should reject update URL: $url")
+        }
+
+        // Valid redirect chain
+        val hops = mutableListOf<String>()
+        val body = CitrusCoreEngine.fetchWithAllowlistedRedirects(
+            initialUrl = "https://github.com/TheFunder/ASTAT/releases/download/v6.2.4/manifest.json",
+            execute = { u ->
+                hops += u
+                if (u.startsWith("https://github.com/")) {
+                    302 to mapOf("Location" to "https://objects.githubusercontent.com/asset/1")
+                } else {
+                    200 to emptyMap()
+                }
+            },
+            readBody = { "OK:$it" },
+        )
+        assertEquals(2, hops.size)
+        assertEquals("OK:https://objects.githubusercontent.com/asset/1", body)
+
+        // Blocked redirect host
+        assertFailsWith<SecurityException> {
+            CitrusCoreEngine.fetchWithAllowlistedRedirects(
+                initialUrl = "https://github.com/TheFunder/ASTAT/releases/download/v6.2.4/manifest.json",
+                execute = { 302 to mapOf("Location" to "https://attacker.example/evil") },
+                readBody = { "bad" },
+            )
+        }
+
+        // Excessive redirects (>5)
+        var counter = 0
+        assertFailsWith<IllegalStateException> {
+            CitrusCoreEngine.fetchWithAllowlistedRedirects(
+                initialUrl = "https://github.com/TheFunder/ASTAT/releases/download/v6.2.4/manifest.json",
+                execute = {
+                    counter++
+                    302 to mapOf("Location" to "https://objects.githubusercontent.com/hop/$counter")
+                },
+                readBody = { "never" },
+            )
+        }
+    }
+
+    @Test
+    fun extractWinwsArgsValidatesImportTemplatesAndRealPaths() {
+        val dir = Files.createTempDirectory("astat-zapret-import-test")
+        try {
+            val listsDir = dir.resolve("lists").also { Files.createDirectories(it) }
+            val binDir = dir.resolve("bin").also { Files.createDirectories(it) }
+            val luaDir = dir.resolve("lua").also { Files.createDirectories(it) }
+            Files.writeString(listsDir.resolve("list-general.txt"), "example.com\n")
+            Files.writeString(binDir.resolve("stun.bin"), "bin")
+            Files.writeString(luaDir.resolve("blobs.lua"), "-- ok")
+
+            val validBat = dir.resolve("valid.bat")
+            Files.writeString(
+                validBat,
+                """
+                @echo off
+                winws2.exe --template=i --hostlist="%LISTS%list-general.txt" --blob=s1:@"%BIN%stun.bin" --lua-init=@"%LUA%blobs.lua" --new --import=i --wf-tcp-out=443
+                """.trimIndent(),
+            )
+            val parsed = WindowsSystemBridge.extractWinwsArgs(validBat, dir)
+            assertTrue(parsed.contains("--import=i"))
+
+            // Undeclared template rejected
+            val undeclared = dir.resolve("undeclared.bat")
+            Files.writeString(undeclared, "@echo off\nwinws2.exe --import=missing --wf-tcp-out=443")
+            assertTrue(WindowsSystemBridge.extractWinwsArgs(undeclared, dir).isEmpty())
+
+            // Path-like --import rejected
+            val pathImport = dir.resolve("path-import.bat")
+            Files.writeString(pathImport, "@echo off\nwinws2.exe --import=C:\\evil.txt --wf-tcp-out=443")
+            assertTrue(WindowsSystemBridge.extractWinwsArgs(pathImport, dir).isEmpty())
+
+            // Traversal / outside directory rejected
+            val outsideFile = Files.createTempFile("astat-outside", ".txt")
+            try {
+                val escapeBat = dir.resolve("escape.bat")
+                Files.writeString(escapeBat, "@echo off\nwinws2.exe --hostlist=\"$outsideFile\" --wf-tcp-out=443")
+                assertTrue(WindowsSystemBridge.extractWinwsArgs(escapeBat, dir).isEmpty())
+            } finally {
+                Files.deleteIfExists(outsideFile)
+            }
+
+            // Missing file rejected (fail-closed)
+            val missingBat = dir.resolve("missing.bat")
+            Files.writeString(missingBat, "@echo off\nwinws2.exe --hostlist=\"%LISTS%does-not-exist.txt\" --wf-tcp-out=443")
+            assertTrue(WindowsSystemBridge.extractWinwsArgs(missingBat, dir).isEmpty())
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun allBundledZapretPresetsParseCleanly() {
+        val zapretDir = WindowsSystemBridge.findZapretDir() ?: return
+        val bats = Files.list(zapretDir).use { stream ->
+            stream.filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(".bat", true) && !it.fileName.toString().equals("service.bat", true) }
+                .toList()
+        }
+        assertTrue(bats.isNotEmpty(), "Expected bundled zapret presets")
+        for (bat in bats) {
+            val args = WindowsSystemBridge.extractWinwsArgs(bat, zapretDir)
+            assertTrue(args.isNotEmpty(), "Bundled zapret preset failed strict validation: ${bat.fileName}")
+        }
+    }
+
+    @Test
+    fun clipboardSecretComparisonUsesSha256HashOnly() {
+        val secret = "vless://super-secret-token@example.com:443#Test"
+        val digest = WindowsSystemBridge.sha256HexString(secret)
+        assertEquals(64, digest.length)
+        assertFalse(digest.contains("super-secret"))
+        assertTrue(WindowsSystemBridge.shouldClearClipboardByHash(digest, secret))
+        assertFalse(WindowsSystemBridge.shouldClearClipboardByHash(digest, "different text"))
+        assertFalse(WindowsSystemBridge.shouldClearClipboardByHash(null, secret))
+    }
+
+    @Test
+    fun assetIntegrityWalksNestedSubdirectoriesAndRejectsTampering() {
+        val dir = Files.createTempDirectory("astat-walk-test")
+        try {
+            val nested = dir.resolve("sub").also { Files.createDirectories(it) }
+            val f1 = dir.resolve("a.lua").also { Files.writeString(it, "lua1") }
+            val f2 = nested.resolve("b.lua").also { Files.writeString(it, "lua2") }
+            val manifest = AssetIntegrity.parseManifestText(
+                "${AssetIntegrity.sha256Hex(f1)}  zapret/lua/a.lua\n" +
+                    "${AssetIntegrity.sha256Hex(f2)}  zapret/lua/sub/b.lua\n",
+            )
+            AssetIntegrity.verifyDirectoryFiles(dir, "zapret/lua", ".lua", manifest)
+
+            // Tampering inside nested directory must fail closed
+            Files.writeString(f2, "tampered")
+            assertFailsWith<SecurityException> {
+                AssetIntegrity.verifyDirectoryFiles(dir, "zapret/lua", ".lua", manifest)
+            }
+            Files.writeString(f2, "lua2")
+
+            // Unlisted drop-in inside nested directory must fail closed
+            Files.writeString(nested.resolve("evil.lua"), "os.execute('calc')")
+            assertFailsWith<SecurityException> {
+                AssetIntegrity.verifyDirectoryFiles(dir, "zapret/lua", ".lua", manifest)
+            }
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun autostartTaskXmlEscapesSpecialCharsAndUsesUtf16LeBom() {
+        val xml = WindowsSystemBridge.buildAutostartTaskXml(
+            userId = "S-1-5-21-123-456-789-1001",
+            exePath = """C:\Program Files\A&B <Test> "App"\ASTAT.exe""",
+            workDir = """C:\Program Files\A&B's Dir""",
+        )
+        assertTrue(xml.contains("""encoding="UTF-16""""))
+        assertTrue(xml.contains("<Arguments>--minimized</Arguments>"))
+        assertTrue(xml.contains("A&amp;B &lt;Test&gt; &quot;App&quot;"))
+        assertTrue(xml.contains("A&amp;B&apos;s Dir"))
+        assertTrue(xml.contains("<RunLevel>HighestAvailable</RunLevel>"))
+
+        val bytes = WindowsSystemBridge.encodeUtf16LeWithBom(xml)
+        assertEquals(0xFF.toByte(), bytes[0])
+        assertEquals(0xFE.toByte(), bytes[1])
+
+        assertFailsWith<IllegalArgumentException> {
+            WindowsSystemBridge.buildAutostartTaskXml("S-1-5-18", """C:\a\..\ASTAT.exe""", """C:\a""")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            WindowsSystemBridge.buildAutostartTaskXml("bad\nuser", """C:\a\ASTAT.exe""", """C:\a""")
+        }
+    }
+
+    @Test
+    fun concurrentGenerationMutexTransitionsNeverOverlapOrReverseOrder() {
+        kotlinx.coroutines.runBlocking {
+            val mutex = kotlinx.coroutines.sync.Mutex()
+            val gen = java.util.concurrent.atomic.AtomicLong(0L)
+            val active = java.util.concurrent.atomic.AtomicInteger(0)
+            val maxOverlap = java.util.concurrent.atomic.AtomicInteger(0)
+            val lastWinner = java.util.concurrent.atomic.AtomicLong(-1L)
+
+            val jobs = (1..80).map {
+                val myGen = gen.incrementAndGet()
+                this@runBlocking.launch(kotlinx.coroutines.Dispatchers.Default) {
+                    mutex.lock()
+                    try {
+                        val cur = active.incrementAndGet()
+                        maxOverlap.accumulateAndGet(cur, ::maxOf)
+                        if (myGen == gen.get()) {
+                            lastWinner.set(myGen)
+                        }
+                        kotlinx.coroutines.delay(1L)
+                    } finally {
+                        active.decrementAndGet()
+                        mutex.unlock()
+                    }
+                }
+            }
+            jobs.forEach { it.join() }
+            assertEquals(1, maxOverlap.get(), "Critical section must never overlap")
+            assertEquals(gen.get(), lastWinner.get(), "Latest generation must win")
+        }
     }
 
     @Test

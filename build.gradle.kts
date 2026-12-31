@@ -11,7 +11,7 @@ plugins {
 }
 
 group = "app.astat.liquid"
-version = "6.2.3"
+version = "6.2.4"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_17
@@ -69,6 +69,7 @@ val generateAssetSha256 = tasks.register("generateAssetSha256") {
         listOf(
             "core/citrus.exe",
             "core/vkturn-client.exe",
+            "core/wininet-refresh.exe",
             "core/wintun.dll",
             "zapret/bin/winws2.exe",
             "zapret/bin/WinDivert.dll",
@@ -79,6 +80,12 @@ val generateAssetSha256 = tasks.register("generateAssetSha256") {
             if (!f.isFile) throw GradleException("Missing required bundled asset: $rel")
             entries.add(rel)
         }
+        File(zapretDir, "bin").listFiles()
+            ?.filter { it.isFile && it.extension.equals("bin", ignoreCase = true) }
+            ?.forEach { entries.add("zapret/bin/${it.name}") }
+        File(zapretDir, "lists").listFiles()
+            ?.filter { it.isFile }
+            ?.forEach { entries.add("zapret/lists/${it.name}") }
         zapretDir.listFiles()
             ?.filter { it.isFile && it.extension.equals("bat", ignoreCase = true) && !it.name.equals("service.bat", ignoreCase = true) }
             ?.forEach { entries.add("zapret/${it.name}") }
@@ -161,6 +168,10 @@ val stageBundledAssets = tasks.register("stageBundledAssets") {
     }
 }
 
+tasks.matching { it.name == "processResources" }.configureEach {
+    mustRunAfter(generateAssetSha256)
+}
+
 tasks.matching { it.name == "createDistributable" }.configureEach {
     finalizedBy(stageBundledAssets)
 }
@@ -176,9 +187,9 @@ compose.desktop {
             targetFormats(TargetFormat.Exe, TargetFormat.Msi)
             modules("java.net.http", "jdk.crypto.ec", "java.logging")
             packageName = "ASTAT"
-            packageVersion = "6.2.3"
+            packageVersion = "6.2.4"
             vendor = "TheFunder"
-            description = "ASTAT v6.2.3 — Liquid Glass Optical VPN Client"
+            description = "ASTAT v6.2.4 — Liquid Glass Optical VPN Client"
             windows {
                 upgradeUuid = "8D6B4A31-9C2F-4E7A-A142-F921A0E4C102"
                 iconFile.set(project.file("assets/app_icon.ico"))

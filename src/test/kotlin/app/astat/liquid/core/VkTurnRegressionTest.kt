@@ -112,4 +112,16 @@ class VkTurnRegressionTest {
         assertNull(old.turnBrokerUrl)
         assertNull(old.turnBrokerKey)
     }
+
+    @Test
+    fun readLineCappedBoundsOversizedStderrLinesAndPreservesFollowingLines() {
+        val huge = "A".repeat(100_000) + "\nsecond-line\r\nthird"
+        val reader = java.io.StringReader(huge)
+        val first = VkTurnBridgeManager.readLineCapped(reader, 4096)
+        assertNotNull(first)
+        assertEquals(4096, first.length)
+        assertEquals("second-line", VkTurnBridgeManager.readLineCapped(reader, 4096))
+        assertEquals("third", VkTurnBridgeManager.readLineCapped(reader, 4096))
+        assertNull(VkTurnBridgeManager.readLineCapped(reader, 4096))
+    }
 }

@@ -1,6 +1,8 @@
 package app.astat.liquid.engine
 
 import org.jetbrains.skia.RuntimeEffect
+import java.io.Closeable
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Loads and compiles SkSL RuntimeEffects once at startup.
@@ -9,7 +11,15 @@ import org.jetbrains.skia.RuntimeEffect
 class ShaderLibrary private constructor(
     val backdropEffect: RuntimeEffect,
     val liquidGlassEffect: RuntimeEffect,
-) {
+) : Closeable {
+    private val closed = AtomicBoolean(false)
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        runCatching { backdropEffect.close() }
+        runCatching { liquidGlassEffect.close() }
+    }
+
     companion object {
         fun load(): ShaderLibrary {
             val backdropSrc = readResourceText("/shaders/backdrop.sksl")

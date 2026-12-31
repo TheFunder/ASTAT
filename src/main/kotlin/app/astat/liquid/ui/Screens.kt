@@ -1609,7 +1609,7 @@ fun SettingsTabContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    BasicText("ASTAT v6.2.3 · core", maxLines = 1, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = LiquidPalette.TextPrimary))
+                    BasicText("ASTAT v6.2.4 · core", maxLines = 1, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = LiquidPalette.TextPrimary))
                     BasicText(
                         vpn.updateStatus,
                         maxLines = 1,

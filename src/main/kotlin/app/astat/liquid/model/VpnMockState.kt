@@ -390,7 +390,7 @@ data class VpnUiState(
     val rejectInsecureTls: Boolean = true,
     val fingerprint: ClientFingerprint = ClientFingerprint.Chrome,
     val autoConnectOnStart: Boolean = false,
-    val autoStartWindows: Boolean = true,
+    val autoStartWindows: Boolean = false,
     val autoFastestEnabled: Boolean = true,
     val diagCopied: Boolean = false,
     val showLogsDrawer: Boolean = false,
@@ -398,7 +398,7 @@ data class VpnUiState(
     val isElevated: Boolean = false,
     val coreAvailable: Boolean = false,
     val updateChecking: Boolean = false,
-    val updateStatus: String = "v6.2.3",
+    val updateStatus: String = "v6.2.4",
     val latestReleaseUrl: String? = null,
     val updateAvailableTag: String? = null,
 ) {

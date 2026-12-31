@@ -98,11 +98,9 @@ private fun buildFallbackTrayIcon(): BufferedImage {
 }
 
 private fun acquireSingleInstanceLock(): Pair<FileChannel, FileLock>? = runCatching {
+    // WIN-L3: elevated instance.lock lives inside ACL-protected %ProgramData%\ASTAT\runtime\
+    WindowsSystemBridge.prepareRuntimeDir()
     val lockPath = WindowsSystemBridge.instanceLockFile()
-    val parent = lockPath.parent
-    if (parent != null && !Files.exists(parent)) {
-        Files.createDirectories(parent)
-    }
     WindowsSystemBridge.rejectReparsePoint(lockPath)
     val channel = FileChannel.open(
         lockPath,
@@ -119,10 +117,10 @@ private fun acquireSingleInstanceLock(): Pair<FileChannel, FileLock>? = runCatch
 }.getOrNull()
 
 fun main(args: Array<String>) {
-    // Enforce single running instance BEFORE CitrusCoreEngine cleans up stale proxy/WinDivert state (M-06).
+    // Enforce single running instance BEFORE CitrusCoreEngine cleans up stale proxy/WinDivert state.
     val instanceGuard = acquireSingleInstanceLock()
     if (instanceGuard == null) {
-        println("[ASTAT 6.2.3] Another instance is already running — exiting.")
+        println("[ASTAT ${CitrusCoreEngine.APP_VERSION}] Another instance is already running — exiting.")
         exitProcess(0)
     }
     Runtime.getRuntime().addShutdownHook(Thread {
@@ -134,26 +132,34 @@ fun main(args: Array<String>) {
         it.equals("--minimized", ignoreCase = true) || it.equals("--autostart", ignoreCase = true)
     }
 
-    // Start the VPN core engine FIRST (before Skiko/D3D12 init or shader compilation) so
-    // auto-connect brings the tunnel up in ~1s even on cold systems with slow GPU drivers!
     val engine = CitrusCoreEngine().apply {
         setWindowMinimized(startMinimized)
     }
 
-    // Begin compiling SkSL shaders in parallel immediately on normal (non-minimized) launches
-    // so they overlap with Compose window creation instead of waiting for LaunchedEffect!
     val shaderState = MutableStateFlow<ShaderLibrary?>(null)
     val shaderWarmupStarted = AtomicBoolean(false)
+    val appClosing = AtomicBoolean(false)
     fun ensureShaderWarmup() {
+        if (appClosing.get()) return
         if (!shaderWarmupStarted.compareAndSet(false, true)) return
         Thread({
             val t0 = System.nanoTime()
             val compiled = runCatching { ShaderLibrary.load() }
-                .onFailure { err -> println("[ASTAT 6.2.3][Shaders] Failed to compile: ${err.message}") }
+                .onFailure { err -> println("[ASTAT ${CitrusCoreEngine.APP_VERSION}][Shaders] Failed to compile: ${err.message}") }
                 .getOrNull()
             if (compiled != null) {
-                println("[ASTAT 6.2.3][Shaders] Warmup completed in ${(System.nanoTime() - t0) / 1_000_000L}ms")
-                shaderState.value = compiled
+                // WIN-L5: release native Skia RuntimeEffect handles if app closed during warmup
+                if (appClosing.get()) {
+                    compiled.close()
+                } else {
+                    println("[ASTAT ${CitrusCoreEngine.APP_VERSION}][Shaders] Warmup completed in ${(System.nanoTime() - t0) / 1_000_000L}ms")
+                    shaderState.value = compiled
+                    if (appClosing.get()) {
+                        val prev = shaderState.value
+                        shaderState.value = null
+                        prev?.close()
+                    }
+                }
             }
         }, "astat-shader-warmup").apply {
             isDaemon = true
@@ -165,9 +171,6 @@ fun main(args: Array<String>) {
         ensureShaderWarmup()
     }
 
-    // 1. Official JetBrains Skiko flag fixing Direct3D 12 live-resize stalls/deadlocks on Windows.
-    //    Disable legacy Java2D D3D/DirectDraw so AWT never contends with Skiko on older Win10 GPUs,
-    //    and leave skiko.renderApi unset by default so Skiko can fall back cleanly (DIRECT3D -> OPENGL -> SOFTWARE).
     System.setProperty("sun.java2d.d3d", "false")
     System.setProperty("sun.java2d.noddraw", "true")
     System.setProperty("skiko.rendering.windows.direct3DSynchronousLiveResize", "true")
@@ -176,7 +179,7 @@ fun main(args: Array<String>) {
     val frameCounter = AtomicInteger(0)
     val lastResizeNanos = AtomicLong(0L)
 
-    println("[ASTAT 6.2.3] JVM=${System.getProperty("java.version")} OS=${System.getProperty("os.name")} StartMinimized=$startMinimized RenderAPI=${System.getProperty("skiko.renderApi") ?: "AUTO"} SyncLiveResize=${System.getProperty("skiko.rendering.windows.direct3DSynchronousLiveResize")}")
+    println("[ASTAT ${CitrusCoreEngine.APP_VERSION}] JVM=${System.getProperty("java.version")} OS=${System.getProperty("os.name")} StartMinimized=$startMinimized RenderAPI=${System.getProperty("skiko.renderApi") ?: "AUTO"} SyncLiveResize=${System.getProperty("skiko.rendering.windows.direct3DSynchronousLiveResize")}")
 
     application {
         val vpnState by engine.state.collectAsState()
@@ -235,10 +238,14 @@ fun main(args: Array<String>) {
 
         val fullExit = remember {
             {
+                appClosing.set(true)
                 trayIconRef.value?.let { icon ->
-                    try { SystemTray.getSystemTray().remove(icon) } catch (_: Throwable) {}
+                    runCatching { SystemTray.getSystemTray().remove(icon) }
                     trayIconRef.value = null
                 }
+                val loadedShaders = shaderState.value
+                shaderState.value = null
+                loadedShaders?.close()
                 engine.close()
                 exitApplication()
             }
@@ -273,7 +280,7 @@ fun main(args: Array<String>) {
                             addActionListener { fullExit() }
                         })
                     }
-                    val icon = TrayIcon(trayImg, "ASTAT 6.2.3 — Не подключён", popup).apply {
+                    val icon = TrayIcon(trayImg, "ASTAT ${CitrusCoreEngine.APP_VERSION} — Не подключён", popup).apply {
                         isImageAutoSize = true
                         addMouseListener(object : MouseAdapter() {
                             override fun mouseClicked(e: MouseEvent) {
@@ -287,7 +294,7 @@ fun main(args: Array<String>) {
                     trayIconRef.value = icon
                     trayInstalled = true
                 }.onFailure { err ->
-                    println("[ASTAT 6.2.3][Tray] Unavailable: ${err.message}")
+                    println("[ASTAT ${CitrusCoreEngine.APP_VERSION}][Tray] Unavailable: ${err.message}")
                     windowEverShown = true
                     isWindowVisible = true
                 }
@@ -296,20 +303,24 @@ fun main(args: Array<String>) {
                 isWindowVisible = true
             }
             onDispose {
+                appClosing.set(true)
                 trayIconRef.value?.let { icon ->
-                    try { SystemTray.getSystemTray().remove(icon) } catch (_: Throwable) {}
+                    runCatching { SystemTray.getSystemTray().remove(icon) }
                     trayIconRef.value = null
                 }
+                val loadedShaders = shaderState.value
+                shaderState.value = null
+                loadedShaders?.close()
                 engine.close()
             }
         }
 
-        // Swap in high-res app icon for tray once async load finishes
+        // Swap in high-res app icon for tray once async load finishes (WIN-L5: wrap trayIconSize in runCatching)
         LaunchedEffect(appIconBuffered, trayInstalled) {
             val img = appIconBuffered ?: return@LaunchedEffect
             val icon = trayIconRef.value ?: return@LaunchedEffect
             if (!trayInstalled) return@LaunchedEffect
-            val size = SystemTray.getSystemTray().trayIconSize
+            val size = runCatching { SystemTray.getSystemTray().trayIconSize }.getOrNull() ?: return@LaunchedEffect
             val scaled = withContext(Dispatchers.Default) { scaleIcon(img, size.width, size.height) }
             SwingUtilities.invokeLater { icon.image = scaled }
         }
@@ -317,9 +328,9 @@ fun main(args: Array<String>) {
         LaunchedEffect(vpnState.status, trayInstalled) {
             if (!trayInstalled) return@LaunchedEffect
             val (toggleLabel, tooltip) = when (vpnState.status) {
-                VpnStatus.Connected -> "Отключить" to "ASTAT 6.2.3 — Подключён"
-                VpnStatus.Connecting -> "Отменить подключение" to "ASTAT 6.2.3 — Подключение…"
-                VpnStatus.Disconnected -> "Подключить" to "ASTAT 6.2.3 — Не подключён"
+                VpnStatus.Connected -> "Отключить" to "ASTAT ${CitrusCoreEngine.APP_VERSION} — Подключён"
+                VpnStatus.Connecting -> "Отменить подключение" to "ASTAT ${CitrusCoreEngine.APP_VERSION} — Подключение…"
+                VpnStatus.Disconnected -> "Подключить" to "ASTAT ${CitrusCoreEngine.APP_VERSION} — Не подключён"
             }
             SwingUtilities.invokeLater {
                 trayToggleItem.label = toggleLabel
@@ -341,7 +352,7 @@ fun main(args: Array<String>) {
                 val rt = Runtime.getRuntime()
                 val usedHeapMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
                 ramMb = usedHeapMb
-                println("[ASTAT 6.2.3][Perf] FPS=%.1f HeapUsed=%dMB HeapTotal=%dMB".format(measuredFps, usedHeapMb, rt.totalMemory() / (1024 * 1024)))
+                println("[ASTAT ${CitrusCoreEngine.APP_VERSION}][Perf] FPS=%.1f HeapUsed=%dMB HeapTotal=%dMB".format(measuredFps, usedHeapMb, rt.totalMemory() / (1024 * 1024)))
                 System.out.flush()
             }
         }
@@ -374,21 +385,27 @@ fun main(args: Array<String>) {
                         window.iconImages = icons
                     }
                 }
-                LaunchedEffect(window) {
+                DisposableEffect(window) {
                     isFocused = window.isFocused
-                    window.addWindowFocusListener(object : WindowFocusListener {
+                    val focusListener = object : WindowFocusListener {
                         override fun windowGainedFocus(e: WindowEvent?) {
                             isFocused = true
                         }
                         override fun windowLostFocus(e: WindowEvent?) {
                             isFocused = false
                         }
-                    })
-                    window.addComponentListener(object : ComponentAdapter() {
+                    }
+                    val resizeListener = object : ComponentAdapter() {
                         override fun componentResized(e: ComponentEvent?) {
                             lastResizeNanos.set(System.nanoTime())
                         }
-                    })
+                    }
+                    window.addWindowFocusListener(focusListener)
+                    window.addComponentListener(resizeListener)
+                    onDispose {
+                        window.removeWindowFocusListener(focusListener)
+                        window.removeComponentListener(resizeListener)
+                    }
                 }
 
                 LiquidVpnScreen(

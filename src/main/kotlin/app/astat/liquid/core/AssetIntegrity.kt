@@ -48,14 +48,17 @@ object AssetIntegrity {
 
     fun loadBundledManifest(): Map<String, String> {
         cachedManifest?.let { return it }
-        val stream = AssetIntegrity::class.java.getResourceAsStream(MANIFEST_RESOURCE)
-            ?: throw SecurityException("Missing bundled integrity manifest: $MANIFEST_RESOURCE")
-        val parsed = stream.use(::parseManifest)
-        if (parsed.isEmpty()) {
-            throw SecurityException("Bundled integrity manifest is empty: $MANIFEST_RESOURCE")
+        synchronized(this) {
+            cachedManifest?.let { return it }
+            val stream = AssetIntegrity::class.java.getResourceAsStream(MANIFEST_RESOURCE)
+                ?: throw SecurityException("Missing bundled integrity manifest: $MANIFEST_RESOURCE")
+            val parsed = stream.use(::parseManifest)
+            if (parsed.isEmpty()) {
+                throw SecurityException("Bundled integrity manifest is empty: $MANIFEST_RESOURCE")
+            }
+            cachedManifest = parsed
+            return parsed
         }
-        cachedManifest = parsed
-        return parsed
     }
 
     fun normalizeRelativePath(raw: String): String {
@@ -101,15 +104,33 @@ object AssetIntegrity {
         manifest: Map<String, String> = loadBundledManifest(),
     ) {
         val normPrefix = normalizeRelativePath(relativePrefix)
-        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(directory)) {
             throw SecurityException("Directory missing or is a symlink/reparse point: $normPrefix")
         }
-        Files.list(directory).use { stream ->
-            val files = stream.toList()
-            for (entry in files) {
-                val name = entry.fileName?.toString() ?: continue
-                if (!name.endsWith(extension, ignoreCase = true)) continue
-                verifyFile("$normPrefix/$name", entry, manifest)
+        val realRoot = directory.toRealPath(LinkOption.NOFOLLOW_LINKS)
+        // Files.walk without FileVisitOption.FOLLOW_LINKS never traverses symlinked directories.
+        Files.walk(directory).use { stream ->
+            val entries = stream.toList()
+            for (entry in entries) {
+                if (entry == directory) continue
+                val attrs = runCatching {
+                    Files.readAttributes(entry, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                }.getOrElse {
+                    throw SecurityException("Cannot inspect asset entry under $normPrefix: ${entry.fileName}")
+                }
+                if (attrs.isSymbolicLink || attrs.isOther) {
+                    throw SecurityException("Symlink or reparse point rejected under $normPrefix: ${entry.fileName}")
+                }
+                if (attrs.isDirectory) continue
+                val relUnderDir = directory.relativize(entry).toString().replace('\\', '/')
+                if (extension.isNotEmpty() && !relUnderDir.endsWith(extension, ignoreCase = true)) continue
+                val realEntry = runCatching { entry.toRealPath(LinkOption.NOFOLLOW_LINKS) }.getOrElse {
+                    throw SecurityException("Cannot resolve asset entry under $normPrefix: $relUnderDir")
+                }
+                if (!realEntry.startsWith(realRoot)) {
+                    throw SecurityException("Asset entry escapes directory $normPrefix: $relUnderDir")
+                }
+                verifyFile("$normPrefix/$relUnderDir", entry, manifest)
             }
         }
     }

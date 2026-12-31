@@ -10,7 +10,6 @@ import app.astat.liquid.model.CustomRule
 import app.astat.liquid.model.DnsPreset
 import app.astat.liquid.model.EngineLogLine
 import app.astat.liquid.model.LogLevel
-import app.astat.liquid.model.NodeSort
 import app.astat.liquid.model.RoutingMode
 import app.astat.liquid.model.RuleAction
 import app.astat.liquid.model.RuleKind
@@ -20,6 +19,7 @@ import app.astat.liquid.model.TrafficSample
 import app.astat.liquid.model.TunStack
 import app.astat.liquid.model.VpnStatus
 import app.astat.liquid.model.VpnUiState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,6 +27,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,10 +35,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -57,13 +60,14 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
-import java.nio.file.Files
 import java.nio.file.Paths
 import java.security.SecureRandom
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -71,25 +75,53 @@ import kotlin.math.max
 
 /**
  * Real Citrus VPN Core Engine for ASTAT Liquid PC:
- * - Spawns bundled `core/citrus.exe` with hardened `citrus.json` & `.mrs` rule-sets.
- * - Live `/connections` telemetry (Mbps, session MB, 36-sample sparkline, active sockets).
- * - Hot node switching (`PUT /proxies/PROXY`), real proxy/TCP ping, subscription refresh/import.
- * - Safe Windows System Proxy save/restore, graceful TUN teardown, Zapret DPI lifecycle.
- * - Atomic persistence in `%APPDATA%\ASTAT-Liquid\state.json` + read-only seed from RemontyashConnect.
+ * - Unified `lifecycleMutex` + `operationGeneration` covering connect, disconnect, hot-switch,
+ *   Zapret toggle/preset change, crash recovery, and shutdown (WIN-H1/H2/M3/M4/M5/M6).
+ * - Strictly mutually exclusive Zapret vs ALL VPN modes (`VpnTun`, `SystemProxy`, `Local`).
+ * - Lumen-style `ExternalConflictGuard` check inside `lifecycleMutex` before starting VPN or Zapret.
+ * - Coalesced `persistMutex`-serialized DPAPI persistence (WIN-M2) with fail-closed encryption (WIN-H4).
+ * - Real `ASTATAutostart` scheduled task management (WIN-M9).
+ * - Dedicated daemon log reader threads (WIN-L7).
  */
 class CitrusCoreEngine : Closeable {
     companion object {
-        const val APP_VERSION = "6.2.3"
+        const val APP_VERSION = "6.2.4"
         // Optional pinned Ed25519 public key (Base64 raw 32 bytes) for signed manifest.json verification.
-        // When configured, any release manifest present in GitHub assets must carry a valid signature.
+        // Left empty until private signing key possession is confirmed/provisioned (per QA verification).
         private const val PINNED_RELEASE_PUBKEY_BASE64 = ""
         private const val DEFAULT_RELEASE_URL = "https://github.com/TheFunder/ASTAT/releases/latest"
+        private const val MAX_UPDATE_REDIRECTS = 5
+        private const val PERSIST_DEBOUNCE_MS = 250L
+        private const val DPAPI_WARN_COOLDOWN_NANOS = 30_000_000_000L
+
         private val releaseUrlRegex = Regex("""^https://github\.com/TheFunder/ASTAT/releases/(?:latest|tag/[A-Za-z0-9._-]+)$""")
         private val assetUrlRegex = Regex("""^https://github\.com/TheFunder/ASTAT/releases/download/[A-Za-z0-9._\-]+/[A-Za-z0-9._\-]+$""")
+        private val allowedUpdateRedirectHosts = setOf(
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        )
+        private val redirectStatusCodes = setOf(301, 302, 303, 307, 308)
+
+        internal fun isAllowedUpdateUrl(raw: String, allowApiHost: Boolean = false): Boolean {
+            if (raw.isEmpty() || raw.length > 2048) return false
+            if (raw.any { it.code < 0x20 || it.code == 0x7F || it == '\\' }) return false
+            val uri = runCatching { URI.create(raw) }.getOrNull() ?: return false
+            if (!uri.scheme.equals("https", ignoreCase = true)) return false
+            if (!uri.rawUserInfo.isNullOrEmpty()) return false
+            if (uri.port != -1) return false
+            val host = uri.host?.lowercase(Locale.ROOT) ?: return false
+            val path = uri.rawPath.orEmpty()
+            return when {
+                host == "api.github.com" -> allowApiHost && path.startsWith("/repos/TheFunder/ASTAT/")
+                host == "github.com" -> path.startsWith("/TheFunder/ASTAT/")
+                host in allowedUpdateRedirectHosts -> true
+                else -> false
+            }
+        }
 
         internal fun isNewerSemver(candidateRaw: String, currentRaw: String): Boolean {
             val trimmed = candidateRaw.trim().removePrefix("v").removePrefix("V")
-            // Ignore pre-release tags when checking stable releases
             if (trimmed.contains('-')) return false
             fun parts(s: String): List<Int> = s
                 .substringBefore('+')
@@ -105,6 +137,76 @@ class CitrusCoreEngine : Closeable {
                 if (av != bv) return av > bv
             }
             return false
+        }
+
+        /**
+         * Pure helper for WIN-M1: returns `state` unchanged if `subId` was already deleted
+         * while the refresh request was in flight (prevents node resurrection).
+         */
+        internal fun applySubscriptionRefreshResult(
+            state: VpnUiState,
+            subId: String,
+            fetched: SubscriptionFetchOutput,
+            updatedAtLabel: String = SubscriptionParser.nowShortTime(),
+        ): VpnUiState {
+            if (state.subscriptions.none { it.id == subId }) return state
+            val nextNodes = state.nodes.filterNot { it.subscriptionId == subId } + fetched.nodes
+            val selId = state.selectedNodeId.takeIf { id -> nextNodes.any { it.id == id } } ?: nextNodes.firstOrNull()?.id.orEmpty()
+            val inspId = state.inspectedNodeId.takeIf { id -> nextNodes.any { it.id == id } } ?: selId
+            return state.copy(
+                subscriptions = state.subscriptions.map {
+                    if (it.id == subId) it.copy(
+                        name = fetched.title ?: it.name,
+                        isUpdating = false,
+                        lastError = null,
+                        updatedLabel = updatedAtLabel,
+                        nodeCount = fetched.nodes.size,
+                        usedGb = fetched.usedBytes?.let { b -> b / (1024f * 1024f * 1024f) } ?: it.usedGb,
+                        totalGb = fetched.totalBytes?.let { b -> b / (1024f * 1024f * 1024f) } ?: it.totalGb,
+                        expireLabel = fetched.expireTs?.let(SubscriptionParser::formatExpire) ?: it.expireLabel,
+                    ) else it
+                },
+                nodes = nextNodes,
+                selectedNodeId = selId,
+                inspectedNodeId = inspId,
+            )
+        }
+
+        /**
+         * Pure helper for redirect-validated HTTPS fetches (WIN-H6), injectable for unit tests.
+         */
+        internal fun fetchWithAllowlistedRedirects(
+            initialUrl: String,
+            maxRedirects: Int = MAX_UPDATE_REDIRECTS,
+            execute: (String) -> Pair<Int, Map<String, String>>,
+            readBody: ((String) -> String),
+        ): String {
+            var currentUrl = initialUrl
+            require(isAllowedUpdateUrl(currentUrl, allowApiHost = true)) {
+                "Запрещённый URL обновления"
+            }
+            var hops = 0
+            while (true) {
+                val (status, headers) = execute(currentUrl)
+                if (status in redirectStatusCodes) {
+                    hops++
+                    if (hops > maxRedirects) {
+                        error("Слишком много перенаправлений при проверке обновлений")
+                    }
+                    val location = headers.entries.firstOrNull { it.key.equals("location", ignoreCase = true) }?.value?.trim()
+                        ?: error("Пустой Location в ответе редиректа")
+                    val nextUrl = URI.create(currentUrl).resolve(location).toString()
+                    if (!isAllowedUpdateUrl(nextUrl, allowApiHost = false)) {
+                        throw SecurityException("Редирект обновления заблокирован (недопустимый хост/схема)")
+                    }
+                    currentUrl = nextUrl
+                    continue
+                }
+                if (status !in 200..299) {
+                    error("HTTP $status")
+                }
+                return readBody(currentUrl)
+            }
         }
     }
 
@@ -123,7 +225,12 @@ class CitrusCoreEngine : Closeable {
     val state: StateFlow<VpnUiState> = _state.asStateFlow()
 
     private val lifecycleMutex = Mutex()
-    private val connectGeneration = AtomicLong(0L)
+    private val operationGeneration = AtomicLong(0L)
+    private val persistMutex = Mutex()
+    private val pendingPersistDirty = AtomicBoolean(false)
+    private val lastDpapiWarnNanos = AtomicLong(0L)
+    private val activeSubJobs = ConcurrentHashMap<String, Job>()
+
     @Volatile private var citrusProcess: Process? = null
     @Volatile private var lastCitrusError: String? = null
     @Volatile private var zapretProcess: Process? = null
@@ -132,6 +239,7 @@ class CitrusCoreEngine : Closeable {
     @Volatile private var idToProxyName: Map<String, String> = emptyMap()
     @Volatile private var connectJob: Job? = null
     @Volatile private var telemetryJob: Job? = null
+    @Volatile private var persistDebounceJob: Job? = null
     @Volatile private var prevDownTotal: Long = 0L
     @Volatile private var prevUpTotal: Long = 0L
     @Volatile private var prevPollNanos: Long = 0L
@@ -160,56 +268,63 @@ class CitrusCoreEngine : Closeable {
 
     private fun bootstrap() {
         scope.launch {
-            // Run slow OS/disk/DPAPI checks in parallel so auto-connect starts ASAP on cold boots!
             val elevatedDeferred = async { WindowsSystemBridge.isElevated() }
             val persistedDeferred = async { SubscriptionParser.loadState(WindowsSystemBridge.stateFile()) }
             val proxyCleanDeferred = async { WindowsSystemBridge.cleanupStaleProxyIfOurs() }
             val zapretPresetsDeferred = async { WindowsSystemBridge.discoverZapretPresets() }
+            val autostartDeferred = async { WindowsSystemBridge.isAutostartTaskEnabled() }
             val coreDeferred = async {
                 val dir = WindowsSystemBridge.findCoreDir()
-                val orphans = if (dir != null) WindowsSystemBridge.cleanupOrphanCitrusProcesses(dir) else 0
-                dir to orphans
+                val citrusOrphans = if (dir != null) WindowsSystemBridge.cleanupOrphanCitrusProcesses(dir) else 0
+                val vkTurnOrphans = if (dir != null) WindowsSystemBridge.cleanupOrphanVkTurnProcesses(dir) else 0
+                Triple(dir, citrusOrphans, vkTurnOrphans)
             }
-            val winDivertDeferred = async {
+            val zapretOrphanDeferred = async {
                 if (elevatedDeferred.await()) {
-                    WindowsSystemBridge.cleanupStaleWinDivertIfNoWinws()
+                    // WIN-H5: clean up tracked orphan winws2.exe by PID file + exact toRealPath() BEFORE WinDivert cleanup
+                    WindowsSystemBridge.cleanupZapretAndWinDivert(killAllWinws = false)
                 }
             }
 
             val elevated = elevatedDeferred.await()
             val persisted = persistedDeferred.await()
-            val (coreDir, orphansKilled) = coreDeferred.await()
+            val (coreDir, citrusOrphansKilled, vkTurnOrphansKilled) = coreDeferred.await()
             val zapretPresets = zapretPresetsDeferred.await()
+            val autostartEnabled = autostartDeferred.await()
             proxyCleanDeferred.await()
-            winDivertDeferred.await()
-            if (orphansKilled > 0) {
-                pushLog("core", LogLevel.INFO, "Завершены осиротевшие процессы citrus.exe: $orphansKilled")
+            zapretOrphanDeferred.await()
+            if (citrusOrphansKilled > 0) {
+                pushLog("core", LogLevel.INFO, "Завершены осиротевшие процессы citrus.exe: $citrusOrphansKilled")
             }
-            var subs: List<Subscription>
-            var nodes: List<ServerNode>
+            if (vkTurnOrphansKilled > 0) {
+                pushLog("turn", LogLevel.INFO, "Завершены осиротевшие процессы vkturn-client.exe: $vkTurnOrphansKilled")
+            }
+
+            val subs: List<Subscription>
+            val nodes: List<ServerNode>
             var selectedId: String
-            var favs: Set<String>
-            var rules: List<CustomRule>
-            var connMode: ConnectionMode
-            var routeMode: RoutingMode
-            var dnsPreset: DnsPreset
-            var fakeIp: Boolean
-            var tunStack: TunStack
-            var killSwitch: Boolean
-            var adblock: Boolean
-            var rejectInsecure: Boolean
-            var allowInsecureHttp: Boolean
-            var fp: ClientFingerprint
-            var autoConnect: Boolean
-            var autoFastest: Boolean
-            var zapretOn: Boolean
-            var zapretPreset: String
-            var bgPreset: BackdropPreset
-            var bgShape: BackdropShape
-            var rgbRibbon: Float
-            var bgHue: Float
-            var bgIntensity: Float
-            var fluteStr: Float
+            val favs: Set<String>
+            val rules: List<CustomRule>
+            val connMode: ConnectionMode
+            val routeMode: RoutingMode
+            val dnsPreset: DnsPreset
+            val fakeIp: Boolean
+            val tunStack: TunStack
+            val killSwitch: Boolean
+            val adblock: Boolean
+            val rejectInsecure: Boolean
+            val allowInsecureHttp: Boolean
+            val fp: ClientFingerprint
+            val autoConnect: Boolean
+            val autoFastest: Boolean
+            val zapretOn: Boolean
+            val zapretPreset: String
+            val bgPreset: BackdropPreset
+            val bgShape: BackdropShape
+            val rgbRibbon: Float
+            val bgHue: Float
+            val bgIntensity: Float
+            val fluteStr: Float
 
             if (persisted != null) {
                 subs = persisted.subscriptions.map { it.toRuntime() }
@@ -238,7 +353,6 @@ class CitrusCoreEngine : Closeable {
                 bgIntensity = persisted.backdropIntensity
                 fluteStr = persisted.fluteStrength
             } else {
-                // First run: read-only seed from existing RemontyashConnect config.json (never writes to it!)
                 val imported = SubscriptionParser.readOnlyImportFromRemontyashConnect(WindowsSystemBridge.legacyRemontyashConfigFile())
                 subs = imported?.first ?: emptyList()
                 nodes = imported?.second ?: emptyList()
@@ -291,6 +405,7 @@ class CitrusCoreEngine : Closeable {
                     allowInsecureHttpSubscriptions = allowInsecureHttp,
                     fingerprint = fp,
                     autoConnectOnStart = autoConnect,
+                    autoStartWindows = autostartEnabled,
                     autoFastestEnabled = autoFastest,
                     zapretEnabled = false,
                     selectedZapretPreset = zapretPreset,
@@ -308,7 +423,7 @@ class CitrusCoreEngine : Closeable {
             pushLog("core", LogLevel.INFO, if (coreDir != null) "Citrus найден: ${coreDir.fileName}/citrus.exe" else "Ядро core/citrus.exe не найдено!")
             if (nodes.isNotEmpty() && persisted == null) {
                 pushLog("sub", LogLevel.INFO, "Импортировано (read-only) из ASTAT: ${nodes.size} узлов")
-                persistCurrentState()
+                persistAsync(immediate = true)
             }
             if (!elevated) {
                 pushLog("net", LogLevel.INFO, "Без прав администратора — по умолчанию System Proxy")
@@ -319,10 +434,8 @@ class CitrusCoreEngine : Closeable {
                 pingAllNodes()
             }
             if (!(autoConnect && nodes.isNotEmpty() && coreDir != null) && zapretOn && elevated && zapretPreset.isNotEmpty()) {
-                // Avoid resurrecting Zapret after reboot/reinstall if it previously got stuck;
-                // clear persisted flag so users always opt in cleanly.
                 pushLog("dpi", LogLevel.INFO, "Zapret сброшен после перезапуска — включите вручную при необходимости")
-                persistAsync()
+                persistAsync(immediate = true)
             }
         }
     }
@@ -333,7 +446,8 @@ class CitrusCoreEngine : Closeable {
 
     fun setBackdropAndSave(transform: (VpnUiState) -> VpnUiState) {
         _state.update(transform)
-        persistAsync()
+        // WIN-M2: coalesce slider/theme changes with 250ms debounce to avoid DPAPI PowerShell stampede
+        persistAsync(immediate = false)
     }
 
     fun toggleConnect() {
@@ -343,12 +457,33 @@ class CitrusCoreEngine : Closeable {
         }
     }
 
+    private fun checkExternalConflictsOrNotify(actionLabel: String, ownZapretActive: Boolean): Boolean {
+        val ownPids = buildSet {
+            add(ProcessHandle.current().pid())
+            citrusProcess?.takeIf { it.isAlive }?.pid()?.let(this::add)
+            VkTurnBridgeManager.currentPid()?.let(this::add)
+            addAll(WindowsSystemBridge.ownTrackedZapretPids())
+            addAll(WindowsSystemBridge.ownTrackedVkTurnPids())
+        }
+        val report = ExternalConflictGuard.scanLive(
+            ownPids = ownPids,
+            ownRootDirs = WindowsSystemBridge.ownInstallRootDirs(),
+            ownZapretActive = ownZapretActive,
+        )
+        if (!report.hasConflict) return true
+        val msg = report.toUserMessage(actionLabel)
+        _state.update { it.copy(statusNotice = msg) }
+        val details = report.conflicts.joinToString("; ") { "${it.label}: ${it.detail}" }
+        pushLog("guard", LogLevel.WARN, "$msg [$details]")
+        return false
+    }
+
     fun connect() {
-        val gen = connectGeneration.incrementAndGet()
+        val gen = operationGeneration.incrementAndGet()
         connectJob?.cancel()
         connectJob = scope.launch {
             lifecycleMutex.withLock {
-                if (gen != connectGeneration.get()) return@withLock
+                if (closed.get() || gen != operationGeneration.get()) return@withLock
                 val s = _state.value
                 val coreDir = WindowsSystemBridge.findCoreDir()
                 if (coreDir == null) {
@@ -360,6 +495,14 @@ class CitrusCoreEngine : Closeable {
                     _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = "Добавьте подписку или URI узла") }
                     return@withLock
                 }
+
+                // Lumen-style conflict guard enforced inside lifecycleMutex for ALL VPN modes (VpnTun, SystemProxy, Local)
+                val ownZapretRunning = zapretProcess?.isAlive == true || s.zapretEnabled
+                if (!checkExternalConflictsOrNotify("VPN", ownZapretActive = ownZapretRunning)) {
+                    return@withLock
+                }
+                if (gen != operationGeneration.get()) return@withLock
+
                 val selected = s.selectedNode
                 var effectiveMode = s.connectionMode
                 if (effectiveMode == ConnectionMode.VpnTun && !WindowsSystemBridge.isElevated()) {
@@ -374,15 +517,19 @@ class CitrusCoreEngine : Closeable {
                 }
 
                 stopCitrusInternal()
-                if (gen != connectGeneration.get()) return@withLock
+                if (gen != operationGeneration.get()) return@withLock
+
+                // Strictly mutually exclusive Zapret vs ALL VPN modes (Option A)
                 if (zapretProcess != null || _state.value.zapretEnabled) {
                     stopZapretInternal()
                     _state.update { it.copy(zapretEnabled = false, statusNotice = "Zapret остановлен для запуска VPN") }
                     pushLog("dpi", LogLevel.INFO, "Zapret остановлен перед запуском VPN")
-                    persistAsync()
+                    persistAsync(immediate = true)
                 } else {
                     WindowsSystemBridge.cleanupStaleWinDivertIfNoWinws()
                 }
+                if (gen != operationGeneration.get()) return@withLock
+
                 lastCitrusError = null
                 _state.update { it.copy(status = VpnStatus.Connecting, isNodePickerOpen = false, downloadMbps = 0f, uploadMbps = 0f) }
 
@@ -396,21 +543,34 @@ class CitrusCoreEngine : Closeable {
                 if (selected.protocolKind == "vkturn") {
                     val bridgePort = WindowsSystemBridge.findFreeLoopbackTcpUdpPort(0)
                     pushLog("turn", LogLevel.INFO, "Запуск ${selected.protocolLabel} моста на 127.0.0.1:$bridgePort…")
-                    vkTurnLocalPort = runCatching {
+                    vkTurnLocalPort = try {
                         VkTurnBridgeManager.start(coreDir, selected, bridgePort) { msg ->
                             pushLog("turn", LogLevel.INFO, msg)
                         }
-                    }.getOrElse { err ->
+                    } catch (ce: CancellationException) {
+                        VkTurnBridgeManager.stop()
+                        _state.update { it.copy(status = VpnStatus.Disconnected) }
+                        throw ce
+                    } catch (err: Throwable) {
+                        VkTurnBridgeManager.stop()
                         _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = err.message ?: "Ошибка TURN-моста") }
                         pushLog("turn", LogLevel.WARN, err.message ?: "Не удалось запустить VK/WB TURN мост")
                         return@withLock
                     }
+                    // WIN-M3: check generation immediately after async TURN bridge startup
+                    if (gen != operationGeneration.get()) {
+                        VkTurnBridgeManager.stop()
+                        return@withLock
+                    }
                 }
 
+                // WIN-M3: re-read latest state snapshot right before building config
+                val latestState = _state.value
+                val latestSelected = latestState.nodes.firstOrNull { it.id == selected.id } ?: latestState.selectedNode
                 val built = runCatching {
                     CitrusConfigBuilder.build(
-                        state = s.copy(connectionMode = effectiveMode),
-                        selected = selected,
+                        state = latestState.copy(connectionMode = effectiveMode),
+                        selected = latestSelected,
                         coreDir = coreDir,
                         mixedPort = mixedPort,
                         controllerPort = ctrlPort,
@@ -455,7 +615,7 @@ class CitrusCoreEngine : Closeable {
                     return@withLock
                 }
 
-                if (gen != connectGeneration.get()) {
+                if (closed.get() || gen != operationGeneration.get()) {
                     VkTurnBridgeManager.stop()
                     WindowsSystemBridge.removeRuntimeConfig()
                     return@withLock
@@ -476,13 +636,12 @@ class CitrusCoreEngine : Closeable {
                 citrusProcess = proc
                 streamProcessLogs(proc, "citrus")
 
-                // Poll Citrus REST controller only AFTER verifying the listener PID matches our spawned citrus.exe
-                // (eliminates sending Authorization: Bearer <controllerSecret> to a squatting process — M-01).
+                // Poll Citrus REST controller only AFTER verifying listener PID matches spawned citrus.exe
                 val citrusPid = proc.pid()
                 var ready = false
                 var pidVerified = false
                 repeat(45) {
-                    if (gen != connectGeneration.get() || !proc.isAlive) return@repeat
+                    if (closed.get() || gen != operationGeneration.get() || !proc.isAlive) return@repeat
                     if (!pidVerified) {
                         pidVerified = WindowsSystemBridge.isLoopbackTcpPortOwnedByPid(ctrlPort, citrusPid)
                     }
@@ -493,7 +652,7 @@ class CitrusCoreEngine : Closeable {
                     delay(200L)
                 }
 
-                if (gen != connectGeneration.get()) {
+                if (closed.get() || gen != operationGeneration.get()) {
                     stopCitrusInternal()
                     return@withLock
                 }
@@ -508,8 +667,7 @@ class CitrusCoreEngine : Closeable {
                     return@withLock
                 }
 
-                // Select active node explicitly
-                idToProxyName[selected.id]?.let { proxyName ->
+                idToProxyName[latestSelected.id]?.let { proxyName ->
                     selectProxyInternal("PROXY", proxyName)
                 }
 
@@ -541,15 +699,15 @@ class CitrusCoreEngine : Closeable {
                         history = List(36) { TrafficSample(0f, 0f) },
                     )
                 }
-                pushLog("core", LogLevel.INFO, "Подключено: ${selected.city} (${selected.protocolLabel})")
-                startTelemetryLoop()
-                measureActiveNodeDelay(selected.id)
+                pushLog("core", LogLevel.INFO, "Подключено: ${latestSelected.city} (${latestSelected.protocolLabel})")
+                startTelemetryLoop(proc, gen)
+                measureActiveNodeDelay(latestSelected.id)
             }
         }
     }
 
     fun disconnect() {
-        connectGeneration.incrementAndGet()
+        operationGeneration.incrementAndGet()
         connectJob?.cancel()
         scope.launch {
             lifecycleMutex.withLock {
@@ -581,15 +739,26 @@ class CitrusCoreEngine : Closeable {
                 isNodePickerOpen = false,
             )
         }
-        persistAsync()
+        persistAsync(immediate = true)
+        val genSnapshot = operationGeneration.get()
         if (_state.value.status == VpnStatus.Connected) {
+            // WIN-M4: serialize hot-switch under lifecycleMutex with generation check
             scope.launch {
-                val proxyName = idToProxyName[node.id]
-                if (proxyName != null && selectProxyInternal("PROXY", proxyName)) {
-                    controllerDelete("/connections")
-                    pushLog("router", LogLevel.INFO, "Переключено на ${node.city} (hot-switch)")
-                    measureActiveNodeDelay(node.id)
-                } else {
+                var needsReconnect = false
+                lifecycleMutex.withLock {
+                    if (genSnapshot != operationGeneration.get() || _state.value.status != VpnStatus.Connected) {
+                        return@withLock
+                    }
+                    val proxyName = idToProxyName[node.id]
+                    if (proxyName != null && selectProxyInternal("PROXY", proxyName)) {
+                        controllerDelete("/connections")
+                        pushLog("router", LogLevel.INFO, "Переключено на ${node.city} (hot-switch)")
+                        measureActiveNodeDelay(node.id)
+                    } else {
+                        needsReconnect = true
+                    }
+                }
+                if (needsReconnect && genSnapshot == operationGeneration.get()) {
                     connect()
                 }
             }
@@ -646,13 +815,18 @@ class CitrusCoreEngine : Closeable {
         _state.update { s ->
             s.copy(subscriptions = s.subscriptions.map { if (it.id == subId) it.copy(isUpdating = true, lastError = null) else it })
         }
-        scope.launch {
+        activeSubJobs.remove(subId)?.cancel()
+        val job = scope.launch {
             val allowHttp = _state.value.allowInsecureHttpSubscriptions
             val res = runCatching { SubscriptionParser.fetchSubscription(sub.url, subId, allowInsecureHttp = allowHttp) }
             res.onSuccess { fetched ->
+                if (_state.value.subscriptions.none { it.id == subId }) return@onSuccess
                 if (fetched.nodes.isEmpty()) {
                     val msg = "Пустой список серверов — кэш сохранён"
+                    var stillExists = false
                     _state.update { s ->
+                        if (s.subscriptions.none { it.id == subId }) return@update s
+                        stillExists = true
                         s.copy(
                             subscriptions = s.subscriptions.map {
                                 if (it.id == subId) it.copy(isUpdating = false, lastError = msg) else it
@@ -660,37 +834,28 @@ class CitrusCoreEngine : Closeable {
                             statusNotice = if (s.status == VpnStatus.Disconnected) "${sub.name}: $msg" else s.statusNotice,
                         )
                     }
-                    pushLog("sub", LogLevel.WARN, "${sub.name}: $msg")
+                    if (stillExists) pushLog("sub", LogLevel.WARN, "${sub.name}: $msg")
                     return@onSuccess
                 }
+                var applied = false
                 _state.update { s ->
-                    val nextNodes = s.nodes.filterNot { it.subscriptionId == subId } + fetched.nodes
-                    val selId = s.selectedNodeId.takeIf { id -> nextNodes.any { it.id == id } } ?: nextNodes.firstOrNull()?.id.orEmpty()
-                    val inspId = s.inspectedNodeId.takeIf { id -> nextNodes.any { it.id == id } } ?: selId
-                    s.copy(
-                        subscriptions = s.subscriptions.map {
-                            if (it.id == subId) it.copy(
-                                name = fetched.title ?: it.name,
-                                isUpdating = false,
-                                lastError = null,
-                                updatedLabel = SubscriptionParser.nowShortTime(),
-                                nodeCount = fetched.nodes.size,
-                                usedGb = fetched.usedBytes?.let { b -> b / (1024f * 1024f * 1024f) } ?: it.usedGb,
-                                totalGb = fetched.totalBytes?.let { b -> b / (1024f * 1024f * 1024f) } ?: it.totalGb,
-                                expireLabel = fetched.expireTs?.let(SubscriptionParser::formatExpire) ?: it.expireLabel,
-                            ) else it
-                        },
-                        nodes = nextNodes,
-                        selectedNodeId = selId,
-                        inspectedNodeId = inspId,
-                    )
+                    // WIN-M1: never resurrect nodes of a subscription deleted while fetch was in flight
+                    if (s.subscriptions.none { it.id == subId }) return@update s
+                    applied = true
+                    applySubscriptionRefreshResult(s, subId, fetched)
                 }
-                persistCurrentState()
-                pushLog("sub", LogLevel.INFO, "${sub.name}: получено ${fetched.nodes.size} узлов")
-                pingAllNodes()
+                if (applied) {
+                    persistCurrentState()
+                    pushLog("sub", LogLevel.INFO, "${sub.name}: получено ${fetched.nodes.size} узлов")
+                    pingAllNodes()
+                }
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 val safeMsg = CitrusConfigBuilder.redactSensitive(err.message.orEmpty()).take(48)
+                var stillExists = false
                 _state.update { s ->
+                    if (s.subscriptions.none { it.id == subId }) return@update s
+                    stillExists = true
                     s.copy(
                         subscriptions = s.subscriptions.map {
                             if (it.id == subId) it.copy(isUpdating = false, lastError = safeMsg) else it
@@ -698,9 +863,11 @@ class CitrusCoreEngine : Closeable {
                         statusNotice = if (s.status == VpnStatus.Disconnected) "Ошибка подписки: $safeMsg" else s.statusNotice,
                     )
                 }
-                pushLog("sub", LogLevel.WARN, "${sub.name}: ${err.message}")
+                if (stillExists) pushLog("sub", LogLevel.WARN, "${sub.name}: ${err.message}")
             }
         }
+        activeSubJobs[subId] = job
+        job.invokeOnCompletion { activeSubJobs.remove(subId, job) }
     }
 
     fun submitImport() {
@@ -773,6 +940,7 @@ class CitrusCoreEngine : Closeable {
     }
 
     fun deleteSubscription(subId: String) {
+        activeSubJobs.remove(subId)?.cancel()
         val current = _state.value
         val targetSub = current.subscriptions.firstOrNull { it.id == subId } ?: return
         val wasConnectedNodeDeleted = current.status != VpnStatus.Disconnected &&
@@ -795,7 +963,7 @@ class CitrusCoreEngine : Closeable {
                 statusNotice = "Подписка «${targetSub.name}» удалена",
             )
         }
-        persistAsync()
+        persistAsync(immediate = true)
         pushLog("sub", LogLevel.INFO, "Удалена подписка: ${targetSub.name}")
         if (wasConnectedNodeDeleted) {
             disconnect()
@@ -819,8 +987,6 @@ class CitrusCoreEngine : Closeable {
                 val rawUrl = (obj["html_url"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 val safeUrl = if (releaseUrlRegex.matches(rawUrl)) rawUrl else DEFAULT_RELEASE_URL
 
-                // Optional Ed25519 manifest verification hook (fails closed if pinned pubkey is configured
-                // and manifest.json / manifest.json.sig assets are present with an invalid signature).
                 var sigStatusSuffix = ""
                 if (PINNED_RELEASE_PUBKEY_BASE64.isNotBlank()) {
                     val assets = obj["assets"] as? JsonArray
@@ -829,7 +995,7 @@ class CitrusCoreEngine : Closeable {
                     if (manifestUrl != null && sigUrl != null) {
                         val manifestBytes = fetchHttpsTextCapped(manifestUrl, 256 * 1024, 8, "*/*")
                             .toByteArray(StandardCharsets.UTF_8)
-                        val sigB64 = fetchHttpsTextCapped(sigUrl, 4096, 8, "*/*").trim()
+                        val sigB64 = fetchHttpsTextCapped(sigUrl, 4096, 8, "*/*").trim().removePrefix("ed25519:").trim()
                         if (!Ed25519Verifier.verifyBase64(manifestBytes, sigB64, PINNED_RELEASE_PUBKEY_BASE64)) {
                             throw SecurityException("Подпись Ed25519 манифеста релиза недействительна")
                         }
@@ -874,27 +1040,50 @@ class CitrusCoreEngine : Closeable {
     }
 
     private fun fetchHttpsTextCapped(url: String, maxBytes: Int, timeoutSec: Long, accept: String): String {
-        val req = HttpRequest.newBuilder(URI.create(url))
-            .timeout(Duration.ofSeconds(timeoutSec))
-            .header("User-Agent", "ASTAT/$APP_VERSION (Windows)")
-            .header("Accept", accept)
-            .GET()
-            .build()
-        val resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream())
-        val status = resp.statusCode()
-        return resp.body().use { stream ->
-            if (status !in 200..299) error("HTTP $status")
-            val out = ByteArrayOutputStream(minOf(8192, maxBytes))
-            val buf = ByteArray(4096)
-            var total = 0
-            while (true) {
-                val n = stream.read(buf)
-                if (n <= 0) break
-                total += n
-                if (total > maxBytes) error("Ответ слишком большой")
-                out.write(buf, 0, n)
-            }
-            out.toString(StandardCharsets.UTF_8)
+        var lastResp: HttpResponse<java.io.InputStream>? = null
+        return try {
+            fetchWithAllowlistedRedirects(
+                initialUrl = url,
+                maxRedirects = MAX_UPDATE_REDIRECTS,
+                execute = { currentUrl ->
+                    val req = HttpRequest.newBuilder(URI.create(currentUrl))
+                        .timeout(Duration.ofSeconds(timeoutSec))
+                        .header("User-Agent", "ASTAT/$APP_VERSION (Windows)")
+                        .header("Accept", accept)
+                        .GET()
+                        .build()
+                    val r = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream())
+                    val status = r.statusCode()
+                    val headerMap = buildMap {
+                        r.headers().firstValue("location").ifPresent { put("location", it) }
+                    }
+                    if (status in redirectStatusCodes) {
+                        r.body().use { }
+                    } else {
+                        lastResp = r
+                    }
+                    status to headerMap
+                },
+                readBody = {
+                    val finalResp = lastResp ?: error("Пустой ответ обновления")
+                    lastResp = null
+                    finalResp.body().use { stream ->
+                        val out = ByteArrayOutputStream(minOf(8192, maxBytes))
+                        val buf = ByteArray(4096)
+                        var total = 0
+                        while (true) {
+                            val n = stream.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > maxBytes) error("Ответ слишком большой")
+                            out.write(buf, 0, n)
+                        }
+                        out.toString(StandardCharsets.UTF_8)
+                    }
+                },
+            )
+        } finally {
+            lastResp?.body()?.let { s -> runQuietly { s.close() } }
         }
     }
 
@@ -902,7 +1091,6 @@ class CitrusCoreEngine : Closeable {
         val url = _state.value.latestReleaseUrl
             ?.takeIf { releaseUrlRegex.matches(it) }
             ?: DEFAULT_RELEASE_URL
-        // Launch via explorer.exe so an elevated ASTAT.exe does not spawn an Administrator browser (M-11).
         runQuietly {
             val sysRoot = System.getenv("SystemRoot")?.takeIf { it.isNotBlank() } ?: "C:\\Windows"
             val explorer = Paths.get(sysRoot, "explorer.exe").toString()
@@ -920,48 +1108,72 @@ class CitrusCoreEngine : Closeable {
             val nextInsp = if (s.inspectedNodeId == id) nextSel else s.inspectedNodeId
             s.copy(nodes = next, selectedNodeId = nextSel, inspectedNodeId = nextInsp, favoriteIds = s.favoriteIds - id)
         }
-        persistAsync()
+        persistAsync(immediate = true)
     }
 
     fun toggleFavorite(id: String) {
         _state.update { s -> s.copy(favoriteIds = if (id in s.favoriteIds) s.favoriteIds - id else s.favoriteIds + id) }
-        persistAsync()
+        persistAsync(immediate = true)
     }
 
     fun setConnectionMode(mode: ConnectionMode) {
         _state.update { it.copy(connectionMode = mode) }
-        persistAsync()
+        persistAsync(immediate = true)
         reconnectIfActive()
     }
 
     fun setRoutingMode(mode: RoutingMode) {
         _state.update { it.copy(routingMode = mode) }
-        persistAsync()
+        persistAsync(immediate = true)
         reconnectIfActive()
     }
 
     fun setDnsPreset(preset: DnsPreset) {
         _state.update { it.copy(dnsPreset = preset) }
-        persistAsync()
+        persistAsync(immediate = true)
         reconnectIfActive()
     }
 
     fun setTunStack(stack: TunStack) {
         _state.update { it.copy(tunStack = stack) }
-        persistAsync()
+        persistAsync(immediate = true)
         reconnectIfActive()
     }
 
     fun setFingerprint(fp: ClientFingerprint) {
         _state.update { it.copy(fingerprint = fp) }
-        persistAsync()
+        persistAsync(immediate = true)
         reconnectIfActive()
     }
 
     fun toggleSetting(transform: (VpnUiState) -> VpnUiState, requiresRestart: Boolean = false) {
         _state.update(transform)
-        persistAsync()
+        persistAsync(immediate = true)
         if (requiresRestart) reconnectIfActive()
+    }
+
+    /**
+     * WIN-M9: Wires the "Запускать с Windows" toggle directly to the real `ASTATAutostart`
+     * Windows Scheduled Task (zero PowerShell, XML-escaped UTF-16LE).
+     */
+    fun toggleAutostartWindows() {
+        val target = !_state.value.autoStartWindows
+        scope.launch {
+            val res = WindowsSystemBridge.setAutostartTaskEnabled(target)
+            val actual = WindowsSystemBridge.isAutostartTaskEnabled()
+            _state.update {
+                it.copy(
+                    autoStartWindows = actual,
+                    statusNotice = res.exceptionOrNull()?.message
+                        ?: if (actual) "Автозапуск с Windows включён" else "Автозапуск с Windows выключен",
+                )
+            }
+            res.onSuccess {
+                pushLog("sys", LogLevel.INFO, if (actual) "Задача ASTATAutostart создана (--minimized)" else "Задача ASTATAutostart удалена")
+            }.onFailure { err ->
+                pushLog("sys", LogLevel.WARN, "Автозапуск: ${err.message}")
+            }
+        }
     }
 
     fun addRule() {
@@ -975,7 +1187,7 @@ class CitrusCoreEngine : Closeable {
         }
         val rule = CustomRule("r-${System.nanoTime()}", kind, v, s.newRuleAction)
         _state.update { it.copy(rules = it.rules + rule, newRuleValue = "") }
-        persistAsync()
+        persistAsync(immediate = true)
         reconnectIfActive()
     }
 
@@ -984,19 +1196,19 @@ class CitrusCoreEngine : Closeable {
         if (host.isEmpty() || host == "—") return
         val rule = CustomRule("qc-${System.nanoTime()}", RuleKind.DomainSuffix, host, action)
         _state.update { it.copy(rules = it.rules + rule, bypassRightTab = BypassRightTab.Rules) }
-        persistAsync()
+        persistAsync(immediate = true)
         reconnectIfActive()
     }
 
     fun toggleRule(id: String) {
         _state.update { s -> s.copy(rules = s.rules.map { if (it.id == id) it.copy(enabled = !it.enabled) else it }) }
-        persistAsync()
+        persistAsync(immediate = true)
         reconnectIfActive()
     }
 
     fun removeRule(id: String) {
         _state.update { s -> s.copy(rules = s.rules.filterNot { it.id == id }) }
-        persistAsync()
+        persistAsync(immediate = true)
         reconnectIfActive()
     }
 
@@ -1008,50 +1220,74 @@ class CitrusCoreEngine : Closeable {
     }
 
     fun toggleZapret() {
-        val s = _state.value
-        if (s.zapretEnabled || zapretProcess != null) {
-            scope.launch {
-                stopZapretInternal()
-                _state.update { it.copy(zapretEnabled = false) }
-                pushLog("dpi", LogLevel.INFO, "Zapret DPI и WinDivert остановлены")
-                persistCurrentState()
-            }
-        } else {
-            scope.launch {
-                if (_state.value.status != VpnStatus.Disconnected && _state.value.connectionMode == ConnectionMode.VpnTun) {
-                    connectJob?.cancel()
-                    stopCitrusInternal()
-                    _state.update {
-                        it.copy(
-                            status = VpnStatus.Disconnected,
-                            downloadMbps = 0f,
-                            uploadMbps = 0f,
-                            connections = emptyList(),
-                            statusNotice = "VPN остановлен — включён Zapret DPI",
-                        )
+        val gen = operationGeneration.incrementAndGet()
+        connectJob?.cancel()
+        scope.launch {
+            lifecycleMutex.withLock {
+                if (closed.get() || gen != operationGeneration.get()) return@withLock
+                val s = _state.value
+                if (s.zapretEnabled || zapretProcess != null) {
+                    stopZapretInternal()
+                    _state.update { it.copy(zapretEnabled = false) }
+                    pushLog("dpi", LogLevel.INFO, "Zapret DPI и WinDivert остановлены")
+                    persistCurrentState()
+                } else {
+                    // Lumen-style conflict guard enforced inside lifecycleMutex before starting Zapret
+                    if (!checkExternalConflictsOrNotify("Zapret", ownZapretActive = false)) {
+                        return@withLock
                     }
-                    pushLog("core", LogLevel.INFO, "TUN остановлен во избежание конфликта с WinDivert")
+                    if (gen != operationGeneration.get()) return@withLock
+
+                    // WIN-H1 Option A: strictly mutually exclusive Zapret vs ALL VPN modes (VpnTun, SystemProxy, Local)
+                    if (citrusProcess != null || _state.value.status != VpnStatus.Disconnected) {
+                        stopCitrusInternal()
+                        _state.update {
+                            it.copy(
+                                status = VpnStatus.Disconnected,
+                                downloadMbps = 0f,
+                                uploadMbps = 0f,
+                                connections = emptyList(),
+                                statusNotice = "VPN остановлен — включён Zapret DPI",
+                            )
+                        }
+                        pushLog("core", LogLevel.INFO, "VPN остановлен во избежание конфликта с Zapret / WinDivert")
+                    }
+                    if (gen != operationGeneration.get()) return@withLock
+
+                    val preset = s.selectedZapretPreset.ifEmpty { s.zapretPresets.firstOrNull()?.id.orEmpty() }
+                    startZapretInternal(preset, gen)
+                    persistCurrentState()
                 }
-                val preset = s.selectedZapretPreset.ifEmpty { s.zapretPresets.firstOrNull()?.id.orEmpty() }
-                startZapretInternal(preset)
-                persistCurrentState()
             }
         }
     }
 
     fun selectZapretPreset(presetId: String) {
-        _state.update { it.copy(selectedZapretPreset = presetId) }
-        persistAsync()
-        if (_state.value.zapretEnabled) {
-            scope.launch {
-                stopZapretInternal()
-                startZapretInternal(presetId)
+        val gen = operationGeneration.incrementAndGet()
+        scope.launch {
+            lifecycleMutex.withLock {
+                _state.update { it.copy(selectedZapretPreset = presetId) }
+                if (closed.get() || gen != operationGeneration.get()) {
+                    persistCurrentState()
+                    return@withLock
+                }
+                val active = _state.value.zapretEnabled || zapretProcess != null
+                if (active) {
+                    if (!checkExternalConflictsOrNotify("Zapret", ownZapretActive = true)) {
+                        persistCurrentState()
+                        return@withLock
+                    }
+                    stopZapretInternal()
+                    if (gen == operationGeneration.get()) {
+                        startZapretInternal(presetId, gen)
+                    }
+                }
                 persistCurrentState()
             }
         }
     }
 
-    private fun startZapretInternal(presetId: String) {
+    private suspend fun startZapretInternal(presetId: String, gen: Long) {
         if (presetId.isEmpty()) {
             pushLog("dpi", LogLevel.WARN, "Нет доступных профилей zapret/*.bat")
             return
@@ -1063,48 +1299,74 @@ class CitrusCoreEngine : Closeable {
         } ?: return
         zapretProcess = proc
         streamProcessLogs(proc, "dpi")
-        runQuietly { Thread.sleep(400L) }
+        delay(400L)
+        if (closed.get() || gen != operationGeneration.get()) {
+            stopZapretInternal()
+            return
+        }
         if (!proc.isAlive) {
+            val code = runCatching { proc.exitValue() }.getOrNull()
+            WindowsSystemBridge.untrackZapretPid(proc.pid())
             zapretProcess = null
             WindowsSystemBridge.cleanupStaleWinDivertIfNoWinws()
             _state.update { it.copy(zapretEnabled = false, statusNotice = "Zapret не запустился — см. логи") }
-            pushLog("dpi", LogLevel.WARN, "winws2.exe завершился сразу (код ${runCatching { proc.exitValue() }.getOrNull()})")
+            pushLog("dpi", LogLevel.WARN, "winws2.exe завершился сразу (код $code)")
             return
         }
         _state.update { it.copy(zapretEnabled = true) }
         pushLog("dpi", LogLevel.INFO, "Zapret запущен: $presetId")
-        scope.launch {
+
+        // Dedicated waiter thread (does not occupy Dispatchers.IO!) cleans up under lifecycleMutex on exit (WIN-M5/L7)
+        val pid = proc.pid()
+        Thread({
             runQuietly { proc.waitFor() }
-            if (zapretProcess === proc) {
-                zapretProcess = null
-                WindowsSystemBridge.cleanupStaleWinDivertIfNoWinws()
-                _state.update { it.copy(zapretEnabled = false) }
-                pushLog("dpi", LogLevel.INFO, "Процесс winws2.exe завершён — WinDivert очищен")
-                persistCurrentState()
+            if (closed.get()) {
+                if (!proc.isAlive) WindowsSystemBridge.untrackZapretPid(pid)
+                return@Thread
             }
-        }
+            scope.launch {
+                lifecycleMutex.withLock {
+                    if (zapretProcess === proc) {
+                        zapretProcess = null
+                        if (!proc.isAlive) {
+                            WindowsSystemBridge.untrackZapretPid(pid)
+                        }
+                        WindowsSystemBridge.cleanupStaleWinDivertIfNoWinws()
+                        _state.update { it.copy(zapretEnabled = false) }
+                        pushLog("dpi", LogLevel.INFO, "Процесс winws2.exe завершён — WinDivert очищен")
+                        persistCurrentState()
+                    }
+                }
+            }
+        }, "astat-zapret-watch-$pid").apply { isDaemon = true; start() }
     }
 
     private fun stopZapretInternal() {
-        val pid = zapretProcess?.pid()
-        zapretProcess?.let { p ->
-            terminateProcessTree(p, 800L)
-        }
+        val proc = zapretProcess
         zapretProcess = null
-        if (pid != null) {
-            WindowsSystemBridge.untrackZapretPid(pid)
+        if (proc != null) {
+            val pid = proc.pid()
+            val dead = terminateProcessTree(proc, 800L)
+            // WIN-H5: only untrack PID after confirmed exit
+            if (dead) {
+                WindowsSystemBridge.untrackZapretPid(pid)
+            }
         }
         WindowsSystemBridge.cleanupZapretAndWinDivert(killAllWinws = false)
     }
 
-    private fun terminateProcessTree(proc: Process, waitMs: Long) {
+    /**
+     * Stops process tree and waits up to [waitMs] after `destroyForcibly()` (WIN-M7).
+     * Returns `true` when process exit is confirmed.
+     */
+    private fun terminateProcessTree(proc: Process, waitMs: Long): Boolean {
         runQuietly {
             proc.descendants().forEach { child ->
                 runQuietly { child.destroy() }
             }
         }
         runQuietly { proc.destroy() }
-        val exited = runCatching { proc.waitFor(waitMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        var exited = runCatching { proc.waitFor(waitMs, TimeUnit.MILLISECONDS) }.getOrDefault(!proc.isAlive)
         if (!exited) {
             runQuietly {
                 proc.descendants().forEach { child ->
@@ -1112,7 +1374,14 @@ class CitrusCoreEngine : Closeable {
                 }
             }
             runQuietly { proc.destroyForcibly() }
+            exited = runCatching { proc.waitFor(800L, TimeUnit.MILLISECONDS) }.getOrDefault(!proc.isAlive)
+            runQuietly {
+                proc.descendants().forEach { child ->
+                    runCatching { child.onExit().get(800L, TimeUnit.MILLISECONDS) }
+                }
+            }
         }
+        return exited || !proc.isAlive
     }
 
     fun copyNodeUri(nodeId: String) {
@@ -1138,21 +1407,32 @@ class CitrusCoreEngine : Closeable {
         }
     }
 
-    private fun startTelemetryLoop() {
+    private fun startTelemetryLoop(proc: Process, gen: Long) {
         telemetryJob?.cancel()
         telemetryJob = scope.launch {
-            while (isActive && citrusProcess?.isAlive == true) {
+            while (isActive && proc.isAlive && citrusProcess === proc && gen == operationGeneration.get()) {
                 delay(if (windowMinimized) 2500L else 900L)
-                if (!windowMinimized) {
+                if (!windowMinimized && citrusProcess === proc && gen == operationGeneration.get()) {
                     pollConnections()
                 }
             }
-            if (isActive && _state.value.status == VpnStatus.Connected) {
-                // Unexpected citrus exit
-                WindowsSystemBridge.restoreSystemProxy()
-                WindowsSystemBridge.removeRuntimeConfig()
-                _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = "Citrus остановился — проверьте логи") }
-                pushLog("core", LogLevel.WARN, "Процесс citrus.exe неожиданно завершился")
+            if (!isActive || closed.get()) return@launch
+            // WIN-H2: crash recovery runs under lifecycleMutex checking exact proc === citrusProcess
+            lifecycleMutex.withLock {
+                if (citrusProcess === proc && gen == operationGeneration.get() && _state.value.status != VpnStatus.Disconnected) {
+                    stopCitrusInternal()
+                    _state.update {
+                        it.copy(
+                            status = VpnStatus.Disconnected,
+                            downloadMbps = 0f,
+                            uploadMbps = 0f,
+                            connections = emptyList(),
+                            history = List(36) { TrafficSample(0f, 0f) },
+                            statusNotice = "Citrus остановился — проверьте логи",
+                        )
+                    }
+                    pushLog("core", LogLevel.WARN, "Процесс citrus.exe неожиданно завершился — ресурсы очищены")
+                }
             }
         }
     }
@@ -1271,11 +1551,16 @@ class CitrusCoreEngine : Closeable {
         }
     }
 
+    /**
+     * WIN-L7: reads child process stdout/stderr on a dedicated bounded daemon thread
+     * so long-lived `citrus.exe`/`winws2.exe` log pipes never pin `Dispatchers.IO` threads.
+     */
     private fun streamProcessLogs(proc: Process, source: String) {
-        scope.launch {
+        Thread({
             runQuietly {
-                BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8)).useLines { seq ->
-                    seq.forEach { raw ->
+                BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8)).use { br ->
+                    while (true) {
+                        val raw = VkTurnBridgeManager.readLineCapped(br, VkTurnBridgeManager.MAX_LOG_LINE_CHARS) ?: break
                         val clean = CitrusConfigBuilder.redactSensitive(raw).trim()
                         if (clean.isNotEmpty()) {
                             val isErr = clean.contains("fatal", true) || clean.contains("error", true) || clean.contains("err=", true) || clean.contains("failed", true)
@@ -1290,12 +1575,23 @@ class CitrusCoreEngine : Closeable {
                     }
                 }
             }
+        }, "astat-log-$source-${proc.pid()}").apply {
+            isDaemon = true
+            start()
         }
     }
 
-    private fun stopCitrusInternal() {
-        telemetryJob?.cancel()
+    private suspend fun stopCitrusInternal() {
+        val currentJob = currentCoroutineContext()[Job]
+        val tJob = telemetryJob
         telemetryJob = null
+        if (tJob !== currentJob) {
+            tJob?.cancel()
+        }
+        stopCitrusInternalBlocking()
+    }
+
+    private fun stopCitrusInternalBlocking() {
         val proc = citrusProcess
         citrusProcess = null
         if (proc != null && proc.isAlive) {
@@ -1304,6 +1600,7 @@ class CitrusCoreEngine : Closeable {
         }
         WindowsSystemBridge.findCoreDir()?.let { coreDir ->
             WindowsSystemBridge.cleanupOrphanCitrusProcesses(coreDir)
+            WindowsSystemBridge.cleanupOrphanVkTurnProcesses(coreDir)
         }
         WindowsSystemBridge.restoreSystemProxy()
         WindowsSystemBridge.removeRuntimeConfig()
@@ -1312,7 +1609,9 @@ class CitrusCoreEngine : Closeable {
     }
 
     private fun emergencyShutdown() {
-        stopCitrusInternal()
+        telemetryJob?.cancel()
+        telemetryJob = null
+        stopCitrusInternalBlocking()
         stopZapretInternal()
     }
 
@@ -1321,11 +1620,25 @@ class CitrusCoreEngine : Closeable {
         _state.update { it.copy(logs = (it.logs + line).takeLast(40)) }
     }
 
-    private fun persistAsync() {
-        scope.launch { persistCurrentState() }
+    private fun persistAsync(immediate: Boolean = false) {
+        pendingPersistDirty.set(true)
+        persistDebounceJob?.cancel()
+        persistDebounceJob = scope.launch {
+            if (!immediate) {
+                delay(PERSIST_DEBOUNCE_MS)
+            }
+            persistCurrentState()
+        }
     }
 
-    private fun persistCurrentState() {
+    private suspend fun persistCurrentState() {
+        persistMutex.withLock {
+            pendingPersistDirty.set(false)
+            persistCurrentStateLocked()
+        }
+    }
+
+    private fun persistCurrentStateLocked(): Boolean {
         val s = _state.value
         val data = PersistedAppData(
             subscriptions = s.subscriptions.map { it.toPersisted() },
@@ -1354,14 +1667,51 @@ class CitrusCoreEngine : Closeable {
             backdropIntensity = s.backdropIntensity,
             fluteStrength = s.fluteStrength,
         )
-        SubscriptionParser.saveState(WindowsSystemBridge.stateFile(), data)
+        val ok = SubscriptionParser.saveState(WindowsSystemBridge.stateFile(), data)
+        if (!ok) {
+            val now = System.nanoTime()
+            val prev = lastDpapiWarnNanos.get()
+            if (prev == 0L || now - prev >= DPAPI_WARN_COOLDOWN_NANOS) {
+                if (lastDpapiWarnNanos.compareAndSet(prev, now)) {
+                    pushLog("sec", LogLevel.WARN, "Ошибка шифрования DPAPI — state.json не перезаписан открытым текстом")
+                }
+            }
+        }
+        return ok
     }
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         runQuietly { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
+        operationGeneration.incrementAndGet()
         connectJob?.cancel()
-        emergencyShutdown()
+        telemetryJob?.cancel()
+        persistDebounceJob?.cancel()
+        activeSubJobs.values.forEach { runQuietly { it.cancel() } }
+        activeSubJobs.clear()
+
+        // WIN-M6: wait briefly for lifecycleMutex so no concurrent citrus.exe/winws2.exe launch races with exit
+        runQuietly {
+            runBlocking {
+                if (pendingPersistDirty.get()) {
+                    withTimeoutOrNull(1500L) {
+                        persistMutex.withLock {
+                            pendingPersistDirty.set(false)
+                            persistCurrentStateLocked()
+                        }
+                    }
+                }
+                val acquired = withTimeoutOrNull(2000L) {
+                    lifecycleMutex.withLock {
+                        emergencyShutdown()
+                        true
+                    }
+                }
+                if (acquired != true) {
+                    emergencyShutdown()
+                }
+            }
+        }
         scope.cancel()
     }
 }

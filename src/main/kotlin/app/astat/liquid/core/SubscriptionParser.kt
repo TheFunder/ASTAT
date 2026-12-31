@@ -306,7 +306,9 @@ object SubscriptionParser {
         require(lowerHost != "localhost" && !lowerHost.endsWith(".localhost") && !lowerHost.endsWith(".local")) {
             "Локальные адреса подписок запрещены"
         }
-        // Fail closed if DNS resolution fails or returns empty (prevents fail-open SSRF)
+        // Fail closed if DNS resolution fails or returns empty (prevents fail-open SSRF).
+        // Residual limitation (WIN-L4): JDK HttpClient performs its own DNS lookup after this check,
+        // leaving a theoretical DNS-rebinding TOCTOU window on untrusted subscription hosts.
         val addrs = runCatching { InetAddress.getAllByName(host) }.getOrNull()
         require(!addrs.isNullOrEmpty()) {
             "Не удалось разрешить адрес подписки"
@@ -386,7 +388,7 @@ object SubscriptionParser {
         while (true) {
             val req = HttpRequest.newBuilder(currentUri)
                 .timeout(Duration.ofSeconds(18))
-                .header("User-Agent", "ASTAT/6.2.3/Windows (citrus/1.0.0-beta.5; webrtc)")
+                .header("User-Agent", "ASTAT/${CitrusCoreEngine.APP_VERSION}/Windows (citrus/1.0.0-beta.5; webrtc)")
                 .header("Accept", "*/*")
                 .GET()
                 .build()
@@ -1498,12 +1500,29 @@ object SubscriptionParser {
         return parsed
     }
 
-    fun saveState(path: Path, data: PersistedAppData) {
-        try {
+    fun saveState(path: Path, data: PersistedAppData): Boolean =
+        saveStateWithProtector(path, data, WindowsDpapiStorage::protectUtf8)
+
+    /**
+     * Fail-closed state persistence (WIN-H4): NEVER writes plaintext credentials/URLs/UUIDs
+     * to `state.json` when DPAPI protection fails. Returns `false` and preserves any existing
+     * encrypted file on disk.
+     */
+    internal fun saveStateWithProtector(
+        path: Path,
+        data: PersistedAppData,
+        protectFn: (String) -> String?,
+    ): Boolean {
+        return try {
             val plaintext = json.encodeToString(PersistedAppData.serializer(), data)
-            val payload = WindowsDpapiStorage.protectUtf8(plaintext) ?: plaintext
-            atomicWrite(path, payload)
+            val encrypted = protectFn(plaintext)
+            if (encrypted.isNullOrBlank() || !WindowsDpapiStorage.isEncrypted(encrypted)) {
+                return false
+            }
+            atomicWrite(path, encrypted)
+            true
         } catch (_: Throwable) {
+            false
         }
     }
 
