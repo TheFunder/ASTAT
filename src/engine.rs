@@ -1132,8 +1132,12 @@ impl CitrusCoreEngine {
                     handle.spawn(async move {
                         p_inner
                             .mutate_state(|s| {
-                                s.pulse_ui_state.progress_pct = pct;
-                                s.pulse_ui_state.current_step = step_s;
+                                if s.pulse_ui_state.stage == PulseStage::RunningSample
+                                    && pct >= s.pulse_ui_state.progress_pct
+                                {
+                                    s.pulse_ui_state.progress_pct = pct;
+                                    s.pulse_ui_state.current_step = step_s;
+                                }
                             })
                             .await;
                     });
@@ -1703,7 +1707,7 @@ impl CitrusCoreEngine {
 
         let inner = Arc::clone(&self.inner);
         let handle = inner.handle.clone();
-        if tokio::runtime::Handle::try_current().is_err() {
+        let run_teardown = move || {
             handle.block_on(async move {
                 if inner.pending_persist_dirty.load(Ordering::Relaxed) {
                     let _ = tokio::time::timeout(
@@ -1717,19 +1721,23 @@ impl CitrusCoreEngine {
                 inner.stop_citrus_internal(!ks_enabled).await;
                 inner.stop_zapret_internal();
             });
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            run_teardown();
         } else {
-            // Avoid panicking in `block_on` when dropped from a Tokio worker thread.
-            inner.stop_probe_core_blocking();
-            inner.stop_zapret_internal();
-            if let Ok(mut child) = inner.citrus_proc.lock()
-                && let Some(mut c) = child.take()
+            // Dropped on a Tokio worker thread: offload full async teardown (including
+            // dirty-state flush, service VPN stop, KS disengage, and TUN cleanup) onto a
+            // dedicated OS thread with a bounded wait so we never panic or leak VPN state.
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            if std::thread::Builder::new()
+                .name("astat-shutdown".into())
+                .spawn(move || {
+                    run_teardown();
+                    let _ = done_tx.send(());
+                })
+                .is_ok()
             {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-            storage::restore_system_proxy();
-            if !inner.using_service.swap(false, Ordering::Relaxed) {
-                storage::remove_runtime_config();
+                let _ = done_rx.recv_timeout(Duration::from_secs(6));
             }
         }
     }
@@ -3416,6 +3424,12 @@ impl EngineInner {
         let svc_avail = tokio::task::spawn_blocking(move || ipc_chk.is_available(false))
             .await
             .unwrap_or(false);
+        if self.closed.load(Ordering::Relaxed)
+            || self.probe_gen.load(Ordering::SeqCst) != op_gen
+            || self.state.read().await.status != VpnStatus::Disconnected
+        {
+            return None;
+        }
         if svc_avail {
             let ipc_s = Arc::clone(&self.ipc);
             let cfg = built.json_text.clone();
@@ -3424,6 +3438,13 @@ impl EngineInner {
                 .ok()?
                 .ok()?;
             self.using_service_probe.store(true, Ordering::Relaxed);
+            if self.closed.load(Ordering::Relaxed)
+                || self.probe_gen.load(Ordering::SeqCst) != op_gen
+                || self.state.read().await.status != VpnStatus::Disconnected
+            {
+                self.stop_probe_core_if_gen(op_gen).await;
+                return None;
+            }
             let active_port = if started.controller_port > 0 {
                 started.controller_port
             } else {
@@ -3435,7 +3456,7 @@ impl EngineInner {
                     || self.probe_gen.load(Ordering::SeqCst) != op_gen
                     || self.state.read().await.status != VpnStatus::Disconnected
                 {
-                    self.stop_probe_core_async().await;
+                    self.stop_probe_core_if_gen(op_gen).await;
                     return None;
                 }
                 if self
@@ -3447,7 +3468,7 @@ impl EngineInner {
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
-            self.stop_probe_core_async().await;
+            self.stop_probe_core_if_gen(op_gen).await;
             return None;
         }
 
@@ -3455,9 +3476,22 @@ impl EngineInner {
         let citrus_exe = core_dir.join("citrus.exe");
         let manifest = AssetIntegrity::load_bundled_manifest().ok()?;
         AssetIntegrity::verify_file("core/citrus.exe", &citrus_exe, &manifest).ok()?;
+        if self.closed.load(Ordering::Relaxed)
+            || self.probe_gen.load(Ordering::SeqCst) != op_gen
+            || self.state.read().await.status != VpnStatus::Disconnected
+        {
+            return None;
+        }
         let probe_cfg = storage::prepare_runtime_dir().ok()?.join("probe.json");
         storage::write_protected_file(&probe_cfg, built.json_text.as_bytes(), true).ok()?;
 
+        if self.closed.load(Ordering::Relaxed)
+            || self.probe_gen.load(Ordering::SeqCst) != op_gen
+            || self.state.read().await.status != VpnStatus::Disconnected
+        {
+            let _ = fs::remove_file(&probe_cfg);
+            return None;
+        }
         let mut cmd = Command::new(&citrus_exe);
         cmd.args([
             "-d",
@@ -3489,7 +3523,7 @@ impl EngineInner {
                 || self.probe_gen.load(Ordering::SeqCst) != op_gen
                 || self.state.read().await.status != VpnStatus::Disconnected
             {
-                self.stop_probe_core_async().await;
+                self.stop_probe_core_if_gen(op_gen).await;
                 return None;
             }
             if !pid_ok {
@@ -3505,8 +3539,14 @@ impl EngineInner {
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
-        self.stop_probe_core_async().await;
+        self.stop_probe_core_if_gen(op_gen).await;
         None
+    }
+
+    async fn stop_probe_core_if_gen(&self, expected_gen: u64) {
+        if self.probe_gen.load(Ordering::SeqCst) == expected_gen {
+            self.stop_probe_core_async().await;
+        }
     }
 
     async fn stop_probe_core_async(&self) {

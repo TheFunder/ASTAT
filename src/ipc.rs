@@ -702,7 +702,13 @@ impl ServicePipeTransport for NamedPipeTransport {
                     *slot = Some(pipe.as_raw_handle() as isize);
                 }
 
+                if timed_out_w.load(Ordering::SeqCst) {
+                    return;
+                }
                 if let Err(e) = pipe.write_all(&req_bytes).and_then(|_| pipe.flush()) {
+                    if timed_out_w.load(Ordering::SeqCst) {
+                        return;
+                    }
                     let _ = tx.send(Err(ServiceIpcError::new(
                         ERR_TRANSPORT,
                         Some(&format!("pipe write failed: {e}")),
@@ -746,6 +752,9 @@ impl ServicePipeTransport for NamedPipeTransport {
                             }
                         }
                         Err(e) => {
+                            if timed_out_w.load(Ordering::SeqCst) {
+                                return;
+                            }
                             let _ = tx.send(Err(ServiceIpcError::new(
                                 ERR_TRANSPORT,
                                 Some(&format!("pipe read failed: {e}")),

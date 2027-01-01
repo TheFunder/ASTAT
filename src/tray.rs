@@ -493,9 +493,9 @@ mod win32_tray {
                     LRESULT(0)
                 }
                 WM_DESTROY => {
-                    unsafe {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                         (*ctx_ptr).remove_icon();
-                    }
+                    }));
                     unsafe {
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                         PostQuitMessage(0);
@@ -639,8 +639,12 @@ mod win32_tray {
                 let raw = hwnd_raw.load(Ordering::Acquire);
                 if raw != 0 {
                     post_close(raw);
+                    let _ = handle.join();
+                } else {
+                    // Worker never exposed an HWND before timeout; detach instead of deadlocking
+                    // permanently in `handle.join()`.
+                    drop(handle);
                 }
-                let _ = handle.join();
                 None
             }
         }

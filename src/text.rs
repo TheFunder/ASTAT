@@ -313,6 +313,8 @@ pub struct TextEngine {
     scratch_buffer: Buffer,
     /// Reused per-call glyph list (avoids a fresh heap `Vec` for every `draw_text`).
     glyph_scratch: Vec<(CacheKey, i32, i32)>,
+    /// Reused per-call resolved atlas quad list for single-shape shadow + foreground emission.
+    resolved_scratch: Vec<(f32, f32, f32, f32, [f32; 4], bool)>,
     /// Extra horizontal advance (px) inserted between glyphs by `emit_scratch_buffer`.
     tracking_px: f32,
 }
@@ -339,6 +341,7 @@ impl TextEngine {
             gpu: None,
             scratch_buffer,
             glyph_scratch: Vec::with_capacity(256),
+            resolved_scratch: Vec::with_capacity(256),
             tracking_px: 0.0,
         }
     }
@@ -389,6 +392,11 @@ impl TextEngine {
             return recreated;
         }
         for upload in self.atlas.pending_uploads.drain(..) {
+            debug_assert_eq!(
+                upload.pixels.len(),
+                (upload.width as usize) * (upload.height as usize) * 4,
+                "atlas upload buffer size must match width * height * 4 RGBA bytes"
+            );
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &gpu.texture,
@@ -557,7 +565,46 @@ impl TextEngine {
             .set_text(text, &attrs, Shaping::Advanced, align);
         self.scratch_buffer.shape_until_scroll(&mut self.font_system, false);
 
-        self.emit_scratch_buffer(draw_list, x, y, color, false)
+        self.emit_scratch_buffer(draw_list, x, y, color, false, None)
+    }
+
+    /// Shapes and emits text once with an optional drop shadow `(dx, dy, shadow_color)`.
+    /// Avoids calling HarfBuzz/rustybuzz shaping twice for every shadowed UI label.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_with_shadow(
+        &mut self,
+        draw_list: &mut DrawList,
+        text: &str,
+        x: f32,
+        y: f32,
+        role: FontRole,
+        font_size_px: f32,
+        line_height_px: f32,
+        color: UiColor,
+        max_width: Option<f32>,
+        align: Option<Align>,
+        shadow: Option<(f32, f32, UiColor)>,
+    ) -> (f32, f32) {
+        if text.is_empty() || color.a <= 0.001 {
+            return (0.0, 0.0);
+        }
+        let size = font_size_px.max(1.0);
+        let lh = line_height_px.max(size);
+        let attrs = role.attrs();
+        self.scratch_buffer
+            .set_metrics(Metrics::new(size, lh));
+        self.scratch_buffer
+            .set_wrap(if max_width.is_some() {
+                Wrap::WordOrGlyph
+            } else {
+                Wrap::None
+            });
+        self.scratch_buffer.set_size(max_width, None);
+        self.scratch_buffer
+            .set_text(text, &attrs, Shaping::Advanced, align);
+        self.scratch_buffer.shape_until_scroll(&mut self.font_system, false);
+
+        self.emit_scratch_buffer(draw_list, x, y, color, false, shadow)
     }
 
     /// Like [`Self::draw_text`] (single line, no wrap) but inserts `letter_spacing_px` between
@@ -577,6 +624,39 @@ impl TextEngine {
     ) -> (f32, f32) {
         self.tracking_px = letter_spacing_px.max(0.0);
         let out = self.draw_text(draw_list, text, x, y, role, font_size_px, line_height_px, color, None, None);
+        self.tracking_px = 0.0;
+        out
+    }
+
+    /// Like [`Self::draw_text_tracked`] but shapes once and emits both shadow and foreground.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_tracked_with_shadow(
+        &mut self,
+        draw_list: &mut DrawList,
+        text: &str,
+        x: f32,
+        y: f32,
+        role: FontRole,
+        font_size_px: f32,
+        line_height_px: f32,
+        color: UiColor,
+        letter_spacing_px: f32,
+        shadow: Option<(f32, f32, UiColor)>,
+    ) -> (f32, f32) {
+        self.tracking_px = letter_spacing_px.max(0.0);
+        let out = self.draw_text_with_shadow(
+            draw_list,
+            text,
+            x,
+            y,
+            role,
+            font_size_px,
+            line_height_px,
+            color,
+            None,
+            None,
+            shadow,
+        );
         self.tracking_px = 0.0;
         out
     }
@@ -620,7 +700,7 @@ impl TextEngine {
             .set_text(text, &attrs, Shaping::Advanced, None);
         self.scratch_buffer.shape_until_scroll(&mut self.font_system, false);
 
-        let (w, _) = self.emit_scratch_buffer(draw_list, x, baseline_y, color, true);
+        let (w, _) = self.emit_scratch_buffer(draw_list, x, baseline_y, color, true, None);
         w
     }
 
@@ -697,6 +777,7 @@ impl TextEngine {
         origin_y: f32,
         color: UiColor,
         anchor_baseline: bool,
+        shadow: Option<(f32, f32, UiColor)>,
     ) -> (f32, f32) {
         let mut max_w = 0.0_f32;
         let mut total_h = 0.0_f32;
@@ -725,6 +806,9 @@ impl TextEngine {
         }
 
         let frame_no = self.atlas.frame_counter;
+        let mut resolved = std::mem::take(&mut self.resolved_scratch);
+        resolved.clear();
+        let mut atlas_gen = self.atlas.generation;
         for &(cache_key, gx, gy) in &glyphs_to_draw {
             let entry_opt = if let Some(existing) = self.atlas.glyphs.get_mut(&cache_key) {
                 if let Some(entry) = existing.as_mut() {
@@ -733,6 +817,12 @@ impl TextEngine {
                 *existing
             } else {
                 let rasterized = self.rasterize_glyph(cache_key, frame_no);
+                if self.atlas.generation != atlas_gen {
+                    // Atlas reset/grew while rasterizing this string; discard earlier UVs so
+                    // shadow and foreground stay synchronized with the new atlas generation.
+                    atlas_gen = self.atlas.generation;
+                    resolved.clear();
+                }
                 self.atlas.glyphs.insert(cache_key, rasterized);
                 rasterized
             };
@@ -742,13 +832,28 @@ impl TextEngine {
                 let py = (gy - entry.top) as f32;
                 let pw = entry.width as f32;
                 let ph = entry.height as f32;
-                if entry.is_color {
-                    draw_list.push_textured_quad(px, py, pw, ph, entry.uv, UiColor::WHITE.mul_alpha(color.a));
-                } else {
-                    draw_list.push_glyph_quad(px, py, pw, ph, entry.uv, color);
+                resolved.push((px, py, pw, ph, entry.uv, entry.is_color));
+            }
+        }
+
+        if let Some((dx, dy, sh_col)) = shadow
+            && sh_col.a > 0.001
+        {
+            for &(px, py, pw, ph, uv, is_color) in &resolved {
+                if !is_color {
+                    draw_list.push_glyph_quad(px + dx, py + dy, pw, ph, uv, sh_col);
                 }
             }
         }
+        for &(px, py, pw, ph, uv, is_color) in &resolved {
+            if is_color {
+                draw_list.push_textured_quad(px, py, pw, ph, uv, UiColor::WHITE.mul_alpha(color.a));
+            } else {
+                draw_list.push_glyph_quad(px, py, pw, ph, uv, color);
+            }
+        }
+        resolved.clear();
+        self.resolved_scratch = resolved;
         glyphs_to_draw.clear();
         self.glyph_scratch = glyphs_to_draw;
 
@@ -892,5 +997,51 @@ mod tests {
         engine.draw_hero_wordmark(&mut dl, &frame);
         // "astat" (5) + "core" (4) drawn twice (shadow + main) = 18 glyphs minimum.
         assert!(dl.len() >= 18);
+    }
+
+    #[test]
+    fn icon_reupload_after_atlas_grow_produces_valid_uv_and_rgba_bytes() {
+        let mut engine = TextEngine::new_cpu_only();
+        assert_eq!(engine.atlas_size(), 1024);
+        let gen0 = engine.atlas_generation();
+
+        // Insert a 128x128 RGBA icon and verify exact byte layout & normalized UVs.
+        let icon_px = vec![0xABu8; 128 * 128 * 4];
+        let uv0 = engine
+            .insert_rgba_icon(0xA57A_0001, 128, 128, &icon_px)
+            .expect("initial icon insert should succeed");
+        let w0 = uv0[2] - uv0[0];
+        let h0 = uv0[3] - uv0[1];
+        assert!((w0 - 128.0 / 1024.0).abs() < 1e-5);
+        assert!((h0 - 128.0 / 1024.0).abs() < 1e-5);
+
+        // Force ShelfAtlas::grow_or_reset() by filling past 1024x1024.
+        let filler = vec![0x7Fu8; 512 * 512 * 4];
+        for i in 0..4u64 {
+            assert!(engine.insert_rgba_icon(100 + i, 512, 512, &filler).is_some());
+        }
+        assert_eq!(engine.atlas_size(), 2048);
+        assert!(engine.atlas_generation() > gen0);
+        assert!(!engine.atlas.icons.contains_key(&0xA57A_0001));
+
+        // Re-inserting after generation bump must allocate a fresh UV scaled to 2048x2048
+        // and queue an RGBA8 upload matching width * height * 4.
+        let uv1 = engine
+            .insert_rgba_icon(0xA57A_0001, 128, 128, &icon_px)
+            .expect("re-insert after grow should succeed");
+        let w1 = uv1[2] - uv1[0];
+        let h1 = uv1[3] - uv1[1];
+        assert!((w1 - 128.0 / 2048.0).abs() < 1e-5);
+        assert!((h1 - 128.0 / 2048.0).abs() < 1e-5);
+        assert_ne!(uv0, uv1);
+
+        let last = engine
+            .atlas
+            .pending_uploads
+            .last()
+            .expect("re-inserted icon should be queued for upload");
+        assert_eq!(last.width, 128);
+        assert_eq!(last.height, 128);
+        assert_eq!(last.pixels.len(), 128 * 128 * 4);
     }
 }

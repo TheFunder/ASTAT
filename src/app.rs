@@ -106,6 +106,39 @@ impl VisualStateDigest {
     }
 }
 
+const APP_ICON_ATLAS_DIM: u32 = 128;
+
+/// Decodes and downscales `APP_ICON_PNG` once into a crisp 128x128 RGBA buffer with
+/// softly rounded corners matching the nav rail icon box (avoids taking 25% of the atlas
+/// and prevents mip-0 aliasing shimmer or protruding square corners).
+fn load_app_icon_rgba() -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
+    let mut resized = image::imageops::resize(
+        &img,
+        APP_ICON_ATLAS_DIM,
+        APP_ICON_ATLAS_DIM,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let dim = APP_ICON_ATLAS_DIM as f32;
+    let half = dim * 0.5;
+    let radius = dim * (10.0 / 36.0);
+    for y in 0..APP_ICON_ATLAS_DIM {
+        for x in 0..APP_ICON_ATLAS_DIM {
+            let px = (x as f32 + 0.5 - half).abs() - (half - radius);
+            let py = (y as f32 + 0.5 - half).abs() - (half - radius);
+            let ox = px.max(0.0);
+            let oy = py.max(0.0);
+            let dist = (ox * ox + oy * oy).sqrt() + px.max(py).min(0.0) - radius;
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            if cov < 1.0 {
+                let p = resized.get_pixel_mut(x, y);
+                p[3] = ((p[3] as f32) * cov).round() as u8;
+            }
+        }
+    }
+    Some((APP_ICON_ATLAS_DIM, APP_ICON_ATLAS_DIM, resized.into_raw()))
+}
+
 #[inline]
 fn fast_out_slow_in(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
@@ -200,7 +233,9 @@ struct AstatApp {
     sparkline_anim_until: Option<Instant>,
     window: Option<Arc<Window>>,
     renderer: Option<LiquidGlassRenderer>,
+    app_icon_rgba: Option<(u32, u32, Vec<u8>)>,
     app_icon_uv: Option<[f32; 4]>,
+    app_icon_atlas_gen: u64,
     draw_list: DrawList,
     ui: UiWidgetState,
 
@@ -318,7 +353,9 @@ impl AstatApp {
             sparkline_anim_until: None,
             window: None,
             renderer: None,
+            app_icon_rgba: load_app_icon_rgba(),
             app_icon_uv: None,
+            app_icon_atlas_gen: u64::MAX,
             draw_list: DrawList::with_capacity(2048),
             ui: UiWidgetState::new(),
             last_frame_instant: now,
@@ -400,6 +437,18 @@ impl AstatApp {
             || (self.nav_capsule_delta() > 0.002)
             || (self.connect_mix_spring.value() - self.connect_mix_spring.target).abs() > 0.002
             || (self.connecting_pulse_spring.value() - self.connecting_pulse_spring.target).abs() > 0.002
+            || (self.hue_spring.value() - self.hue_spring.target).abs() > 0.02
+            || (self.intensity_spring.value() - self.intensity_spring.target).abs() > 0.002
+            || (self.flute_spring.value() - self.flute_spring.target).abs() > 0.002
+            || (self.orb_scale_spring.value() - self.orb_scale_spring.target).abs() > 0.001
+            || (self.orb_hover_spring.value() - self.orb_hover_spring.target).abs() > 0.002
+            || (self.orb_press_spring.value() - self.orb_press_spring.target).abs() > 0.002
+            || (self.orb_pull_spring.x() - self.orb_pull_spring.sx.target).abs() > 0.05
+            || (self.orb_pull_spring.y() - self.orb_pull_spring.sy.target).abs() > 0.05
+            || (self.pointer_active_spring.value() - self.pointer_active_spring.target).abs() > 0.002
+            || (self.ui.pointer_inside
+                && ((self.pointer_spring.x() - self.pointer_spring.sx.target).abs() > 0.25
+                    || (self.pointer_spring.y() - self.pointer_spring.sy.target).abs() > 0.25))
     }
 
     fn nav_capsule_delta(&self) -> f32 {
@@ -1159,17 +1208,6 @@ impl AstatApp {
         let width_px = size.width as f32;
         let height_px = size.height as f32;
 
-        // Upload bundled app_icon.png once into the shared RGBA atlas.
-        if self.app_icon_uv.is_none()
-            && let Ok(img) = image::load_from_memory(APP_ICON_PNG)
-        {
-            let rgba = img.to_rgba8();
-            let (iw, ih) = rgba.dimensions();
-            self.app_icon_uv = renderer
-                .text
-                .insert_rgba_icon(APP_ICON_ATLAS_KEY, iw, ih, rgba.as_raw());
-        }
-
         let now = Instant::now();
         let raw_dt = now.duration_since(self.last_frame_instant).as_secs_f32();
         self.last_frame_instant = now;
@@ -1372,58 +1410,78 @@ impl AstatApp {
         self.ui.drawer_rect = drawer_rect;
         self.ui.drawer_open = drawer_open;
 
-        // Build UI draw list for this frame.
+        // Build UI draw list for this frame (rebuilding once if the atlas grew/reset mid-frame
+        // so neither the app icon nor any text glyph ever samples stale pre-reset UVs).
         let theme = UiTheme::new(scale);
-        self.draw_list.clear();
-        self.draw_list.set_viewport(size.width, size.height);
-        self.ui.begin_frame(dt, self.time_sec);
-
-        // Top frameless chrome (brand dot + "astat core" + minimize/close buttons).
-        self.draw_top_chrome(&mut renderer.text, &theme, &vpn, width_px, morph_cards.top_bar_h);
-
-        // Left fluted-glass navigation rail.
-        self.draw_nav_rail(&mut renderer.text, &theme, &vpn, &morph_cards);
-
-        // Active tab screen (smooth fade during card morph transition).
-        let content_alpha = if self.card_morph_progress < 1.0 {
-            (self.card_morph_progress * 1.4).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        self.ui.alpha_mul = content_alpha;
-        match vpn.active_tab {
-            AstatTab::Home => {
-                home::render(&mut self.draw_list, &mut renderer.text, &mut self.ui, &theme, &vpn, &to_cards);
+        let mut built_with_gen = renderer.text.atlas_generation();
+        for _attempt in 0..2 {
+            if self.app_icon_uv.is_none() || self.app_icon_atlas_gen != built_with_gen {
+                if let Some((iw, ih, ref raw)) = self.app_icon_rgba {
+                    self.app_icon_uv = renderer
+                        .text
+                        .insert_rgba_icon(APP_ICON_ATLAS_KEY, iw, ih, raw);
+                    self.app_icon_atlas_gen = built_with_gen;
+                }
             }
-            AstatTab::Servers => {
-                servers::render(&mut self.draw_list, &mut renderer.text, &mut self.ui, &theme, &vpn, &to_cards);
-            }
-            AstatTab::Bypass => {
-                bypass::render(&mut self.draw_list, &mut renderer.text, &mut self.ui, &theme, &vpn, &to_cards);
-            }
-            AstatTab::Settings => {
-                settings::render(&mut self.draw_list, &mut renderer.text, &mut self.ui, &theme, &vpn, &to_cards);
-            }
-        }
-        self.ui.alpha_mul = 1.0;
 
-        // Obsidian modal overlays (`QrCode`, `Logs`, `Pulse`, `BackupPassphrase`, `FilePathPrompt`).
-        if self.ui.modal != ActiveModal::None {
-            let prev_z = self.ui.z_base;
-            let prev_cap = self.ui.capture_switches;
-            self.ui.z_base = 50;
-            self.ui.capture_switches = false;
-            dialogs::render(
-                &mut self.draw_list,
-                &mut renderer.text,
-                &mut self.ui,
-                &theme,
-                &vpn,
-                width_px,
-                height_px,
-            );
-            self.ui.capture_switches = prev_cap;
-            self.ui.z_base = prev_z;
+            self.draw_list.clear();
+            self.draw_list.set_viewport(size.width, size.height);
+            self.ui.begin_frame(dt, self.time_sec);
+
+            // Top frameless chrome (brand dot + "astat core" + minimize/close buttons).
+            self.draw_top_chrome(&mut renderer.text, &theme, &vpn, width_px, morph_cards.top_bar_h);
+
+            // Left fluted-glass navigation rail.
+            self.draw_nav_rail(&mut renderer.text, &theme, &vpn, &morph_cards);
+
+            // Active tab screen (smooth fade during card morph transition).
+            let content_alpha = if self.card_morph_progress < 1.0 {
+                (self.card_morph_progress * 1.4).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            self.ui.alpha_mul = content_alpha;
+            match vpn.active_tab {
+                AstatTab::Home => {
+                    home::render(&mut self.draw_list, &mut renderer.text, &mut self.ui, &theme, &vpn, &to_cards);
+                }
+                AstatTab::Servers => {
+                    servers::render(&mut self.draw_list, &mut renderer.text, &mut self.ui, &theme, &vpn, &to_cards);
+                }
+                AstatTab::Bypass => {
+                    bypass::render(&mut self.draw_list, &mut renderer.text, &mut self.ui, &theme, &vpn, &to_cards);
+                }
+                AstatTab::Settings => {
+                    settings::render(&mut self.draw_list, &mut renderer.text, &mut self.ui, &theme, &vpn, &to_cards);
+                }
+            }
+            self.ui.alpha_mul = 1.0;
+
+            // Obsidian modal overlays (`QrCode`, `Logs`, `Pulse`, `BackupPassphrase`, `FilePathPrompt`).
+            if self.ui.modal != ActiveModal::None {
+                let prev_z = self.ui.z_base;
+                let prev_cap = self.ui.capture_switches;
+                self.ui.z_base = 50;
+                self.ui.capture_switches = false;
+                dialogs::render(
+                    &mut self.draw_list,
+                    &mut renderer.text,
+                    &mut self.ui,
+                    &theme,
+                    &vpn,
+                    width_px,
+                    height_px,
+                );
+                self.ui.capture_switches = prev_cap;
+                self.ui.z_base = prev_z;
+            }
+
+            let gen_after = renderer.text.atlas_generation();
+            if gen_after == built_with_gen {
+                break;
+            }
+            built_with_gen = gen_after;
+            self.app_icon_uv = None;
         }
 
         // Effective Lite mode detection.
@@ -1538,6 +1596,18 @@ impl AstatApp {
 
         match renderer.render(&frame, &self.draw_list, effective_lite) {
             RenderOutcome::SkippedOccluded => self.is_occluded = true,
+            RenderOutcome::SkippedTimeout => {
+                // Transient DX12/DComp swapchain timeout must never latch `is_occluded = true`.
+                self.is_occluded = false;
+                self.next_idle_redraw = Instant::now() + Duration::from_millis(4);
+                window.request_redraw();
+            }
+            RenderOutcome::AtlasReset => {
+                // Wordmark grew/reset the atlas after UI quads were emitted; rebuild immediately.
+                self.is_occluded = false;
+                self.app_icon_uv = None;
+                window.request_redraw();
+            }
             RenderOutcome::Rendered => self.is_occluded = false,
             RenderOutcome::DeviceLost => {
                 tracing::error!("GPU device lost; forcing Lite fallback mode");
@@ -1819,25 +1889,42 @@ impl AstatApp {
                         self.dispatch_action(UiAction::SetCustomDohUrl(text), event_loop);
                     }
                     InputId::FixedMixedPort => {
-                        let port = text.trim().parse::<u16>().unwrap_or(0);
-                        self.dispatch_action(UiAction::SetFixedMixedPort(port), event_loop);
+                        match crate::ui::settings::parse_port_draft(&text) {
+                            Some(port) => {
+                                self.dispatch_action(UiAction::SetFixedMixedPort(port), event_loop);
+                            }
+                            None => {
+                                self.engine.update_ui(|s| {
+                                    s.status_notice =
+                                        Some("Порт должен быть в диапазоне 1–65535 (или пусто для авто)".into());
+                                });
+                            }
+                        }
                     }
                     InputId::LanPort => {
-                        let port = text.trim().parse::<u16>().unwrap_or(0);
-                        self.dispatch_action(UiAction::SetLanPort(port), event_loop);
+                        match crate::ui::settings::parse_port_draft(&text) {
+                            Some(port) => {
+                                self.dispatch_action(UiAction::SetLanPort(port), event_loop);
+                            }
+                            None => {
+                                self.engine.update_ui(|s| {
+                                    s.status_notice =
+                                        Some("Порт LAN должен быть в диапазоне 1–65535 (или пусто для авто)".into());
+                                });
+                            }
+                        }
                     }
                     InputId::BackupPassphrase => {
                         if let ActiveModal::BackupPassphrase { exporting, path } =
                             self.ui.modal.clone()
                         {
-                            let resolved = path.or_else(|| {
-                                let fp = self.ui.file_path_input.trim();
-                                if fp.is_empty() {
-                                    None
-                                } else {
-                                    Some(std::path::PathBuf::from(fp))
-                                }
-                            });
+                            // Prefer edited path from the modal's editable FilePathPrompt field.
+                            let edited = self.ui.file_path_input.trim();
+                            let resolved = if !edited.is_empty() {
+                                Some(std::path::PathBuf::from(edited))
+                            } else {
+                                path
+                            };
                             if let Some(p) = resolved {
                                 if let Err(msg) = crate::ui::dialogs::validate_backup_inputs(
                                     exporting,
@@ -1940,7 +2027,15 @@ impl ApplicationHandler<AppEvent> for AstatApp {
             return;
         }
         self.engine.set_boot_stage("Готов к работе");
-        window.request_redraw();
+        // Render the first frame synchronously BEFORE revealing the window: hidden Windows HWNDs
+        // do not reliably receive WM_PAINT / RedrawRequested, so gating set_visible(true) on
+        // RedrawRequested left fresh launches invisible forever (no blank DX12 flash either).
+        self.render_frame();
+        if !self.start_minimized && !self.is_hidden_to_tray {
+            window.set_visible(true);
+            self.window_shown = true;
+            window.request_redraw();
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
@@ -1997,6 +2092,7 @@ impl ApplicationHandler<AppEvent> for AstatApp {
             WindowEvent::Focused(focused) => {
                 self.is_focused = focused;
                 if focused {
+                    self.is_occluded = false;
                     self.touch_interaction();
                     if let Some(ref w) = self.window {
                         w.request_redraw();

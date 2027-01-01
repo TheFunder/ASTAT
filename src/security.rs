@@ -926,8 +926,9 @@ pub fn is_reparse_point_win32(path: &Path) -> bool {
     wide.push(0);
     // SAFETY: `wide` is null-terminated UTF-16.
     let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    // Fail closed if attributes cannot be read (denies TOCTOU / unreadable reparse targets).
     if attrs == INVALID_FILE_ATTRIBUTES {
-        return false;
+        return true;
     }
     (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
 }

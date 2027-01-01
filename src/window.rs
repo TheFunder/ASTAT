@@ -406,6 +406,7 @@ mod win32_impl {
         let proc_ptr = astat_frameless_wndproc as *const () as usize as isize;
         let want_corner = if rounded { 1 } else { 0 };
         let mut corner_changed = false;
+        let mut need_subclass = false;
 
         if let Ok(mut map) = subclass_map().lock() {
             if let Some(state) = map.get_mut(&hwnd_raw) {
@@ -414,11 +415,18 @@ mod win32_impl {
                     state.last_corner_mode = want_corner;
                 }
             } else {
-                unsafe {
-                    SetWindowRgn(hwnd, None, true);
-                }
-                let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc_ptr) };
-                if prev != 0 && prev != proc_ptr {
+                need_subclass = true;
+            }
+        }
+        if need_subclass {
+            // Invoke Win32 windowing calls outside `subclass_map()` mutex so re-entrant messages
+            // dispatched during `SetWindowRgn`/`SetWindowLongPtrW` cannot deadlock.
+            unsafe {
+                SetWindowRgn(hwnd, None, true);
+            }
+            let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc_ptr) };
+            if prev != 0 && prev != proc_ptr {
+                if let Ok(mut map) = subclass_map().lock() {
                     map.insert(
                         hwnd_raw,
                         SubclassState {
@@ -426,9 +434,9 @@ mod win32_impl {
                             last_corner_mode: want_corner,
                         },
                     );
-                    frame_dirty = true;
-                    corner_changed = true;
                 }
+                frame_dirty = true;
+                corner_changed = true;
             }
         }
 

@@ -29,19 +29,7 @@ pub fn draw_text_shadowed(
     }
     let sh = theme.text_shadow;
     let shadow_col = sh.color.mul_alpha(color.a);
-    text.draw_text(
-        dl,
-        s,
-        x + sh.offset_x_dp * theme.scale,
-        y + sh.offset_y_dp * theme.scale,
-        role,
-        font_size_px,
-        line_height_px,
-        shadow_col,
-        max_width,
-        None,
-    );
-    text.draw_text(
+    text.draw_text_with_shadow(
         dl,
         s,
         x,
@@ -52,6 +40,7 @@ pub fn draw_text_shadowed(
         color,
         max_width,
         None,
+        Some((sh.offset_x_dp * theme.scale, sh.offset_y_dp * theme.scale, shadow_col)),
     )
 }
 
@@ -109,18 +98,7 @@ pub fn draw_section_cap(
     // Compose `SectionCap` uses ~1.3sp monospace tracking.
     let tracking = theme.sp(SECTION_CAP_TRACKING_SP);
     let sh = theme.text_shadow;
-    text.draw_text_tracked(
-        dl,
-        label,
-        x + sh.offset_x_dp * theme.scale,
-        y + sh.offset_y_dp * theme.scale,
-        FontRole::JetBrainsMonoMedium,
-        font_px,
-        font_px * 1.25,
-        sh.color.mul_alpha(color.a),
-        tracking,
-    );
-    let (w, _) = text.draw_text_tracked(
+    let (w, _) = text.draw_text_tracked_with_shadow(
         dl,
         label,
         x,
@@ -130,6 +108,11 @@ pub fn draw_section_cap(
         font_px * 1.25,
         color,
         tracking,
+        Some((
+            sh.offset_x_dp * theme.scale,
+            sh.offset_y_dp * theme.scale,
+            sh.color.mul_alpha(color.a),
+        )),
     );
     w
 }

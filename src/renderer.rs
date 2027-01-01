@@ -41,6 +41,8 @@ pub enum RenderOutcome {
     Rendered,
     SkippedMinimized,
     SkippedOccluded,
+    SkippedTimeout,
+    AtlasReset,
     SurfaceOutdated,
     DeviceLost,
 }
@@ -923,20 +925,19 @@ impl LiquidGlassRenderer {
     }
 
     fn ensure_targets(&mut self, width: u32, height: u32) {
-        // Grow-only 64px-rounded buckets avoid destroying/recreating 7 textures + 9 bind groups
-        // on every pixel step during live resize.
-        let bw = width.max(1).div_ceil(64) * 64;
-        let bh = height.max(1).div_ceil(64) * 64;
+        // Match exact `(width, height)` so `liquid_glass.wgsl` and `quad_ubo_scene` UVs stay
+        // 1:1 with `t_sharp`/`t_soft`/`t_deep` (no stretch/blur overdraw after unmaximize).
+        // `fast_path` already skips `ensure_targets` completely during live drag resize.
         let needs_rebuild = match self.targets.as_ref() {
-            Some(t) => t.width < width || t.height < height,
+            Some(t) => t.width != width || t.height != height,
             None => true,
         };
         if needs_rebuild {
             self.targets = Some(DualKawaseTargets::create(
                 &self.device,
                 &self.queue,
-                bw,
-                bh,
+                width,
+                height,
                 &self.linear_sampler,
                 &self.blur_bgl,
                 &self.blur_ubos,
@@ -965,7 +966,9 @@ impl LiquidGlassRenderer {
         self.text.begin_frame();
         self.scene_draw_list.clear();
         self.scene_draw_list.set_viewport(w, h);
+        let atlas_gen_before = self.text.atlas_generation();
         self.text.draw_hero_wordmark(&mut self.scene_draw_list, frame);
+        let atlas_reset_mid_render = self.text.atlas_generation() != atlas_gen_before;
         if fast_path {
             emit_fast_glass_cards(&mut self.scene_draw_list, frame);
         }
@@ -989,11 +992,16 @@ impl LiquidGlassRenderer {
                 &self.linear_sampler,
             );
         }
+        // If `draw_hero_wordmark` grew/reset the atlas, `ui_quads` holds pre-reset UVs.
+        // Skip presenting this torn frame so the caller immediately rebuilds against the new atlas.
+        if atlas_reset_mid_render {
+            return RenderOutcome::AtlasReset;
+        }
 
         let (surface_tex, suboptimal) = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
-            wgpu::CurrentSurfaceTexture::Timeout => return RenderOutcome::SkippedOccluded,
+            wgpu::CurrentSurfaceTexture::Timeout => return RenderOutcome::SkippedTimeout,
             wgpu::CurrentSurfaceTexture::Occluded => return RenderOutcome::SkippedOccluded,
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.config);
@@ -1271,7 +1279,7 @@ fn create_backend_stack(
             }
         };
         let adapter_opt = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
+            power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: force_fallback,
             compatible_surface: Some(&surface),
             apply_limit_buckets: false,

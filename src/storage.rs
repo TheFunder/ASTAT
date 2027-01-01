@@ -22,7 +22,7 @@ use thiserror::Error;
 
 use crate::dpapi;
 use crate::model::{PersistedAppData, ZapretPreset};
-use crate::security::{AssetIntegrity, ExternalConflictGuard, constant_time_eq, is_reparse_point_win32};
+use crate::security::{AssetIntegrity, ExternalConflictGuard, constant_time_eq};
 
 pub const MIGRATED_V7_MARKER: &str = ".migrated_v7";
 pub const REMONTYASH_IMPORTED_MARKER: &str = ".imported_remontyash_v7";
@@ -209,6 +209,14 @@ pub fn reject_reparse_point(path: &Path) -> Result<(), StorageError> {
             if meta.file_type().is_symlink() {
                 return Err(StorageError::ReparsePoint(path.display().to_string()));
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(StorageError::ReparsePoint(path.display().to_string()));
+                }
+            }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => {
@@ -217,9 +225,6 @@ pub fn reject_reparse_point(path: &Path) -> Result<(), StorageError> {
                 path.display()
             )));
         }
-    }
-    if is_reparse_point_win32(path) {
-        return Err(StorageError::ReparsePoint(path.display().to_string()));
     }
     Ok(())
 }

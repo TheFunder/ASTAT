@@ -103,7 +103,7 @@ fn port_draft_value(ui: &mut UiWidgetState, id: InputId, external: &str) -> Stri
 }
 
 /// Parses a port draft: empty = `0` (auto), `1..=65535` valid, anything else `None`.
-fn parse_port_draft(draft: &str) -> Option<u16> {
+pub(crate) fn parse_port_draft(draft: &str) -> Option<u16> {
     let t = draft.trim();
     if t.is_empty() {
         return Some(0);
