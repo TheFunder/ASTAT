@@ -136,9 +136,15 @@ class CoreSecurityTest {
             )
             assertFalse(built.jsonText.contains("global-client-fingerprint"), "global-client-fingerprint must not be emitted")
             assertTrue(built.jsonText.contains("\"client-fingerprint\""), "per-proxy client-fingerprint must be present")
-            assertFalse(built.jsonText.contains("skip-cert-verify"), "skip-cert-verify must be stripped when rejectInsecureTls=true")
-            assertFalse(built.jsonText.contains("\"insecure\""), "insecure must be stripped when rejectInsecureTls=true")
-            assertFalse(built.idToProxyName.containsKey("n2"), "insecure node must be filtered out when rejectInsecureTls=true")
+            val parsedRoot = SubscriptionParser.json.parseToJsonElement(built.jsonText) as kotlinx.serialization.json.JsonObject
+            val parsedProxies = parsedRoot["proxies"] as kotlinx.serialization.json.JsonArray
+            assertEquals(2, parsedProxies.size, "insecure node must stay present with skip-cert-verify forced to false")
+            parsedProxies.forEach { el ->
+                val p = el as kotlinx.serialization.json.JsonObject
+                assertEquals("false", (p["skip-cert-verify"] as kotlinx.serialization.json.JsonPrimitive).content, "skip-cert-verify must be forced to false when rejectInsecureTls=true")
+                assertFalse(p.containsKey("insecure"), "insecure must be stripped when rejectInsecureTls=true")
+            }
+            assertTrue(built.idToProxyName.containsKey("n2"), "insecure node must stay present with skip-cert-verify forced to false")
         } finally {
             Files.deleteIfExists(tempDir)
         }
@@ -569,10 +575,10 @@ winws2.exe --lua-init="zero256=string.rep(string.char(0),256)" --wf-tcp-out=443"
 
     @Test
     fun updateVersionCheckRejectsPrereleases() {
-        assertTrue(CitrusCoreEngine.isNewerSemver("v6.2.5", "6.2.4"))
-        assertFalse(CitrusCoreEngine.isNewerSemver("v6.2.4", "6.2.4"))
-        assertFalse(CitrusCoreEngine.isNewerSemver("v6.2.3", "6.2.4"))
-        assertFalse(CitrusCoreEngine.isNewerSemver("v6.3.0-alpha.1", "6.2.4"))
+        assertTrue(CitrusCoreEngine.isNewerSemver("v6.3.1", "6.3.0"))
+        assertFalse(CitrusCoreEngine.isNewerSemver("v6.3.0", "6.3.0"))
+        assertFalse(CitrusCoreEngine.isNewerSemver("v6.2.4", "6.3.0"))
+        assertFalse(CitrusCoreEngine.isNewerSemver("v6.4.0-alpha.1", "6.3.0"))
     }
 
     // -------------------------------------------------------------------------
@@ -635,7 +641,7 @@ winws2.exe --lua-init="zero256=string.rep(string.char(0),256)" --wf-tcp-out=443"
     fun updateRedirectAllowlistEnforcesHttpsGithubHostsAndHopLimit() {
         assertTrue(CitrusCoreEngine.isAllowedUpdateUrl("https://api.github.com/repos/TheFunder/ASTAT/releases/latest", allowApiHost = true))
         assertFalse(CitrusCoreEngine.isAllowedUpdateUrl("https://api.github.com/repos/EvilOrg/Repo/releases/latest", allowApiHost = true))
-        assertTrue(CitrusCoreEngine.isAllowedUpdateUrl("https://github.com/TheFunder/ASTAT/releases/download/v6.2.4/manifest.json"))
+        assertTrue(CitrusCoreEngine.isAllowedUpdateUrl("https://github.com/TheFunder/ASTAT/releases/download/v6.3.0/manifest.json"))
         assertTrue(CitrusCoreEngine.isAllowedUpdateUrl("https://objects.githubusercontent.com/github-production-release-asset/123"))
         assertTrue(CitrusCoreEngine.isAllowedUpdateUrl("https://release-assets.githubusercontent.com/github-production-release-asset/456"))
 

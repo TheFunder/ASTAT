@@ -1,34 +1,36 @@
-# ASTAT `v6.2.4` для Windows («Liquid · WebRTC»)
+# ASTAT `v6.3.0` для Windows («Liquid · Optical»)
 
-Десктопный VPN/Relay- и Local DPI-клиент **ASTAT `v6.2.4`** для Windows на **Kotlin**, **Compose Multiplatform `1.13.0`** и **Skiko `0.156.1` / SkSL** со встроенным нативным ядром **Citrus `v1.0.0-beta.5-webrtc`** (`citrus.exe`, `wintun.dll`, `.mrs`, `GeoIP.dat`, `GeoSite.dat`) и **Zapret 2.0** (`winws2.exe`).
+Десктопный VPN/Relay- и Local DPI-клиент **ASTAT `v6.3.0`** для Windows на **Kotlin**, **Compose Multiplatform `1.13.0`** и **Skiko `0.156.1` / SkSL** со встроенным нативным ядром **Citrus `v1.0.0-beta.5-webrtc`** (`citrus.exe`, `wintun.dll`, `.mrs`, `GeoIP.dat`, `GeoSite.dat`), **Zapret 2.0** (`winws2.exe`) и проверенной нативной библиотекой **`astat_win.dll`**.
 
 ## Скачать
 
-- **Актуальный релиз (`Latest` — `v6.2.4`):** https://github.com/TheFunder/ASTAT/releases/latest
-- **Страница релиза `v6.2.4`:** https://github.com/TheFunder/ASTAT/releases/tag/v6.2.4
-  - `ASTAT-6.2.4-Setup-windows-x64.exe`
+- **Актуальный релиз (`Latest` — `v6.3.0`):** https://github.com/TheFunder/ASTAT/releases/latest
+- **Страница релиза `v6.3.0`:** https://github.com/TheFunder/ASTAT/releases/tag/v6.3.0
+  - `ASTAT-6.3.0-Setup-windows-x64.exe`
   - `windows-SHA256SUMS.txt`
+  - `manifest.json` + `manifest.json.sig` (Ed25519)
 - **Клиент для Android (`ASTAT-Android`):** https://github.com/TheFunder/ASTAT-Android/releases/latest
 - **Форк ядра (`Citrus-WebRTC`):** https://github.com/TheFunder/Citrus-WebRTC
 
-## Возможности `v6.2.4`
+## Возможности `v6.3.0`
 
-- **Защита жизненного цикла и конфликтов:** единый `lifecycleMutex` + generation token для VPN/Zapret/hot-switch/shutdown, строгое взаимоисключение `Zapret` и всех режимов VPN (`TUN`, `Proxy`, `Local`), автоматическая проверка сторонних VPN/туннелей/Zapret/WinDivert (`ExternalConflictGuard`).
-- **Надёжность и безопасность хранения:** fail-closed DPAPI (`state.json` никогда не перезаписывается открытым текстом), потоковое чтение stdout без pipe deadlock, объединённая запись `persistMutex`, запрет воскрешения удалённых подписок, SHA-256 хеш секрета в буфере обмена, `instance.lock` в `%ProgramData%\ASTAT\runtime` при повышенных правах, реальное управление задачей автозапуска `ASTATAutostart` (`--minimized`) и zero-PowerShell `wininet-refresh.exe`.
-- **Нативный стек `Hy2 · WebRTC` (Aetheria):** маскировка QUIC/Hysteria 2 под WebRTC (RFC 7983: STUN + DTLS 1.2 + SRTP) внутри ядра Citrus без sidecar-процессов, с fail-closed защитой от активного пробирования и поддержкой `backup-ports`.
-- **Smart-Brutal:** адаптивное управление скоростью для Hysteria 2 со снижением темпа при сильных потерях (>20%) и anti-bufferbloat защитой.
+- **Плавные переходы и чистый интерфейс:** синхронная морфинг-анимация стеклянных карточек и текста при смене вкладок (`tween 280ms`, `uHomeAlpha`), плавная двухфазная смена 3D-фигур фона (`uShapeFade` / `uShapeScale` / `uShapeTwist`), удалены блок «Нагрузка 0%» и «RGB-лента внутри» (включая шейдерный код).
+- **Быстрый старт и нативное окно:** мгновенный загрузочный экран **StartupSplash** на Java2D с реальными этапами загрузки (`bootStage`; тихий старт в трее при `--minimized`), режимы графики **`Авто / Оптика / Лёгкий`** (автопереключение в `Лёгкий` при ошибке/таймауте шейдеров `> 8 с` или старой/программной GPU), восстановление после трея, а также `core/astat_win.dll` (скругление углов, нативная анимация сворачивания Windows, in-process WinINET refresh).
+- **Обновление подписок через VPN-туннель и автообновление:** при активном подключении запросы подписок идут через `127.0.0.1:<mixedPort>`, автообновление включено по умолчанию (интервал по умолчанию `6 ч`, уважает `profile-update-interval` `[1..24] ч`, переключатель в Настройках).
+- **Унифицированная защита TLS (`rejectInsecureTls`):** узлы не скрываются молча — при включённой защите принудительно выставляется `skip-cert-verify: false` и отображается предупреждающий бейдж **`TLS !`**.
+- **Ed25519-проверка обновлений:** встроен публичный ключ проверки подписи `manifest.json.sig` в релизах GitHub.
+- **Защита жизненного цикла и конфликтов:** единый `lifecycleMutex` + generation token для VPN/Zapret/hot-switch/shutdown, взаимоисключение `Zapret` и всех режимов VPN (`TUN`, `Proxy`, `Local`), проверка сторонних VPN/Zapret/WinDivert (`ExternalConflictGuard`).
+- **Надёжность и безопасность хранения:** fail-closed DPAPI (`state.json`), потоковое чтение stdout без pipe deadlock, объединённая запись `persistMutex`, запрет воскрешения удалённых подписок, SHA-256 хеш секрета в буфере обмена, `instance.lock` в `%ProgramData%\ASTAT\runtime` при повышенных правах, реальное управление задачей автозапуска `ASTATAutostart` (`--minimized`).
 - **Стек протоколов и маршрутизация:** Hysteria 2 (`WebRTC` / `Gecko` / `Salamander`), VLESS REALITY XHTTP, Trojan, Shadowsocks, TUIC, WireGuard, TUN-режим, системный прокси, правила `.mrs` и `Zapret 2.0`.
-- **UI и производительность:** Liquid Glass / Frosted Glass на `Skiko` / `SkSL`, Windows 10/11 x64 (`AUTO`: `DIRECT3D → OPENGL → SOFTWARE`), `direct3DSynchronousLiveResize=true`, пауза в свёрнутом состоянии.
-- **Установка и целостность:** однократный UAC через задачу `ASTATElevated` (`RunLevel Highest`, определение SID интерактивного пользователя), опрос остановки `WinDivert`, полная SHA-256 проверка `core/*`, `zapret/bin/*`, `zapret/lists/*`, `zapret/lua/*` и пресетов `zapret/*.bat`.
 
 ## Сборка из исходников
 
 ```powershell
-# Требуются: JDK 17, Gradle 9.3.1, Inno Setup 6
+# Требуются: JDK 17, Gradle 9.3.1, MinGW-w64 gcc, Inno Setup 6
 gradle generateAssetSha256 test build createDistributable --no-daemon
 ISCC.exe installer\ASTAT-setup.iss
 ```
 
-Готовый установщик: `dist/ASTAT-6.2.4-Setup-windows-x64.exe`.
+Готовый установщик: `dist/ASTAT-6.3.0-Setup-windows-x64.exe`.
 
 > Исходники legacy-версии на старом стеке сохранены в ветке `main` (без удаления и перезаписи); актуальные исходники находятся в ветке `liquid-v6.2`.

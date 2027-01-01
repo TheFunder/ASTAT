@@ -100,7 +100,6 @@ object CitrusConfigBuilder {
 
         for (node in ordered) {
             if (node.id in idToName || node.server.isBlank()) continue
-            if (rejectInsecure && (node.skipCertVerify || node.insecure)) continue
             if (!SubscriptionParser.isValidServerHost(node.server)) continue
             if (node.protocolKind == "vmess" || node.protocolKind == "direct" || node.protocolKind == "reject") continue
             if (node.protocolKind == "vkturn" && (node.id != selected.id || vkTurnLocalPort == null)) continue
@@ -123,11 +122,7 @@ object CitrusConfigBuilder {
         }
 
         require(proxiesArray.isNotEmpty()) {
-            if (rejectInsecure) {
-                "Все узлы отклонены проверкой TLS (отключите «Отклонять insecure TLS» или добавьте другой узел)"
-            } else {
-                "Нет валидных серверов для запуска ядра Citrus"
-            }
+            "Нет валидных серверов для запуска ядра Citrus"
         }
 
         val rulesDir = coreDir.resolve("rules")
@@ -565,6 +560,14 @@ object CitrusConfigBuilder {
                     if ("disable-mtu-discovery" !in map) map["disable-mtu-discovery"] = JsonPrimitive(true)
                     if ("udp-mtu" !in map) map["udp-mtu"] = JsonPrimitive(1120)
                 }
+                if (rejectInsecure) {
+                    map.remove("insecure")
+                    if (pType in setOf("hysteria2", "vless", "trojan", "tuic", "anytls", "socks5", "http") ||
+                        "skip-cert-verify" in map
+                    ) {
+                        map["skip-cert-verify"] = JsonPrimitive(false)
+                    }
+                }
                 return JsonObject(map)
             }
         }
@@ -598,7 +601,8 @@ object CitrusConfigBuilder {
                 node.congestionController?.takeIf { it.isNotBlank() }?.let { m["congestion-controller"] = JsonPrimitive(it) }
                 node.sni.takeIf { it.isNotBlank() && it != "—" }?.let { m["sni"] = JsonPrimitive(it) }
                 if (node.alpn.isNotEmpty()) m["alpn"] = JsonArray(node.alpn.map(::JsonPrimitive))
-                if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
+                if (rejectInsecure) m["skip-cert-verify"] = JsonPrimitive(false)
+                else if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
                 node.pinSha256?.let { m["fingerprint"] = JsonPrimitive(it) }
             }
             "vless" -> {
@@ -608,7 +612,8 @@ object CitrusConfigBuilder {
                 node.flow?.let { m["flow"] = JsonPrimitive(it) }
                 node.sni.takeIf { it.isNotBlank() && it != "—" }?.let { m["servername"] = JsonPrimitive(it) }
                 node.fingerprint?.let { m["client-fingerprint"] = JsonPrimitive(it) }
-                if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
+                if (rejectInsecure) m["skip-cert-verify"] = JsonPrimitive(false)
+                else if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
                 if (node.alpn.isNotEmpty()) m["alpn"] = JsonArray(node.alpn.map(::JsonPrimitive))
                 node.realityPublicKey?.let { pk ->
                     m["reality-opts"] = buildJsonObject {
@@ -638,7 +643,8 @@ object CitrusConfigBuilder {
                 m["password"] = JsonPrimitive(node.credential)
                 node.sni.takeIf { it.isNotBlank() && it != "—" }?.let { m["sni"] = JsonPrimitive(it) }
                 node.fingerprint?.let { m["client-fingerprint"] = JsonPrimitive(it) }
-                if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
+                if (rejectInsecure) m["skip-cert-verify"] = JsonPrimitive(false)
+                else if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
                 if (node.alpn.isNotEmpty()) m["alpn"] = JsonArray(node.alpn.map(::JsonPrimitive))
                 if (node.network != "tcp") m["network"] = JsonPrimitive(node.network)
                 if ("client-fingerprint" !in m) m["client-fingerprint"] = JsonPrimitive(defaultFp)
@@ -660,7 +666,8 @@ object CitrusConfigBuilder {
                 node.cipher?.takeIf { it.isNotEmpty() }?.let { m["password"] = JsonPrimitive(it) }
                 node.sni.takeIf { it.isNotBlank() && it != "—" }?.let { m["sni"] = JsonPrimitive(it) }
                 if (node.alpn.isNotEmpty()) m["alpn"] = JsonArray(node.alpn.map(::JsonPrimitive))
-                if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
+                if (rejectInsecure) m["skip-cert-verify"] = JsonPrimitive(false)
+                else if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
                 m["congestion-controller"] = JsonPrimitive("bbr")
                 m["udp-relay-mode"] = JsonPrimitive("native")
             }
@@ -691,14 +698,16 @@ object CitrusConfigBuilder {
                 m["password"] = JsonPrimitive(node.credential)
                 node.sni.takeIf { it.isNotBlank() && it != "—" }?.let { m["sni"] = JsonPrimitive(it) }
                 m["client-fingerprint"] = JsonPrimitive(node.fingerprint ?: defaultFp)
-                if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
+                if (rejectInsecure) m["skip-cert-verify"] = JsonPrimitive(false)
+                else if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
             }
             "socks5" -> {
                 m["type"] = JsonPrimitive("socks5")
                 node.flow?.let { m["username"] = JsonPrimitive(it) }
                 if (node.credential.isNotEmpty()) m["password"] = JsonPrimitive(node.credential)
                 if (node.tls) m["tls"] = JsonPrimitive(true)
-                if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
+                if (rejectInsecure) m["skip-cert-verify"] = JsonPrimitive(false)
+                else if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
             }
             "http" -> {
                 m["type"] = JsonPrimitive("http")
@@ -706,7 +715,8 @@ object CitrusConfigBuilder {
                 if (node.credential.isNotEmpty()) m["password"] = JsonPrimitive(node.credential)
                 if (node.tls) m["tls"] = JsonPrimitive(true)
                 node.sni.takeIf { it.isNotBlank() && it != "—" }?.let { m["sni"] = JsonPrimitive(it) }
-                if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
+                if (rejectInsecure) m["skip-cert-verify"] = JsonPrimitive(false)
+                else if (allowSkip) m["skip-cert-verify"] = JsonPrimitive(true)
             }
         }
 
@@ -716,6 +726,15 @@ object CitrusConfigBuilder {
                 if (lk in allowedRawKeys && !(rejectInsecure && (lk == "skip-cert-verify" || lk == "insecure")) && lk !in m) {
                     sanitizeJsonElement(v, rejectInsecure, depth = 1)?.let { m[lk] = it }
                 }
+            }
+        }
+        if (rejectInsecure) {
+            m.remove("insecure")
+            val pType = (m["type"] as? JsonPrimitive)?.content.orEmpty()
+            if (pType in setOf("hysteria2", "vless", "trojan", "tuic", "anytls", "socks5", "http") ||
+                "skip-cert-verify" in m
+            ) {
+                m["skip-cert-verify"] = JsonPrimitive(false)
             }
         }
         return JsonObject(m)

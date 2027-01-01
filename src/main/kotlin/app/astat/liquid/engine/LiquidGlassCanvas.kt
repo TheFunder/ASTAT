@@ -116,7 +116,9 @@ class LiquidGlassRenderer(
                 uniform("uHueShift", frame.bgHueShiftRad)
                 uniform("uIntensity", frame.bgIntensity)
                 uniform("uShapeId", frame.bgShapeId)
-                uniform("uRgbRibbon", frame.rgbRibbonStrength)
+                uniform("uShapeFade", frame.bgShapeFade)
+                uniform("uShapeScale", frame.bgShapeScale)
+                uniform("uShapeTwist", frame.bgShapeTwist)
             }
 
             // 2. Fluted liquid glass uniforms
@@ -152,6 +154,7 @@ class LiquidGlassRenderer(
                 uniform("uNodePillRadius", frame.nodePill.radius)
                 uniform("uDrawerRect", frame.drawer.cx, frame.drawer.cy, frame.drawer.halfW, frame.drawer.halfH)
                 uniform("uDrawerOpen", frame.drawerOpen)
+                uniform("uHomeAlpha", frame.homeAlpha.coerceIn(0f, 1f))
 
                 // Up to 6 unified crystal segmented switches (track + sliding animated thumb)
                 for (i in 0 until 6) {
@@ -200,7 +203,8 @@ class LiquidGlassRenderer(
 
                 // Origin-inspired lowercase "astat^core" — composite width centered symmetrically!
                 // Stays pure neutral silver/white regardless of VPN state (no aggressive color tinting).
-                if (frame.showHeroWord) {
+                val wordAlpha = frame.homeAlpha.coerceIn(0f, 1f)
+                if (frame.showHeroWord && wordAlpha > 0.01f) {
                     val hf = cachedHeroFont
                     val sf = cachedSubFont
                     if (hf != null && sf != null) {
@@ -212,15 +216,18 @@ class LiquidGlassRenderer(
                         val coreY = (wordY - 34f * s).roundToInt().toFloat()
 
                         // Subtle grounded shadow keeps crisp contrast over bright sculptural crests
-                        textPaint.color = 0x4204070D
+                        val shadowA = (0x42 * wordAlpha).roundToInt().coerceIn(0, 255)
+                        val mainA = (0xEA * wordAlpha).roundToInt().coerceIn(0, 255)
+                        val coreA = (0xC6 * wordAlpha).roundToInt().coerceIn(0, 255)
+                        textPaint.color = (shadowA shl 24) or 0x04070D
                         canvas.drawString("astat", wordX, wordY + 2f * s, hf, textPaint)
                         canvas.drawString("core", coreX, coreY + 1.5f * s, sf, textPaint)
 
-                        textPaint.color = 0xEAF2F5FA.toInt()
+                        textPaint.color = (mainA shl 24) or 0xF2F5FA
                         canvas.drawString("astat", wordX, wordY, hf, textPaint)
 
                         // Refined superscript "core" tucked right beside the shoulder of "t"
-                        textPaint.color = 0xC6E6ECF4.toInt()
+                        textPaint.color = (coreA shl 24) or 0xE6ECF4
                         canvas.drawString("core", coreX, coreY, sf, textPaint)
                     }
                 }

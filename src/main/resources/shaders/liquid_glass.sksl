@@ -48,11 +48,12 @@ uniform float uOrbHover;
 uniform float uOrbPress;
 uniform float4 uSatellite;
 
-// Node selector pill + morphing liquid drawer (smin bridge)
+// Home Node selector pill + morphing liquid drawer (smin bridge)
 uniform float4 uNodePillRect;
 uniform float uNodePillRadius;
 uniform float4 uDrawerRect;
 uniform float uDrawerOpen;
+uniform float uHomeAlpha; // 0..1 smooth fade when leaving/entering Home tab
 
 // Unified smooth crystal segmented switches (up to 6 active per screen: track + animated thumb)
 uniform float4 uSw0T;
@@ -428,8 +429,11 @@ half4 main(float2 fragCoord) {
     if (uCard2Rect.z > 1.0) dMin = min(dMin, sdSmoothBox(fragCoord - uCard2Rect.xy, uCard2Rect.zw, uCard2Radius));
     if (uCard3Rect.z > 1.0) dMin = min(dMin, sdSmoothBox(fragCoord - uCard3Rect.xy, uCard3Rect.zw, uCard3Radius));
     if (uCard4Rect.z > 1.0) dMin = min(dMin, sdSmoothBox(fragCoord - uCard4Rect.xy, uCard4Rect.zw, uCard4Radius));
-    if (uOrbRect.z > 1.0) dMin = min(dMin, sdOrbGroup(fragCoord));
-    if (uNodePillRect.z > 1.0) dMin = min(dMin, sdNodeGroup(fragCoord, s));
+    float homeAlpha = clamp(uHomeAlpha, 0.0, 1.0);
+    if (homeAlpha > 0.005) {
+        if (uOrbRect.z > 1.0) dMin = min(dMin, sdOrbGroup(fragCoord));
+        if (uNodePillRect.z > 1.0) dMin = min(dMin, sdNodeGroup(fragCoord, s));
+    }
     if (uSw0T.z > 1.0) dMin = min(dMin, sdPill(fragCoord - uSw0T.xy, uSw0T.zw));
     if (uSw1T.z > 1.0) dMin = min(dMin, sdPill(fragCoord - uSw1T.xy, uSw1T.zw));
     if (uSw2T.z > 1.0) dMin = min(dMin, sdPill(fragCoord - uSw2T.xy, uSw2T.zw));
@@ -477,7 +481,7 @@ half4 main(float2 fragCoord) {
     col = shadeGlassSwitch(fragCoord, col, uSw5T, uSw5K, s, accent);
 
     // 4. Node Selector Pill + Morphing Liquid Drawer (smin bridge!)
-    if (uNodePillRect.z > 1.0) {
+    if (homeAlpha > 0.005 && uNodePillRect.z > 1.0) {
         float dNode = sdNodeGroup(fragCoord, s);
         if (dNode < 26.0 * s) {
             float eps = 3.0 * s;
@@ -492,16 +496,17 @@ half4 main(float2 fragCoord) {
             float hD = bevelHeight(dD, bevelW, 0.62);
             float2 grad = float2(hL - hR, hU - hD) * (1.42 / eps) * (6.2 * s);
             float2 outDir = normalize(float2(dR - dL, dD - dU) + float2(1e-4, 0.0));
-            col = shadeCrystalLens(
+            float3 nodeCol = shadeCrystalLens(
                 fragCoord, col, dNode, grad, outDir, bevelW, s,
                 1.46, 0.09, mix(0.56, 0.72, uDrawerOpen), 0.025 + 0.025 * uConnectMix,
                 mix(0.50, 0.85, uDrawerOpen), accent, 0.06, 20.0 * s
             );
+            col = mix(col, nodeCol, homeAlpha);
         }
     }
 
     // 5. Hero Connect Lens Orb (+ smin satellite droplet while connecting)
-    if (uOrbRect.z > 1.0) {
+    if (homeAlpha > 0.005 && uOrbRect.z > 1.0) {
         float dOrb = sdOrbGroup(fragCoord);
         if (dOrb < 36.0 * s) {
             float eps = 3.0 * s;
@@ -519,7 +524,7 @@ half4 main(float2 fragCoord) {
 
             float orbSmoke = mix(0.36, 0.24, uConnectMix);
             float orbAccent = 0.04 + 0.16 * uConnectMix + 0.14 * uConnectingPulse + 0.05 * uOrbHover;
-            col = shadeCrystalLens(
+            float3 orbCol = shadeCrystalLens(
                 fragCoord, col, dOrb, grad, outDir, bevelW, s,
                 1.52, 0.16 + 0.04 * uOrbHover, orbSmoke, orbAccent, 0.24,
                 accent, uOrbHover * 0.4 + uOrbPress * 0.25, 30.0 * s
@@ -532,8 +537,9 @@ half4 main(float2 fragCoord) {
                 float ang = (length(rel) > 1e-4) ? atan(rel.y, rel.x) : 0.0;
                 float sweep = mix(1.0, 0.24 + 0.76 * pow(max(0.0, 0.5 + 0.5 * cos(ang - uTime * 1.25)), 2.5), uConnectingPulse);
                 float irisStrength = (0.09 + 0.22 * uConnectMix + 0.25 * uConnectingPulse + 0.06 * uOrbHover) * sweep;
-                col += mix(float3(0.88, 0.92, 0.98), accent, clamp(uConnectMix + uConnectingPulse, 0.0, 1.0)) * iris * irisStrength;
+                orbCol += mix(float3(0.88, 0.92, 0.98), accent, clamp(uConnectMix + uConnectingPulse, 0.0, 1.0)) * iris * irisStrength;
             }
+            col = mix(col, orbCol, homeAlpha);
         }
     }
 

@@ -75,6 +75,12 @@ enum class BypassRightTab(val label: String) {
 
 enum class LogLevel { INFO, WARN }
 
+enum class GraphicsMode(val label: String) {
+    Auto("Авто"),
+    Optical("Оптика"),
+    Lite("Лёгкий"),
+}
+
 enum class BackdropShape(val id: String, val label: String, val shaderIndex: Float) {
     Rings("rings", "Кольца", 0f),
     Torus("torus", "Тор", 1f),
@@ -231,6 +237,8 @@ data class Subscription(
     val isUpdating: Boolean = false,
     val url: String = "",
     val lastError: String? = null,
+    val lastUpdatedEpochMs: Long = 0L,
+    val updateIntervalHours: Int = 6,
 )
 
 @Immutable
@@ -377,16 +385,18 @@ data class VpnUiState(
     val advancedSettings: Boolean = false,
     val backdropPreset: BackdropPreset = BackdropPreset.AstatFrost,
     val backdropShape: BackdropShape = BackdropShape.Rings,
-    val rgbRibbonStrength: Float = 0.45f,
     val backdropHueShiftDeg: Float = 0f,
     val backdropIntensity: Float = 0.96f,
     val fluteStrength: Float = 0.88f,
+    val graphicsMode: GraphicsMode = GraphicsMode.Auto,
+    val bootStage: String = "Проверка окружения…",
     val dnsPreset: DnsPreset = DnsPreset.Cloudflare,
     val fakeIpEnabled: Boolean = true,
     val tunStack: TunStack = TunStack.Mixed,
     val killSwitchEnabled: Boolean = true,
     val adblockEnabled: Boolean = true,
     val allowInsecureHttpSubscriptions: Boolean = false,
+    val autoUpdateSubscriptions: Boolean = true,
     val rejectInsecureTls: Boolean = true,
     val fingerprint: ClientFingerprint = ClientFingerprint.Chrome,
     val autoConnectOnStart: Boolean = false,
@@ -398,7 +408,7 @@ data class VpnUiState(
     val isElevated: Boolean = false,
     val coreAvailable: Boolean = false,
     val updateChecking: Boolean = false,
-    val updateStatus: String = "v6.2.4",
+    val updateStatus: String = "v6.3.0",
     val latestReleaseUrl: String? = null,
     val updateAvailableTag: String? = null,
 ) {

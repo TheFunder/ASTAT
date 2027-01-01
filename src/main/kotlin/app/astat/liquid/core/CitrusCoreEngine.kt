@@ -9,6 +9,7 @@ import app.astat.liquid.model.ConnectionMode
 import app.astat.liquid.model.CustomRule
 import app.astat.liquid.model.DnsPreset
 import app.astat.liquid.model.EngineLogLine
+import app.astat.liquid.model.GraphicsMode
 import app.astat.liquid.model.LogLevel
 import app.astat.liquid.model.RoutingMode
 import app.astat.liquid.model.RuleAction
@@ -85,10 +86,10 @@ import kotlin.math.max
  */
 class CitrusCoreEngine : Closeable {
     companion object {
-        const val APP_VERSION = "6.2.4"
-        // Optional pinned Ed25519 public key (Base64 raw 32 bytes) for signed manifest.json verification.
-        // Left empty until private signing key possession is confirmed/provisioned (per QA verification).
-        private const val PINNED_RELEASE_PUBKEY_BASE64 = ""
+        const val APP_VERSION = "6.3.0"
+        // Pinned Ed25519 public key (Base64 raw 32 bytes) for signed manifest.json verification.
+        internal const val PINNED_RELEASE_PUBKEY_BASE64 = "dfu9xgZXumuuJe9m1Il3knt1pLXkJIEaNkqL6OqjWRo="
+        private const val AUTO_UPDATE_CHECK_INTERVAL_MS = 30L * 60L * 1000L
         private const val DEFAULT_RELEASE_URL = "https://github.com/TheFunder/ASTAT/releases/latest"
         private const val MAX_UPDATE_REDIRECTS = 5
         private const val PERSIST_DEBOUNCE_MS = 250L
@@ -148,6 +149,7 @@ class CitrusCoreEngine : Closeable {
             subId: String,
             fetched: SubscriptionFetchOutput,
             updatedAtLabel: String = SubscriptionParser.nowShortTime(),
+            updatedEpochMs: Long = System.currentTimeMillis(),
         ): VpnUiState {
             if (state.subscriptions.none { it.id == subId }) return state
             val nextNodes = state.nodes.filterNot { it.subscriptionId == subId } + fetched.nodes
@@ -160,6 +162,9 @@ class CitrusCoreEngine : Closeable {
                         isUpdating = false,
                         lastError = null,
                         updatedLabel = updatedAtLabel,
+                        lastUpdatedEpochMs = updatedEpochMs,
+                        updateIntervalHours = (fetched.updateIntervalHours ?: it.updateIntervalHours)
+                            .coerceIn(SubscriptionParser.MIN_UPDATE_INTERVAL_HOURS, SubscriptionParser.MAX_UPDATE_INTERVAL_HOURS),
                         nodeCount = fetched.nodes.size,
                         usedGb = fetched.usedBytes?.let { b -> b / (1024f * 1024f * 1024f) } ?: it.usedGb,
                         totalGb = fetched.totalBytes?.let { b -> b / (1024f * 1024f * 1024f) } ?: it.totalGb,
@@ -239,6 +244,7 @@ class CitrusCoreEngine : Closeable {
     @Volatile private var idToProxyName: Map<String, String> = emptyMap()
     @Volatile private var connectJob: Job? = null
     @Volatile private var telemetryJob: Job? = null
+    @Volatile private var autoUpdateJob: Job? = null
     @Volatile private var persistDebounceJob: Job? = null
     @Volatile private var prevDownTotal: Long = 0L
     @Volatile private var prevUpTotal: Long = 0L
@@ -248,6 +254,35 @@ class CitrusCoreEngine : Closeable {
 
     fun setWindowMinimized(minimized: Boolean) {
         windowMinimized = minimized
+    }
+
+    fun setBootStage(stage: String) {
+        _state.update { it.copy(bootStage = stage) }
+    }
+
+    internal fun activeTunnelProxyPort(): Int? =
+        activeMixedPort.takeIf { _state.value.status == VpnStatus.Connected && it in 1..65535 }
+
+    private fun startAutoUpdateLoop() {
+        autoUpdateJob?.cancel()
+        autoUpdateJob = scope.launch {
+            delay(8_000L)
+            while (isActive && !closed.get()) {
+                triggerDueSubscriptionUpdates()
+                delay(AUTO_UPDATE_CHECK_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun triggerDueSubscriptionUpdates() {
+        val s = _state.value
+        if (!s.autoUpdateSubscriptions) return
+        val nowMs = System.currentTimeMillis()
+        val due = s.subscriptions.filter { SubscriptionParser.isSubscriptionDueForUpdate(it, nowMs) }
+        if (due.isEmpty()) return
+        val viaTunnel = activeTunnelProxyPort() != null
+        pushLog("sub", LogLevel.INFO, "Автообновление подписок: ${due.size}${if (viaTunnel) " (через туннель)" else ""}")
+        due.forEach { refreshSubscription(it.id) }
     }
 
     private inline fun runQuietly(block: () -> Unit) {
@@ -268,8 +303,12 @@ class CitrusCoreEngine : Closeable {
 
     private fun bootstrap() {
         scope.launch {
+            setBootStage("Проверка окружения…")
             val elevatedDeferred = async { WindowsSystemBridge.isElevated() }
-            val persistedDeferred = async { SubscriptionParser.loadState(WindowsSystemBridge.stateFile()) }
+            val persistedDeferred = async {
+                setBootStage("Загрузка профилей…")
+                SubscriptionParser.loadState(WindowsSystemBridge.stateFile())
+            }
             val proxyCleanDeferred = async { WindowsSystemBridge.cleanupStaleProxyIfOurs() }
             val zapretPresetsDeferred = async { WindowsSystemBridge.discoverZapretPresets() }
             val autostartDeferred = async { WindowsSystemBridge.isAutostartTaskEnabled() }
@@ -314,6 +353,7 @@ class CitrusCoreEngine : Closeable {
             val adblock: Boolean
             val rejectInsecure: Boolean
             val allowInsecureHttp: Boolean
+            val autoUpdateSubs: Boolean
             val fp: ClientFingerprint
             val autoConnect: Boolean
             val autoFastest: Boolean
@@ -321,10 +361,10 @@ class CitrusCoreEngine : Closeable {
             val zapretPreset: String
             val bgPreset: BackdropPreset
             val bgShape: BackdropShape
-            val rgbRibbon: Float
             val bgHue: Float
             val bgIntensity: Float
             val fluteStr: Float
+            val gfxMode: GraphicsMode
 
             if (persisted != null) {
                 subs = persisted.subscriptions.map { it.toRuntime() }
@@ -341,6 +381,7 @@ class CitrusCoreEngine : Closeable {
                 adblock = persisted.adblockEnabled
                 rejectInsecure = persisted.rejectInsecureTls
                 allowInsecureHttp = persisted.allowInsecureHttpSubscriptions
+                autoUpdateSubs = persisted.autoUpdateSubscriptions
                 fp = runCatching { ClientFingerprint.valueOf(persisted.fingerprint) }.getOrDefault(ClientFingerprint.Chrome)
                 autoConnect = persisted.autoConnectOnStart
                 autoFastest = persisted.autoFastestEnabled
@@ -348,10 +389,10 @@ class CitrusCoreEngine : Closeable {
                 zapretPreset = persisted.selectedZapretPreset.ifEmpty { zapretPresets.firstOrNull()?.id.orEmpty() }
                 bgPreset = BackdropPreset.entries.firstOrNull { it.id == persisted.backdropPreset } ?: BackdropPreset.AstatFrost
                 bgShape = BackdropShape.entries.firstOrNull { it.id == persisted.backdropShape } ?: BackdropShape.Rings
-                rgbRibbon = persisted.rgbRibbonStrength.coerceIn(0f, 1f)
                 bgHue = persisted.backdropHueShiftDeg
                 bgIntensity = persisted.backdropIntensity
                 fluteStr = persisted.fluteStrength
+                gfxMode = runCatching { GraphicsMode.valueOf(persisted.graphicsMode) }.getOrDefault(GraphicsMode.Auto)
             } else {
                 val imported = SubscriptionParser.readOnlyImportFromRemontyashConnect(WindowsSystemBridge.legacyRemontyashConfigFile())
                 subs = imported?.first ?: emptyList()
@@ -368,6 +409,7 @@ class CitrusCoreEngine : Closeable {
                 adblock = true
                 rejectInsecure = true
                 allowInsecureHttp = false
+                autoUpdateSubs = true
                 fp = ClientFingerprint.Chrome
                 autoConnect = false
                 autoFastest = true
@@ -375,10 +417,10 @@ class CitrusCoreEngine : Closeable {
                 zapretPreset = zapretPresets.firstOrNull()?.id.orEmpty()
                 bgPreset = BackdropPreset.AstatFrost
                 bgShape = BackdropShape.Rings
-                rgbRibbon = 0.45f
                 bgHue = 0f
                 bgIntensity = 0.96f
                 fluteStr = 0.88f
+                gfxMode = GraphicsMode.Auto
             }
 
             if (selectedId.isBlank() || nodes.none { it.id == selectedId }) {
@@ -403,6 +445,7 @@ class CitrusCoreEngine : Closeable {
                     adblockEnabled = adblock,
                     rejectInsecureTls = rejectInsecure,
                     allowInsecureHttpSubscriptions = allowInsecureHttp,
+                    autoUpdateSubscriptions = autoUpdateSubs,
                     fingerprint = fp,
                     autoConnectOnStart = autoConnect,
                     autoStartWindows = autostartEnabled,
@@ -412,10 +455,10 @@ class CitrusCoreEngine : Closeable {
                     zapretPresets = zapretPresets,
                     backdropPreset = bgPreset,
                     backdropShape = bgShape,
-                    rgbRibbonStrength = rgbRibbon,
                     backdropHueShiftDeg = bgHue,
                     backdropIntensity = bgIntensity,
                     fluteStrength = fluteStr,
+                    graphicsMode = gfxMode,
                     isElevated = elevated,
                     coreAvailable = coreDir != null,
                 )
@@ -429,10 +472,16 @@ class CitrusCoreEngine : Closeable {
                 pushLog("net", LogLevel.INFO, "Без прав администратора — по умолчанию System Proxy")
             }
             if (autoConnect && nodes.isNotEmpty() && coreDir != null) {
+                val city = nodes.firstOrNull { it.id == selectedId }?.city?.takeIf { it.isNotBlank() } ?: "серверу"
+                setBootStage("Подключение к $city…")
                 connect()
             } else if (nodes.isNotEmpty()) {
+                setBootStage("Подготовка графики…")
                 pingAllNodes()
+            } else {
+                setBootStage("Подготовка графики…")
             }
+            startAutoUpdateLoop()
             if (!(autoConnect && nodes.isNotEmpty() && coreDir != null) && zapretOn && elevated && zapretPreset.isNotEmpty()) {
                 pushLog("dpi", LogLevel.INFO, "Zapret сброшен после перезапуска — включите вручную при необходимости")
                 persistAsync(immediate = true)
@@ -660,7 +709,17 @@ class CitrusCoreEngine : Closeable {
                 if (!ready || !proc.isAlive) {
                     if (!proc.isAlive) delay(350L)
                     val detail = lastCitrusError?.take(120)?.ifBlank { null }
-                    val notice = if (detail != null) "Citrus: $detail" else "Ядро Citrus не запустилось — см. логи"
+                    val isTlsFail = detail != null && (
+                        detail.contains("x509", true) ||
+                            detail.contains("certificate", true) ||
+                            detail.contains("CRYPTO_ERROR", true)
+                        )
+                    val notice = when {
+                        isTlsFail && latestState.rejectInsecureTls ->
+                            "Ошибка проверки сертификата TLS — проверьте «Отклонять insecure TLS»"
+                        detail != null -> "Citrus: $detail"
+                        else -> "Ядро Citrus не запустилось — см. логи"
+                    }
                     stopCitrusInternal()
                     _state.update { it.copy(status = VpnStatus.Disconnected, statusNotice = notice) }
                     pushLog("core", LogLevel.WARN, detail ?: "Citrus API не ответил вовремя")
@@ -702,6 +761,14 @@ class CitrusCoreEngine : Closeable {
                 pushLog("core", LogLevel.INFO, "Подключено: ${latestSelected.city} (${latestSelected.protocolLabel})")
                 startTelemetryLoop(proc, gen)
                 measureActiveNodeDelay(latestSelected.id)
+                if (_state.value.autoUpdateSubscriptions) {
+                    scope.launch {
+                        delay(4_000L)
+                        if (gen == operationGeneration.get() && _state.value.status == VpnStatus.Connected) {
+                            triggerDueSubscriptionUpdates()
+                        }
+                    }
+                }
             }
         }
     }
@@ -818,7 +885,15 @@ class CitrusCoreEngine : Closeable {
         activeSubJobs.remove(subId)?.cancel()
         val job = scope.launch {
             val allowHttp = _state.value.allowInsecureHttpSubscriptions
-            val res = runCatching { SubscriptionParser.fetchSubscription(sub.url, subId, allowInsecureHttp = allowHttp) }
+            val proxyPort = activeTunnelProxyPort()
+            val res = runCatching {
+                SubscriptionParser.fetchSubscription(
+                    url = sub.url,
+                    subId = subId,
+                    allowInsecureHttp = allowHttp,
+                    proxyPort = proxyPort,
+                )
+            }
             res.onSuccess { fetched ->
                 if (_state.value.subscriptions.none { it.id == subId }) return@onSuccess
                 if (fetched.nodes.isEmpty()) {
@@ -846,7 +921,8 @@ class CitrusCoreEngine : Closeable {
                 }
                 if (applied) {
                     persistCurrentState()
-                    pushLog("sub", LogLevel.INFO, "${sub.name}: получено ${fetched.nodes.size} узлов")
+                    val via = if (proxyPort != null) " (через туннель)" else ""
+                    pushLog("sub", LogLevel.INFO, "${sub.name}: получено ${fetched.nodes.size} узлов$via")
                     pingAllNodes()
                 }
             }.onFailure { err ->
@@ -880,7 +956,15 @@ class CitrusCoreEngine : Closeable {
                 val placeholderName = label.ifEmpty { runCatching { URI.create(raw).host }.getOrNull() ?: "Подписка" }
                 _state.update { it.copy(showImportForm = false, importName = "", importValue = "", statusNotice = "Загрузка подписки…") }
                 val allowHttp = _state.value.allowInsecureHttpSubscriptions
-                runCatching { SubscriptionParser.fetchSubscription(raw, subId, allowInsecureHttp = allowHttp) }
+                val proxyPort = activeTunnelProxyPort()
+                runCatching {
+                    SubscriptionParser.fetchSubscription(
+                        url = raw,
+                        subId = subId,
+                        allowInsecureHttp = allowHttp,
+                        proxyPort = proxyPort,
+                    )
+                }
                     .onSuccess { fetched ->
                         if (fetched.nodes.isEmpty()) {
                             _state.update { it.copy(statusNotice = "В подписке не найдены серверы") }
@@ -893,6 +977,9 @@ class CitrusCoreEngine : Closeable {
                             url = raw,
                             urlHint = raw.removePrefix("https://").removePrefix("http://").take(34),
                             updatedLabel = SubscriptionParser.nowShortTime(),
+                            lastUpdatedEpochMs = System.currentTimeMillis(),
+                            updateIntervalHours = (fetched.updateIntervalHours ?: SubscriptionParser.DEFAULT_UPDATE_INTERVAL_HOURS)
+                                .coerceIn(SubscriptionParser.MIN_UPDATE_INTERVAL_HOURS, SubscriptionParser.MAX_UPDATE_INTERVAL_HOURS),
                             nodeCount = fetched.nodes.size,
                             usedGb = fetched.usedBytes?.let { b -> b / (1024f * 1024f * 1024f) } ?: 0f,
                             totalGb = fetched.totalBytes?.let { b -> b / (1024f * 1024f * 1024f) } ?: 0f,
@@ -1144,6 +1231,11 @@ class CitrusCoreEngine : Closeable {
         _state.update { it.copy(fingerprint = fp) }
         persistAsync(immediate = true)
         reconnectIfActive()
+    }
+
+    fun setGraphicsMode(mode: GraphicsMode) {
+        _state.update { it.copy(graphicsMode = mode) }
+        persistAsync(immediate = true)
     }
 
     fun toggleSetting(transform: (VpnUiState) -> VpnUiState, requiresRestart: Boolean = false) {
@@ -1566,6 +1658,14 @@ class CitrusCoreEngine : Closeable {
                             val isErr = clean.contains("fatal", true) || clean.contains("error", true) || clean.contains("err=", true) || clean.contains("failed", true)
                             if (source == "citrus" && isErr) {
                                 lastCitrusError = clean.substringAfter("msg=").trim('"', ' ').ifBlank { clean }
+                                val isTlsVerifyErr = clean.contains("x509", true) ||
+                                    clean.contains("certificate", true) ||
+                                    clean.contains("tls handshake", true) ||
+                                    clean.contains("CRYPTO_ERROR", true)
+                                if (isTlsVerifyErr && _state.value.rejectInsecureTls) {
+                                    val tlsMsg = "Ошибка проверки TLS-сертификата (включено «Отклонять insecure TLS»)"
+                                    _state.update { it.copy(statusNotice = tlsMsg) }
+                                }
                             }
                             val lvl = if (isErr || clean.contains("warn", true)) {
                                 LogLevel.WARN
@@ -1655,6 +1755,7 @@ class CitrusCoreEngine : Closeable {
             adblockEnabled = s.adblockEnabled,
             rejectInsecureTls = s.rejectInsecureTls,
             allowInsecureHttpSubscriptions = s.allowInsecureHttpSubscriptions,
+            autoUpdateSubscriptions = s.autoUpdateSubscriptions,
             fingerprint = s.fingerprint.name,
             autoConnectOnStart = s.autoConnectOnStart,
             autoFastestEnabled = s.autoFastestEnabled,
@@ -1662,10 +1763,10 @@ class CitrusCoreEngine : Closeable {
             selectedZapretPreset = s.selectedZapretPreset,
             backdropPreset = s.backdropPreset.id,
             backdropShape = s.backdropShape.id,
-            rgbRibbonStrength = s.rgbRibbonStrength,
             backdropHueShiftDeg = s.backdropHueShiftDeg,
             backdropIntensity = s.backdropIntensity,
             fluteStrength = s.fluteStrength,
+            graphicsMode = s.graphicsMode.name,
         )
         val ok = SubscriptionParser.saveState(WindowsSystemBridge.stateFile(), data)
         if (!ok) {
@@ -1686,6 +1787,7 @@ class CitrusCoreEngine : Closeable {
         operationGeneration.incrementAndGet()
         connectJob?.cancel()
         telemetryJob?.cancel()
+        autoUpdateJob?.cancel()
         persistDebounceJob?.cancel()
         activeSubJobs.values.forEach { runQuietly { it.cancel() } }
         activeSubJobs.clear()

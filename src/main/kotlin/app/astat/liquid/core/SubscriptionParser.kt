@@ -19,6 +19,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ProxySelector
 import java.net.URI
 import java.net.URLDecoder
 import java.net.http.HttpClient
@@ -42,6 +44,7 @@ data class SubscriptionFetchOutput(
     val usedBytes: Long?,
     val totalBytes: Long?,
     val expireTs: Long?,
+    val updateIntervalHours: Int? = null,
 )
 
 @Serializable
@@ -60,6 +63,7 @@ data class PersistedAppData(
     val adblockEnabled: Boolean = true,
     val rejectInsecureTls: Boolean = true,
     val allowInsecureHttpSubscriptions: Boolean = false,
+    val autoUpdateSubscriptions: Boolean = true,
     val fingerprint: String = "Chrome",
     val autoConnectOnStart: Boolean = false,
     val autoFastestEnabled: Boolean = true,
@@ -67,10 +71,10 @@ data class PersistedAppData(
     val selectedZapretPreset: String = "",
     val backdropPreset: String = "astat",
     val backdropShape: String = "rings",
-    val rgbRibbonStrength: Float = 0.45f,
     val backdropHueShiftDeg: Float = 0f,
     val backdropIntensity: Float = 0.96f,
     val fluteStrength: Float = 0.88f,
+    val graphicsMode: String = "Auto",
     val importedFromRemontyash: Boolean = false,
 )
 
@@ -84,6 +88,8 @@ data class PersistedSubscription(
     val usedGb: Float = 0f,
     val totalGb: Float = 0f,
     val expireLabel: String = "—",
+    val lastUpdatedEpochMs: Long = 0L,
+    val updateIntervalHours: Int = 6,
 )
 
 @Serializable
@@ -179,6 +185,39 @@ object SubscriptionParser {
             .connectTimeout(Duration.ofSeconds(12))
             .followRedirects(HttpClient.Redirect.NEVER)
             .build()
+    }
+
+    @Volatile
+    private var cachedProxyClient: Pair<Int, HttpClient>? = null
+
+    internal const val DEFAULT_UPDATE_INTERVAL_HOURS = 6
+    internal const val MIN_UPDATE_INTERVAL_HOURS = 1
+    internal const val MAX_UPDATE_INTERVAL_HOURS = 24
+
+    private fun clientForProxy(proxyPort: Int?): HttpClient {
+        if (proxyPort == null || proxyPort !in 1..65535) return httpClient
+        val existing = cachedProxyClient
+        if (existing != null && existing.first == proxyPort) return existing.second
+        val created = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(12))
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .proxy(ProxySelector.of(InetSocketAddress("127.0.0.1", proxyPort)))
+            .build()
+        cachedProxyClient = proxyPort to created
+        return created
+    }
+
+    internal fun parseProfileUpdateIntervalHours(raw: String?): Int? {
+        val parsed = raw?.trim()?.toIntOrNull() ?: return null
+        if (parsed <= 0) return null
+        return parsed.coerceIn(MIN_UPDATE_INTERVAL_HOURS, MAX_UPDATE_INTERVAL_HOURS)
+    }
+
+    internal fun isSubscriptionDueForUpdate(sub: Subscription, nowEpochMs: Long): Boolean {
+        if (sub.url.isBlank() || sub.isUpdating) return false
+        val hours = sub.updateIntervalHours.coerceIn(MIN_UPDATE_INTERVAL_HOURS, MAX_UPDATE_INTERVAL_HOURS)
+        val intervalMs = hours.toLong() * 3_600_000L
+        return sub.lastUpdatedEpochMs <= 0L || (nowEpochMs - sub.lastUpdatedEpochMs) >= intervalMs
     }
 
     private val dateFmt = DateTimeFormatter.ofPattern("dd.MM.yyyy").withZone(ZoneId.systemDefault())
@@ -280,7 +319,11 @@ object SubscriptionParser {
         return false
     }
 
-    internal fun validateSubscriptionUri(raw: String, allowInsecureHttp: Boolean = false): URI {
+    internal fun validateSubscriptionUri(
+        raw: String,
+        allowInsecureHttp: Boolean = false,
+        skipDnsLookup: Boolean = false,
+    ): URI {
         require(raw.isNotEmpty() && raw.length <= 4096) { "Недопустимая длина ссылки подписки" }
         require(raw.none { it.code < 0x20 || it.code == 0x7F || it == '\\' }) {
             "Ссылка подписки содержит недопустимые символы"
@@ -306,15 +349,24 @@ object SubscriptionParser {
         require(lowerHost != "localhost" && !lowerHost.endsWith(".localhost") && !lowerHost.endsWith(".local")) {
             "Локальные адреса подписок запрещены"
         }
-        // Fail closed if DNS resolution fails or returns empty (prevents fail-open SSRF).
-        // Residual limitation (WIN-L4): JDK HttpClient performs its own DNS lookup after this check,
-        // leaving a theoretical DNS-rebinding TOCTOU window on untrusted subscription hosts.
-        val addrs = runCatching { InetAddress.getAllByName(host) }.getOrNull()
-        require(!addrs.isNullOrEmpty()) {
-            "Не удалось разрешить адрес подписки"
-        }
-        if (addrs.any(::isDisallowedSsrfAddress)) {
-            throw IllegalArgumentException("Адрес подписки указывает на локальную или служебную сеть")
+        val isIpLiteral = host.contains(':') || ipv4CanonicalRegex.matches(host)
+        if (isIpLiteral) {
+            val addr = runCatching { InetAddress.getByName(host) }.getOrNull()
+                ?: throw IllegalArgumentException("Недопустимый IP-адрес подписки")
+            if (isDisallowedSsrfAddress(addr)) {
+                throw IllegalArgumentException("Адрес подписки указывает на локальную или служебную сеть")
+            }
+        } else if (!skipDnsLookup) {
+            // Fail closed if DNS resolution fails or returns empty (prevents fail-open SSRF).
+            // When routing through the active local VPN proxy (skipDnsLookup=true), skip local ISP
+            // DNS resolution so blocked subscription domains resolve inside the VPN tunnel!
+            val addrs = runCatching { InetAddress.getAllByName(host) }.getOrNull()
+            require(!addrs.isNullOrEmpty()) {
+                "Не удалось разрешить адрес подписки"
+            }
+            if (addrs.any(::isDisallowedSsrfAddress)) {
+                throw IllegalArgumentException("Адрес подписки указывает на локальную или служебную сеть")
+            }
         }
         return uri
     }
@@ -381,8 +433,15 @@ object SubscriptionParser {
         url: String,
         subId: String,
         allowInsecureHttp: Boolean = false,
+        proxyPort: Int? = null,
     ): SubscriptionFetchOutput {
-        var currentUri = validateSubscriptionUri(url.trim(), allowInsecureHttp = allowInsecureHttp)
+        val useProxy = proxyPort != null && proxyPort in 1..65535
+        val client = clientForProxy(if (useProxy) proxyPort else null)
+        var currentUri = validateSubscriptionUri(
+            url.trim(),
+            allowInsecureHttp = allowInsecureHttp,
+            skipDnsLookup = useProxy,
+        )
         var resp: HttpResponse<java.io.InputStream>? = null
         var redirects = 0
         while (true) {
@@ -392,7 +451,7 @@ object SubscriptionParser {
                 .header("Accept", "*/*")
                 .GET()
                 .build()
-            val r = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream())
+            val r = client.send(req, HttpResponse.BodyHandlers.ofInputStream())
             val code = r.statusCode()
             if (code in setOf(301, 302, 303, 307, 308)) {
                 r.body().use { /* close redirect body */ }
@@ -403,7 +462,11 @@ object SubscriptionParser {
                 val location = r.headers().firstValue("location").orElse(null)
                     ?: error("Сервер подписки вернул пустой Location")
                 val nextUri = currentUri.resolve(location.trim()).toString()
-                currentUri = validateSubscriptionUri(nextUri, allowInsecureHttp = allowInsecureHttp)
+                currentUri = validateSubscriptionUri(
+                    nextUri,
+                    allowInsecureHttp = allowInsecureHttp,
+                    skipDnsLookup = useProxy,
+                )
                 continue
             }
             resp = r
@@ -424,6 +487,9 @@ object SubscriptionParser {
         val userInfo = finalResp.headers().firstValue("subscription-userinfo").orElse(null)
         val (used, total, expire) = parseUserInfoHeader(userInfo)
         val profileTitle = finalResp.headers().firstValue("profile-title").orElse(null)?.let(::decodeProfileTitle)
+        val updateInterval = parseProfileUpdateIntervalHours(
+            finalResp.headers().firstValue("profile-update-interval").orElse(null),
+        )
         val nodes = parsePayload(bodyText, subId)
         return SubscriptionFetchOutput(
             nodes = nodes,
@@ -431,6 +497,7 @@ object SubscriptionParser {
             usedBytes = used,
             totalBytes = total,
             expireTs = expire,
+            updateIntervalHours = updateInterval,
         )
     }
 
@@ -1573,6 +1640,11 @@ fun PersistedNode.toRuntime() = ServerNode(
 fun Subscription.toPersisted() = PersistedSubscription(
     id = id, name = name, url = url, updatedLabel = updatedLabel,
     nodeCount = nodeCount, usedGb = usedGb, totalGb = totalGb, expireLabel = expireLabel,
+    lastUpdatedEpochMs = lastUpdatedEpochMs,
+    updateIntervalHours = updateIntervalHours.coerceIn(
+        SubscriptionParser.MIN_UPDATE_INTERVAL_HOURS,
+        SubscriptionParser.MAX_UPDATE_INTERVAL_HOURS,
+    ),
 )
 
 fun PersistedSubscription.toRuntime() = Subscription(
@@ -1580,6 +1652,11 @@ fun PersistedSubscription.toRuntime() = Subscription(
     urlHint = url.removePrefix("https://").removePrefix("http://").take(34),
     updatedLabel = updatedLabel, nodeCount = nodeCount, usedGb = usedGb,
     totalGb = totalGb, expireLabel = expireLabel,
+    lastUpdatedEpochMs = lastUpdatedEpochMs,
+    updateIntervalHours = updateIntervalHours.coerceIn(
+        SubscriptionParser.MIN_UPDATE_INTERVAL_HOURS,
+        SubscriptionParser.MAX_UPDATE_INTERVAL_HOURS,
+    ),
 )
 
 fun CustomRule.toPersisted() = PersistedRule(id, kind.name, value, action.name, enabled)

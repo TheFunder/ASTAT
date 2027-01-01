@@ -35,6 +35,65 @@ data class GlassRect(
                 halfH = ((bottom - top) * 0.5f).coerceAtLeast(0f),
                 radius = radius,
             )
+
+        /**
+         * Linear interpolation between two GlassRects for seamless tab transitions.
+         */
+        fun lerp(a: GlassRect, b: GlassRect, fraction: Float): GlassRect {
+            val t = fraction.coerceIn(0f, 1f)
+            return GlassRect(
+                cx = a.cx + (b.cx - a.cx) * t,
+                cy = a.cy + (b.cy - a.cy) * t,
+                halfW = a.halfW + (b.halfW - a.halfW) * t,
+                halfH = a.halfH + (b.halfH - a.halfH) * t,
+                radius = a.radius + (b.radius - a.radius) * t,
+            )
+        }
+    }
+}
+
+/**
+ * Pure two-phase optical dissolve calculation for 3D backdrop shape switches (~460ms):
+ *   Phase 1 (0..half): fade 1 -> 0, scale 1 -> 0.93, twist 0 -> +0.22 rad (old shape)
+ *   Nadir (half):      displayedShape swaps to targetShape while invisible (single shape/frame!)
+ *   Phase 2 (half..1): fade 0 -> 1, scale 0.93 -> 1, twist -0.22 -> 0 rad (new shape)
+ */
+@Immutable
+data class ShapeTransitionFrame(
+    val shapeId: Float,
+    val fade: Float,
+    val scale: Float,
+    val twistRad: Float,
+)
+
+fun evaluateShapeTransition(
+    fromShapeId: Float,
+    toShapeId: Float,
+    progress01: Float,
+    maxTwistRad: Float = 0.22f,
+    minScale: Float = 0.93f,
+): ShapeTransitionFrame {
+    val p = progress01.coerceIn(0f, 1f)
+    if (p >= 1f) return ShapeTransitionFrame(toShapeId, 1f, 1f, 0f)
+    if (p <= 0f) return ShapeTransitionFrame(fromShapeId, 1f, 1f, 0f)
+    return if (p < 0.5f) {
+        val local = p * 2f
+        val eased = local * local * (3f - 2f * local)
+        ShapeTransitionFrame(
+            shapeId = fromShapeId,
+            fade = (1f - eased).coerceIn(0f, 1f),
+            scale = 1f - (1f - minScale) * eased,
+            twistRad = maxTwistRad * eased,
+        )
+    } else {
+        val local = (p - 0.5f) * 2f
+        val eased = local * local * (3f - 2f * local)
+        ShapeTransitionFrame(
+            shapeId = toShapeId,
+            fade = eased.coerceIn(0f, 1f),
+            scale = minScale + (1f - minScale) * eased,
+            twistRad = -maxTwistRad * (1f - eased),
+        )
     }
 }
 
@@ -62,7 +121,9 @@ data class GlassFrame(
     val bgHueShiftRad: Float,
     val bgIntensity: Float,
     val bgShapeId: Float = 0f,
-    val rgbRibbonStrength: Float = 0.45f,
+    val bgShapeFade: Float = 1f,
+    val bgShapeScale: Float = 1f,
+    val bgShapeTwist: Float = 0f,
     val fluteStrength: Float,
     val isResizingFast: Boolean = false,
     // Persistent left fluted-glass navigation rail + subtle slim active capsule
@@ -85,6 +146,8 @@ data class GlassFrame(
     val nodePill: GlassRect = GlassRect.Empty,
     val drawer: GlassRect = GlassRect.Empty,
     val drawerOpen: Float = 0f,
+    // Smooth fade for Home-only glass elements (orb, nodePill, drawer, wordmark)
+    val homeAlpha: Float = 1f,
     // Unified GPU crystal segmented switches (exact same shader material as Node Pill!)
     val switchTracks: List<GlassRect> = emptyList(),
     val switchThumbs: List<GlassRect> = emptyList(),

@@ -952,10 +952,11 @@ object WindowsSystemBridge {
 
     /**
      * Broadcasts `INTERNET_OPTION_SETTINGS_CHANGED` (39) and `INTERNET_OPTION_REFRESH` (37)
-     * via the static SHA-256-verified helper `core/wininet-refresh.exe` — zero PowerShell,
-     * zero `Add-Type`/`csc.exe` compilation, zero temp `.cs`/`.dll` files in `%TEMP%` (WIN-H7).
+     * in-process via verified `core/astat_win.dll`, falling back to `core/wininet-refresh.exe`
+     * if the DLL is unavailable. Zero PowerShell / zero temp files (WIN-H7).
      */
     private fun refreshWinInet() {
+        if (NativeWinBridge.tryRefreshWinInet()) return
         runQuietly {
             val coreDir = findCoreDir() ?: return@runQuietly
             val helper = coreDir.resolve("wininet-refresh.exe")

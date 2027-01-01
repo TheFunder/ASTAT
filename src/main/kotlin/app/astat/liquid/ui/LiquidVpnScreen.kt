@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -83,10 +84,13 @@ import app.astat.liquid.engine.GlassFrame
 import app.astat.liquid.engine.GlassRect
 import app.astat.liquid.engine.LiquidGlassRenderer
 import app.astat.liquid.engine.ShaderLibrary
+import app.astat.liquid.engine.evaluateShapeTransition
 import app.astat.liquid.model.AstatTab
+import app.astat.liquid.model.BackdropShape
 import app.astat.liquid.model.ConnectionMode
 import app.astat.liquid.model.CustomRule
 import app.astat.liquid.model.EngineLogLine
+import app.astat.liquid.model.GraphicsMode
 import app.astat.liquid.model.LogLevel
 import app.astat.liquid.model.RoutingMode
 import app.astat.liquid.model.RuleAction
@@ -112,6 +116,9 @@ import kotlin.random.Random
 fun LiquidVpnScreen(
     engine: CitrusCoreEngine,
     shaders: ShaderLibrary?,
+    shadersCompiling: Boolean,
+    effectiveLiteMode: Boolean,
+    wakeEpoch: Int,
     showDiagnostics: Boolean,
     isMinimized: Boolean,
     isFocused: Boolean,
@@ -121,10 +128,14 @@ fun LiquidVpnScreen(
     lastResizeNanos: AtomicLong,
     onMinimize: () -> Unit,
     onClose: () -> Unit,
+    onForceLiteMode: () -> Unit,
+    onRenderError: (Throwable) -> Unit,
+    onFirstFrameReady: () -> Unit,
     draggableChrome: @Composable (content: @Composable () -> Unit) -> Unit,
     onFrameRendered: () -> Unit,
 ) {
-    val renderer = remember(shaders) { shaders?.let { LiquidGlassRenderer(it) } }
+    val activeShaders = if (effectiveLiteMode) null else shaders
+    val renderer = remember(activeShaders) { activeShaders?.let { LiquidGlassRenderer(it) } }
     val switchRegistry = remember { GlassSwitchRegistry() }
     val vpn by engine.state.collectAsState()
     LaunchedEffect(isMinimized) {
@@ -202,7 +213,40 @@ fun LiquidVpnScreen(
     val animHueDeg by animateFloatAsState(vpn.backdropHueShiftDeg, spring(stiffness = 180f, dampingRatio = 0.92f))
     val animIntensity by animateFloatAsState(vpn.backdropIntensity, spring(stiffness = 180f, dampingRatio = 0.92f))
     val animFluteStrength by animateFloatAsState(vpn.fluteStrength, spring(stiffness = 180f, dampingRatio = 0.92f))
-    val animRgbRibbon by animateFloatAsState(vpn.rgbRibbonStrength, spring(stiffness = 180f, dampingRatio = 0.92f))
+
+    // Smooth unified Home fade for Home-only glass elements (orb, nodePill, drawer, wordmark)
+    val homeAlpha by animateFloatAsState(
+        targetValue = if (vpn.activeTab == AstatTab.Home) 1f else 0f,
+        animationSpec = tween(280, easing = FastOutSlowInEasing),
+    )
+
+    // Smooth two-phase 3D backdrop shape transition (~460ms): single shape rendered per frame!
+    var fromShape by remember { mutableStateOf(vpn.backdropShape) }
+    var toShape by remember { mutableStateOf(vpn.backdropShape) }
+    val shapeAnimProgress = remember { Animatable(1f) }
+    LaunchedEffect(vpn.backdropShape) {
+        if (vpn.backdropShape == toShape) return@LaunchedEffect
+        val currentEval = evaluateShapeTransition(fromShape.shaderIndex, toShape.shaderIndex, shapeAnimProgress.value)
+        fromShape = BackdropShape.entries.firstOrNull { it.shaderIndex == currentEval.shapeId } ?: toShape
+        toShape = vpn.backdropShape
+        shapeAnimProgress.snapTo(0f)
+        shapeAnimProgress.animateTo(1f, tween(durationMillis = 460, easing = FastOutSlowInEasing))
+        fromShape = toShape
+    }
+    val shapeFrame = evaluateShapeTransition(fromShape.shaderIndex, toShape.shaderIndex, shapeAnimProgress.value)
+
+    // Smooth card geometry interpolation synchronized with AnimatedContent (tween 280ms FastOutSlowInEasing)
+    var cardFromTab by remember { mutableStateOf(vpn.activeTab) }
+    var cardToTab by remember { mutableStateOf(vpn.activeTab) }
+    val cardTransition = remember { Animatable(1f) }
+    LaunchedEffect(vpn.activeTab) {
+        if (vpn.activeTab == cardToTab) return@LaunchedEffect
+        cardFromTab = cardToTab
+        cardToTab = vpn.activeTab
+        cardTransition.snapTo(0f)
+        cardTransition.animateTo(1f, tween(durationMillis = 280, easing = FastOutSlowInEasing))
+        cardFromTab = cardToTab
+    }
 
     fun colorToRgb24(c: Color): Int {
         val r = (c.red * 255f).roundToInt().coerceIn(0, 255)
@@ -229,8 +273,9 @@ fun LiquidVpnScreen(
     // - Full monitor refresh during pointer input, hover/press, tab/preset/drawer transitions, or Connecting.
     // - Calm ~30 FPS breathing while focused and idle (>1.5s) — virtually identical visuals on 720p & 4K, 3-6x lower GPU burn.
     // - ~15 FPS when unfocused, 0 FPS when minimized/hidden in tray.
-    LaunchedEffect(isMinimized, isFocused, shaders) {
+    LaunchedEffect(isMinimized, isFocused, activeShaders, wakeEpoch) {
         if (isMinimized) return@LaunchedEffect
+        lastDt = 1f / 60f
         var lastNanos = 0L
         while (true) {
             val nowWall = System.nanoTime()
@@ -240,10 +285,12 @@ fun LiquidVpnScreen(
                 vpn.isNodePickerOpen ||
                 vpn.status == VpnStatus.Connecting ||
                 showConnectedGreen ||
+                shapeAnimProgress.isRunning ||
+                cardTransition.isRunning ||
                 (nowWall - lastInteractionNanos.get()) < 1_500_000_000L
             when {
                 !isFocused -> delay(60L)
-                shaders == null -> delay(33L)
+                activeShaders == null -> delay(33L)
                 !activelyAnimating -> delay(28L)
             }
             withFrameNanos { now ->
@@ -346,116 +393,126 @@ fun LiquidVpnScreen(
 
         val openAmt = drawerSpring.value.coerceIn(0f, 1f)
 
-        when (vpn.activeTab) {
+        fun calcTabCards(t: AstatTab): Triple<GlassRect, GlassRect, GlassRect> = when (t) {
             AstatTab.Home -> {
                 val leftColW = snap(stageW * 0.61f)
                 val botLeftRight = stageLeft + leftColW
                 val sparkH = snap(162f * scale)
-
-                // Both upper columns flush on the exact same bottom datum line!
                 val topCardsBottom = stageBottom - sparkH - gap
-                card0 = GlassRect.fromLTRB(stageLeft, stageTop, botLeftRight, topCardsBottom, 32f * scale)
-                card1 = GlassRect.fromLTRB(botLeftRight + gap, stageTop, stageRight, topCardsBottom, 30f * scale)
-                card2 = GlassRect.fromLTRB(stageLeft, card0.bottom + gap, botLeftRight, stageBottom, 26f * scale)
-
-                // Origin-inspired lowercase "astat^core" centered symmetrically inside the lower-right open bay!
-                wordCenterX = (card1.left + card1.right) * 0.5f
-                wordBaselineY = (card1.bottom + stageBottom) * 0.5f + snap(22f * scale)
-                showHeroWord = true
-
-                // Subtle Connect Orb inside Card 0 (lens glides softly <= 2.0dp; text/icon stays 100% locked!)
-                val orbBaseCx = snap(card0.right - snap(126f * scale))
-                val orbBaseCy = snap(card0.cy - snap(16f * scale))
-                val orbBaseR = snap(70f * scale)
-
-                val dxOrb = pointerSpring.x - orbBaseCx
-                val dyOrb = pointerSpring.y - orbBaseCy
-                val distOrb = kotlin.math.sqrt(dxOrb * dxOrb + dyOrb * dyOrb)
-                val maxPull = 2.0f * scale
-                val pullWeight = if (pointerInside && distOrb < orbBaseR * 2.1f) {
-                    (1f - distOrb / (orbBaseR * 2.1f)).coerceIn(0f, 1f)
-                } else {
-                    0f
-                }
-                orbPullSpring.setTarget(
-                    (dxOrb * 0.025f * pullWeight).coerceIn(-maxPull, maxPull),
-                    (dyOrb * 0.025f * pullWeight).coerceIn(-maxPull, maxPull),
-                )
-                orbPullSpring.step(frameDt)
-                orbHoverSpring.target = if (orbHovered) 1f else 0f
-                orbHoverSpring.step(frameDt)
-                orbPressSpring.target = if (orbPressed) 1f else 0f
-                orbPressSpring.step(frameDt)
-
-                val targetOrbScale = when {
-                    orbPressed -> 0.985f
-                    orbHovered -> 1.008f
-                    vpn.status == VpnStatus.Connected -> 1.004f + 0.003f * sin(timeSec * 1.8f)
-                    else -> 1f
-                }
-                orbScaleSpring.target = targetOrbScale
-                orbScaleSpring.step(frameDt)
-
-                val orbHalfW = orbBaseR * orbScaleSpring.value
-                val orbHalfH = orbBaseR * orbScaleSpring.value
-                orbRect = GlassRect(
-                    cx = orbBaseCx + orbPullSpring.x,
-                    cy = orbBaseCy + orbPullSpring.y,
-                    halfW = orbHalfW,
-                    halfH = orbHalfH,
-                    radius = orbHalfW,
-                )
-
-                val satActive = connectingPulseSpring.value
-                val satAngle = timeSec * 0.85f
-                val satOrbitDist = orbBaseR * (0.98f + 0.18f * sin(timeSec * 0.65f))
-                satRadius = orbBaseR * 0.22f * satActive
-                satX = orbRect.cx + cos(satAngle) * satOrbitDist
-                satY = orbRect.cy + sin(satAngle) * satOrbitDist
-                satMergeK = 24f * scale * satActive
-
-                val pillY = snap(card0.bottom - snap(44f * scale))
-                val padX = snap(26f * scale)
-                val availBottomW = (card0.width - padX * 2f).coerceAtLeast(360f * scale)
-                val pillW = snap((availBottomW * 0.42f).coerceIn(170f * scale, 240f * scale))
-                val pillH = snap(40f * scale)
-                nodePillRect = GlassRect(card0.left + padX + pillW * 0.5f, pillY, pillW * 0.5f, pillH * 0.5f, pillH * 0.5f)
-
-                val drawerFullH = snap(238f * scale)
-                val drawerH = (drawerFullH * openAmt).coerceAtLeast(0f)
-                val drawerW = snap(292f * scale)
-                drawerRect = GlassRect(
-                    cx = nodePillRect.left + drawerW * 0.5f,
-                    cy = nodePillRect.top - snap(10f * scale) * openAmt - drawerH * 0.5f,
-                    halfW = drawerW * 0.5f,
-                    halfH = drawerH * 0.5f,
-                    radius = 20f * scale,
+                Triple(
+                    GlassRect.fromLTRB(stageLeft, stageTop, botLeftRight, topCardsBottom, 32f * scale),
+                    GlassRect.fromLTRB(botLeftRight + gap, stageTop, stageRight, topCardsBottom, 30f * scale),
+                    GlassRect.fromLTRB(stageLeft, topCardsBottom + gap, botLeftRight, stageBottom, 26f * scale),
                 )
             }
-
             AstatTab.Servers -> {
                 val topH = snap(190f * scale)
                 val detailW = snap(318f * scale)
-                card0 = GlassRect.fromLTRB(stageLeft, stageTop, stageRight, stageTop + topH, 28f * scale)
-                card1 = GlassRect.fromLTRB(stageLeft, card0.bottom + gap, stageRight - detailW - gap, stageBottom, 28f * scale)
-                card2 = GlassRect.fromLTRB(card1.right + gap, card0.bottom + gap, stageRight, stageBottom, 28f * scale)
+                val c0 = GlassRect.fromLTRB(stageLeft, stageTop, stageRight, stageTop + topH, 28f * scale)
+                val c1 = GlassRect.fromLTRB(stageLeft, c0.bottom + gap, stageRight - detailW - gap, stageBottom, 28f * scale)
+                val c2 = GlassRect.fromLTRB(c1.right + gap, c0.bottom + gap, stageRight, stageBottom, 28f * scale)
+                Triple(c0, c1, c2)
             }
-
             AstatTab.Bypass -> {
                 val topH = snap(174f * scale)
                 val leftW = snap(stageW * 0.45f)
-                card0 = GlassRect.fromLTRB(stageLeft, stageTop, stageRight, stageTop + topH, 28f * scale)
-                card1 = GlassRect.fromLTRB(stageLeft, card0.bottom + gap, stageLeft + leftW, stageBottom, 28f * scale)
-                card2 = GlassRect.fromLTRB(card1.right + gap, card0.bottom + gap, stageRight, stageBottom, 28f * scale)
+                val c0 = GlassRect.fromLTRB(stageLeft, stageTop, stageRight, stageTop + topH, 28f * scale)
+                val c1 = GlassRect.fromLTRB(stageLeft, c0.bottom + gap, stageLeft + leftW, stageBottom, 28f * scale)
+                val c2 = GlassRect.fromLTRB(c1.right + gap, c0.bottom + gap, stageRight, stageBottom, 28f * scale)
+                Triple(c0, c1, c2)
             }
-
             AstatTab.Settings -> {
                 val headerH = snap(82f * scale)
                 val leftW = snap(stageW * 0.50f)
-                card0 = GlassRect.fromLTRB(stageLeft, stageTop, stageRight, stageTop + headerH, 24f * scale)
-                card1 = GlassRect.fromLTRB(stageLeft, card0.bottom + gap, stageLeft + leftW, stageBottom, 28f * scale)
-                card2 = GlassRect.fromLTRB(card1.right + gap, card0.bottom + gap, stageRight, stageBottom, 28f * scale)
+                val c0 = GlassRect.fromLTRB(stageLeft, stageTop, stageRight, stageTop + headerH, 24f * scale)
+                val c1 = GlassRect.fromLTRB(stageLeft, c0.bottom + gap, stageLeft + leftW, stageBottom, 28f * scale)
+                val c2 = GlassRect.fromLTRB(c1.right + gap, c0.bottom + gap, stageRight, stageBottom, 28f * scale)
+                Triple(c0, c1, c2)
             }
+        }
+
+        val fromCards = calcTabCards(cardFromTab)
+        val toCards = calcTabCards(cardToTab)
+        val morphT = cardTransition.value
+        card0 = GlassRect.lerp(fromCards.first, toCards.first, morphT)
+        card1 = GlassRect.lerp(fromCards.second, toCards.second, morphT)
+        card2 = GlassRect.lerp(fromCards.third, toCards.third, morphT)
+
+        val homeCards = calcTabCards(AstatTab.Home)
+        val hc0 = homeCards.first
+        val hc1 = homeCards.second
+        wordCenterX = (hc1.left + hc1.right) * 0.5f
+        wordBaselineY = (hc1.bottom + stageBottom) * 0.5f + snap(22f * scale)
+        showHeroWord = homeAlpha > 0.005f
+
+        if (homeAlpha > 0.005f) {
+            val orbBaseCx = snap(hc0.right - snap(126f * scale))
+            val orbBaseCy = snap(hc0.cy - snap(16f * scale))
+            val orbBaseR = snap(70f * scale)
+
+            val dxOrb = pointerSpring.x - orbBaseCx
+            val dyOrb = pointerSpring.y - orbBaseCy
+            val distOrb = kotlin.math.sqrt(dxOrb * dxOrb + dyOrb * dyOrb)
+            val maxPull = 2.0f * scale
+            val pullWeight = if (pointerInside && distOrb < orbBaseR * 2.1f) {
+                (1f - distOrb / (orbBaseR * 2.1f)).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            orbPullSpring.setTarget(
+                (dxOrb * 0.025f * pullWeight).coerceIn(-maxPull, maxPull),
+                (dyOrb * 0.025f * pullWeight).coerceIn(-maxPull, maxPull),
+            )
+            orbPullSpring.step(frameDt)
+            orbHoverSpring.target = if (orbHovered) 1f else 0f
+            orbHoverSpring.step(frameDt)
+            orbPressSpring.target = if (orbPressed) 1f else 0f
+            orbPressSpring.step(frameDt)
+
+            val targetOrbScale = when {
+                orbPressed -> 0.985f
+                orbHovered -> 1.008f
+                vpn.status == VpnStatus.Connected -> 1.004f + 0.003f * sin(timeSec * 1.8f)
+                else -> 1f
+            }
+            orbScaleSpring.target = targetOrbScale
+            orbScaleSpring.step(frameDt)
+
+            val orbHalfW = orbBaseR * orbScaleSpring.value
+            val orbHalfH = orbBaseR * orbScaleSpring.value
+            orbRect = GlassRect(
+                cx = orbBaseCx + orbPullSpring.x,
+                cy = orbBaseCy + orbPullSpring.y,
+                halfW = orbHalfW,
+                halfH = orbHalfH,
+                radius = orbHalfW,
+            )
+
+            val satActive = connectingPulseSpring.value
+            val satAngle = timeSec * 0.85f
+            val satOrbitDist = orbBaseR * (0.98f + 0.18f * sin(timeSec * 0.65f))
+            satRadius = orbBaseR * 0.22f * satActive
+            satX = orbRect.cx + cos(satAngle) * satOrbitDist
+            satY = orbRect.cy + sin(satAngle) * satOrbitDist
+            satMergeK = 24f * scale * satActive
+
+            val pillY = snap(hc0.bottom - snap(44f * scale))
+            val padX = snap(26f * scale)
+            val availBottomW = (hc0.width - padX * 2f).coerceAtLeast(360f * scale)
+            val pillW = snap((availBottomW * 0.42f).coerceIn(170f * scale, 240f * scale))
+            val pillH = snap(40f * scale)
+            nodePillRect = GlassRect(hc0.left + padX + pillW * 0.5f, pillY, pillW * 0.5f, pillH * 0.5f, pillH * 0.5f)
+
+            val drawerFullH = snap(238f * scale)
+            val drawerH = (drawerFullH * openAmt).coerceAtLeast(0f)
+            val drawerW = snap(292f * scale)
+            drawerRect = GlassRect(
+                cx = nodePillRect.left + drawerW * 0.5f,
+                cy = nodePillRect.top - snap(10f * scale) * openAmt - drawerH * 0.5f,
+                halfW = drawerW * 0.5f,
+                halfH = drawerH * 0.5f,
+                radius = 20f * scale,
+            )
         }
 
         val frame = GlassFrame(
@@ -475,8 +532,10 @@ fun LiquidVpnScreen(
             bgSeed = animBgSeed,
             bgHueShiftRad = (animHueDeg * PI / 180.0).toFloat(),
             bgIntensity = animIntensity,
-            bgShapeId = vpn.backdropShape.shaderIndex,
-            rgbRibbonStrength = animRgbRibbon,
+            bgShapeId = shapeFrame.shapeId,
+            bgShapeFade = shapeFrame.fade,
+            bgShapeScale = shapeFrame.scale,
+            bgShapeTwist = shapeFrame.twistRad,
             fluteStrength = animFluteStrength,
             isResizingFast = isResizingFast,
             navRail = navRailRect,
@@ -493,6 +552,7 @@ fun LiquidVpnScreen(
             nodePill = nodePillRect,
             drawer = drawerRect,
             drawerOpen = openAmt.coerceIn(0f, 1f),
+            homeAlpha = homeAlpha,
             wordCenterX = wordCenterX,
             wordBaselineY = wordBaselineY,
             showHeroWord = showHeroWord,
@@ -505,24 +565,28 @@ fun LiquidVpnScreen(
             val activeRenderer = renderer
             val (swTracks, swThumbs) = switchRegistry.snapshot(maxCount = 6)
             if (activeRenderer != null) {
-                activeRenderer.render(
-                    drawScope = this,
-                    frame = frame.copy(switchTracks = swTracks, switchThumbs = swThumbs),
-                    connected = vpn.status == VpnStatus.Connected,
-                    connecting = vpn.status == VpnStatus.Connecting,
-                )
+                try {
+                    activeRenderer.render(
+                        drawScope = this,
+                        frame = frame.copy(switchTracks = swTracks, switchThumbs = swThumbs),
+                        connected = vpn.status == VpnStatus.Connected,
+                        connecting = vpn.status == VpnStatus.Connecting,
+                    )
+                } catch (err: Throwable) {
+                    onRenderError(err)
+                }
             } else {
-                // Sleek obsidian placeholder matching exact bento geometry during shader warmup
+                // Sleek obsidian / Lite mode surface matching exact bento geometry
                 val baseCol = Color(0xFF000000.toInt() or vpn.backdropPreset.baseHex)
                 val primaryCol = Color(0xFF000000.toInt() or vpn.backdropPreset.primaryHex)
-                val cardFill = Color(0xFF0E1420).copy(alpha = 0.72f)
-                val cardBorder = Color.White.copy(alpha = 0.085f)
+                val cardFill = Color(0xFF0E1420).copy(alpha = 0.74f)
+                val cardBorder = Color.White.copy(alpha = 0.09f)
                 val borderStroke = Stroke(width = (1f * scale).coerceAtLeast(1f))
 
                 drawRect(baseCol)
                 drawRect(
                     brush = Brush.radialGradient(
-                        colors = listOf(primaryCol.copy(alpha = 0.22f), Color.Transparent),
+                        colors = listOf(primaryCol.copy(alpha = 0.24f), Color.Transparent),
                         center = Offset(size.width * 0.64f, size.height * 0.42f),
                         radius = size.maxDimension * 0.58f,
                     ),
@@ -541,19 +605,27 @@ fun LiquidVpnScreen(
                 drawPlaceholderCard(card0)
                 drawPlaceholderCard(card1)
                 drawPlaceholderCard(card2)
-                drawPlaceholderCard(nodePillRect)
-
-                if (orbRect.width > 12f) {
-                    val orbCenter = Offset(orbRect.cx, orbRect.cy)
-                    val orbR = orbRect.halfW.coerceAtMost(orbRect.halfH)
-                    val accentRing = if (vpn.status == VpnStatus.Connected) Color(0xFF3FD6A8) else primaryCol
-                    drawCircle(color = Color(0xFF121926).copy(alpha = 0.85f), radius = orbR, center = orbCenter)
-                    drawCircle(
-                        color = accentRing.copy(alpha = if (vpn.status == VpnStatus.Connected) 0.42f else 0.16f),
-                        radius = orbR,
-                        center = orbCenter,
-                        style = Stroke(width = (1.5f * scale).coerceAtLeast(1f)),
-                    )
+                if (homeAlpha > 0.02f) {
+                    val ha = homeAlpha.coerceIn(0f, 1f)
+                    if (nodePillRect.width > 4f && nodePillRect.height > 4f) {
+                        val cr = CornerRadius(nodePillRect.radius, nodePillRect.radius)
+                        val tl = Offset(nodePillRect.left, nodePillRect.top)
+                        val sz = Size(nodePillRect.width, nodePillRect.height)
+                        drawRoundRect(color = cardFill.copy(alpha = cardFill.alpha * ha), topLeft = tl, size = sz, cornerRadius = cr)
+                        drawRoundRect(color = cardBorder.copy(alpha = cardBorder.alpha * ha), topLeft = tl, size = sz, cornerRadius = cr, style = borderStroke)
+                    }
+                    if (orbRect.width > 12f) {
+                        val orbCenter = Offset(orbRect.cx, orbRect.cy)
+                        val orbR = orbRect.halfW.coerceAtMost(orbRect.halfH)
+                        val accentRing = if (vpn.status == VpnStatus.Connected) Color(0xFF3FD6A8) else primaryCol
+                        drawCircle(color = Color(0xFF121926).copy(alpha = 0.85f * ha), radius = orbR, center = orbCenter)
+                        drawCircle(
+                            color = accentRing.copy(alpha = (if (vpn.status == VpnStatus.Connected) 0.42f else 0.16f) * ha),
+                            radius = orbR,
+                            center = orbCenter,
+                            style = Stroke(width = (1.5f * scale).coerceAtLeast(1f)),
+                        )
+                    }
                 }
 
                 swTracks.forEach { tr ->
@@ -572,6 +644,7 @@ fun LiquidVpnScreen(
                     }
                 }
             }
+            onFirstFrameReady()
             onFrameRendered()
         }
 
@@ -734,17 +807,16 @@ fun LiquidVpnScreen(
             }
         }
 
-        // Active Tab Screens with expensive calm vertical-fade transition!
-        // Each tab uses its own pixel-snapped card geometry so exiting content never jumps during fade-out.
+        // Active Tab Screens with unified calm vertical-fade transition synced 1:1 with card morph (280ms)!
         AnimatedContent(
             targetState = vpn.activeTab,
             transitionSpec = {
                 val forward = targetState.ordinal >= initialState.ordinal
                 val dir = if (forward) 1 else -1
-                (fadeIn(tween(260, easing = FastOutSlowInEasing)) +
-                    slideInVertically(tween(300, easing = FastOutSlowInEasing)) { (it * 0.025f * dir).roundToInt() }) togetherWith
-                    (fadeOut(tween(150, easing = FastOutSlowInEasing)) +
-                        slideOutVertically(tween(180, easing = FastOutSlowInEasing)) { (-it * 0.02f * dir).roundToInt() }) using
+                (fadeIn(tween(280, easing = FastOutSlowInEasing)) +
+                    slideInVertically(tween(280, easing = FastOutSlowInEasing)) { (it * 0.025f * dir).roundToInt() }) togetherWith
+                    (fadeOut(tween(180, easing = FastOutSlowInEasing)) +
+                        slideOutVertically(tween(200, easing = FastOutSlowInEasing)) { (-it * 0.02f * dir).roundToInt() }) using
                     SizeTransform(clip = false)
             },
             modifier = Modifier.fillMaxSize(),
@@ -842,7 +914,7 @@ fun LiquidVpnScreen(
                 onSetAdvanced = { v -> engine.updateUi { it.copy(advancedSettings = v) } },
                 onBackdropPreset = { p -> engine.setBackdropAndSave { it.copy(backdropPreset = p, backdropHueShiftDeg = 0f) } },
                 onBackdropShape = { sh -> engine.setBackdropAndSave { it.copy(backdropShape = sh) } },
-                onRgbRibbon = { r -> engine.setBackdropAndSave { it.copy(rgbRibbonStrength = r) } },
+                onGraphicsMode = { gm -> engine.setGraphicsMode(gm) },
                 onHueShift = { h -> engine.setBackdropAndSave { it.copy(backdropHueShiftDeg = h) } },
                 onIntensity = { k -> engine.setBackdropAndSave { it.copy(backdropIntensity = k) } },
                 onFluteStrength = { f -> engine.setBackdropAndSave { it.copy(fluteStrength = f) } },
@@ -855,6 +927,7 @@ fun LiquidVpnScreen(
                 onToggleAdblock = { engine.toggleSetting({ it.copy(adblockEnabled = !it.adblockEnabled) }, requiresRestart = true) },
                 onToggleRejectInsecure = { engine.toggleSetting({ it.copy(rejectInsecureTls = !it.rejectInsecureTls) }, requiresRestart = true) },
                 onToggleAllowInsecureHttp = { engine.toggleSetting({ it.copy(allowInsecureHttpSubscriptions = !it.allowInsecureHttpSubscriptions) }) },
+                onToggleAutoUpdateSubscriptions = { engine.toggleSetting({ it.copy(autoUpdateSubscriptions = !it.autoUpdateSubscriptions) }) },
                 onToggleAutoConnect = { engine.toggleSetting({ it.copy(autoConnectOnStart = !it.autoConnectOnStart) }) },
                 onToggleAutoStart = { engine.toggleAutostartWindows() },
                 onToggleAutoFastest = { engine.toggleSetting({ it.copy(autoFastestEnabled = !it.autoFastestEnabled) }, requiresRestart = true) },
@@ -870,9 +943,33 @@ fun LiquidVpnScreen(
         }
         }
 
+        if (!effectiveLiteMode && shaders == null && shadersCompiling) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 10.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xD80A111E))
+                    .border(0.75.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                BasicText(
+                    text = "Подготовка оптической графики… VPN доступен сразу",
+                    style = TextStyle(fontFamily = LiquidFonts.Sans, fontSize = 11.2.sp, color = LiquidPalette.TextSecondary),
+                )
+                GlassActionButton(
+                    label = "Упрощённый режим",
+                    accent = LiquidPalette.AccentConnected,
+                    onClick = onForceLiteMode,
+                )
+            }
+        }
+
         if (showDiagnostics) {
             BasicText(
-                text = "${fpsValue.roundToInt()} FPS · ${ramMb} MB · $renderApiLabel",
+                text = "${fpsValue.roundToInt()} FPS · ${ramMb} MB · $renderApiLabel${if (effectiveLiteMode) " · LITE" else ""}",
                 modifier = Modifier.align(Alignment.BottomEnd).padding(end = 26.dp, bottom = 12.dp).alpha(0.75f),
                 style = TextStyle(fontFamily = LiquidFonts.Mono, fontWeight = FontWeight.Medium, fontSize = 10.sp, color = LiquidPalette.TextSecondary),
             )
@@ -990,6 +1087,9 @@ private fun HomeTabContent(
                     bgAlpha = if (isAccentProto) 0.16f else 0.11f,
                 )
                 MiniTag(node.transport, LiquidPalette.TextSecondary, bgAlpha = 0.06f)
+                if (node.skipCertVerify || node.insecure) {
+                    MiniTag("TLS !", LiquidPalette.AccentWarn, bgAlpha = 0.18f)
+                }
             }
 
             Spacer(Modifier.height(18.dp))
@@ -1118,7 +1218,12 @@ private fun HomeTabContent(
                             Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(if (selected) accentCol else Color.White.copy(alpha = 0.26f)))
                             CountryFlagBadge(n.countryCode, widthDp = 20.dp, heightDp = 14.dp)
                             Column {
-                                BasicText(n.city, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium, fontSize = 12.sp, color = LiquidPalette.TextPrimary))
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    BasicText(n.city, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium, fontSize = 12.sp, color = LiquidPalette.TextPrimary))
+                                    if (n.skipCertVerify || n.insecure) {
+                                        MiniTag("TLS !", LiquidPalette.AccentWarn, bgAlpha = 0.18f)
+                                    }
+                                }
                                 val nAccent = n.obfsKind.equals("webrtc", ignoreCase = true) || n.protocolKind == "vkturn"
                                 BasicText(
                                     n.protocolLabel,

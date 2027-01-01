@@ -6,6 +6,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -24,10 +25,13 @@ import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import app.astat.liquid.core.CitrusCoreEngine
+import app.astat.liquid.core.NativeWinBridge
 import app.astat.liquid.core.WindowsSystemBridge
 import app.astat.liquid.engine.ShaderLibrary
+import app.astat.liquid.model.GraphicsMode
 import app.astat.liquid.model.VpnStatus
 import app.astat.liquid.ui.LiquidVpnScreen
+import app.astat.liquid.ui.StartupSplash
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,13 +52,13 @@ import java.awt.event.WindowFocusListener
 import java.awt.image.BufferedImage
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
-import java.nio.file.Files
 import java.nio.file.StandardOpenOption
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.imageio.ImageIO
 import javax.swing.SwingUtilities
+import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 
 private fun loadAppIconBuffered(): BufferedImage? = try {
@@ -132,27 +136,77 @@ fun main(args: Array<String>) {
         it.equals("--minimized", ignoreCase = true) || it.equals("--autostart", ignoreCase = true)
     }
 
+    System.setProperty("sun.java2d.d3d", "false")
+    System.setProperty("sun.java2d.noddraw", "true")
+    System.setProperty("skiko.rendering.windows.direct3DSynchronousLiveResize", "true")
+    System.setProperty("skiko.vsync.enabled", "true")
+
+    // Load verified core/astat_win.dll early so splash & window frame get rounded corners + GPU hint
+    val nativeLoaded = NativeWinBridge.ensureLoaded()
+    val weakGpuDetected = if (nativeLoaded) NativeWinBridge.isWeakGpuDetected() else false
+    if (nativeLoaded) {
+        val adapter = NativeWinBridge.gpuAdapterName() ?: "unknown"
+        println("[ASTAT ${CitrusCoreEngine.APP_VERSION}][GPU] Adapter='$adapter' weakHint=$weakGpuDetected")
+    }
+
+    // Show instant (<200ms) pure Java2D rounded obsidian StartupSplash ONLY on normal launch
+    val splash = if (!startMinimized) StartupSplash("Проверка окружения…").also { it.show() } else null
+
     val engine = CitrusCoreEngine().apply {
         setWindowMinimized(startMinimized)
     }
 
     val shaderState = MutableStateFlow<ShaderLibrary?>(null)
+    val shaderCompilingState = MutableStateFlow(false)
+    val shaderAutoLiteState = MutableStateFlow(weakGpuDetected)
     val shaderWarmupStarted = AtomicBoolean(false)
     val appClosing = AtomicBoolean(false)
-    fun ensureShaderWarmup() {
+    val splashDismissed = AtomicBoolean(false)
+
+    fun dismissSplashOnce() {
+        if (splashDismissed.compareAndSet(false, true)) {
+            engine.setBootStage("Готово")
+            splash?.dismiss()
+        }
+    }
+
+    fun ensureShaderWarmup(forceOptical: Boolean = false) {
         if (appClosing.get()) return
+        if (!forceOptical && engine.state.value.graphicsMode == GraphicsMode.Lite) return
+        if (!forceOptical && engine.state.value.graphicsMode == GraphicsMode.Auto && weakGpuDetected) {
+            println("[ASTAT ${CitrusCoreEngine.APP_VERSION}][Shaders] Auto -> Lite (weak/software GPU detected)")
+            shaderAutoLiteState.value = true
+            return
+        }
         if (!shaderWarmupStarted.compareAndSet(false, true)) return
+        shaderCompilingState.value = true
         Thread({
             val t0 = System.nanoTime()
             val compiled = runCatching { ShaderLibrary.load() }
-                .onFailure { err -> println("[ASTAT ${CitrusCoreEngine.APP_VERSION}][Shaders] Failed to compile: ${err.message}") }
+                .onFailure { err ->
+                    println("[ASTAT ${CitrusCoreEngine.APP_VERSION}][Shaders] Failed to compile: ${err.message}")
+                    if (engine.state.value.graphicsMode == GraphicsMode.Auto) {
+                        shaderAutoLiteState.value = true
+                    }
+                }
                 .getOrNull()
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            shaderCompilingState.value = false
             if (compiled != null) {
-                // WIN-L5: release native Skia RuntimeEffect handles if app closed during warmup
                 if (appClosing.get()) {
                     compiled.close()
                 } else {
-                    println("[ASTAT ${CitrusCoreEngine.APP_VERSION}][Shaders] Warmup completed in ${(System.nanoTime() - t0) / 1_000_000L}ms")
+                    println("[ASTAT ${CitrusCoreEngine.APP_VERSION}][Shaders] Warmup completed in ${elapsedMs}ms")
+                    val mode = engine.state.value.graphicsMode
+                    if (mode == GraphicsMode.Auto && NativeWinBridge.shouldAutoSwitchToLite(
+                            compileMs = elapsedMs,
+                            compileFailed = false,
+                            weakGpu = weakGpuDetected,
+                        )
+                    ) {
+                        println("[ASTAT ${CitrusCoreEngine.APP_VERSION}][Shaders] Auto -> Lite (compile took ${elapsedMs}ms > ${NativeWinBridge.AUTO_LITE_COMPILE_THRESHOLD_MS}ms)")
+                        shaderAutoLiteState.value = true
+                    }
                     shaderState.value = compiled
                     if (appClosing.get()) {
                         val prev = shaderState.value
@@ -167,14 +221,10 @@ fun main(args: Array<String>) {
             start()
         }
     }
-    if (!startMinimized) {
+
+    if (!startMinimized && !weakGpuDetected) {
         ensureShaderWarmup()
     }
-
-    System.setProperty("sun.java2d.d3d", "false")
-    System.setProperty("sun.java2d.noddraw", "true")
-    System.setProperty("skiko.rendering.windows.direct3DSynchronousLiveResize", "true")
-    System.setProperty("skiko.vsync.enabled", "true")
 
     val frameCounter = AtomicInteger(0)
     val lastResizeNanos = AtomicLong(0L)
@@ -190,6 +240,14 @@ fun main(args: Array<String>) {
         var windowEverShown by remember { mutableStateOf(!startMinimized) }
         var isWindowVisible by remember { mutableStateOf(!startMinimized) }
         val shaders by shaderState.collectAsState()
+        val shadersCompiling by shaderCompilingState.collectAsState()
+        val autoLiteFallback by shaderAutoLiteState.collectAsState()
+        val effectiveLiteMode = when (vpnState.graphicsMode) {
+            GraphicsMode.Lite -> true
+            GraphicsMode.Optical -> false
+            GraphicsMode.Auto -> autoLiteFallback
+        }
+        var wakeEpoch by remember { mutableIntStateOf(0) }
         var appIconBuffered by remember { mutableStateOf<BufferedImage?>(null) }
         val appIconPainter = remember(appIconBuffered) {
             appIconBuffered?.let { BitmapPainter(it.toComposeImageBitmap()) }
@@ -202,10 +260,15 @@ fun main(args: Array<String>) {
         var awtWindowRef by remember { mutableStateOf<java.awt.Window?>(null) }
         val renderApiLabel = remember { System.getProperty("skiko.renderApi") ?: "AUTO" }
 
-        // Ensure shader warmup starts lazily when restoring from headless --minimized autostart.
-        LaunchedEffect(windowEverShown) {
-            if (windowEverShown) {
-                ensureShaderWarmup()
+        // Keep StartupSplash live with real engine bootStage
+        LaunchedEffect(vpnState.bootStage) {
+            splash?.updateStage(vpnState.bootStage)
+        }
+
+        // Start shader warmup when window is shown or user explicitly switches to Optical mode
+        LaunchedEffect(windowEverShown, vpnState.graphicsMode) {
+            if (windowEverShown && vpnState.graphicsMode != GraphicsMode.Lite) {
+                ensureShaderWarmup(forceOptical = vpnState.graphicsMode == GraphicsMode.Optical)
             }
         }
 
@@ -223,11 +286,17 @@ fun main(args: Array<String>) {
                 isWindowVisible = true
                 windowState.isMinimized = false
                 engine.setWindowMinimized(false)
+                lastResizeNanos.set(0L)
+                wakeEpoch++
                 SwingUtilities.invokeLater {
                     awtWindowRef?.let { w ->
                         w.isVisible = true
                         w.toFront()
                         w.requestFocus()
+                        w.invalidate()
+                        w.repaint()
+                        val sc = runCatching { w.graphicsConfiguration?.defaultTransform?.scaleX ?: 1.0 }.getOrDefault(1.0)
+                        NativeWinBridge.applyRoundedFrame(w, (18.0 * sc).roundToInt())
                     }
                 }
             }
@@ -239,6 +308,7 @@ fun main(args: Array<String>) {
         val fullExit = remember {
             {
                 appClosing.set(true)
+                dismissSplashOnce()
                 trayIconRef.value?.let { icon ->
                     runCatching { SystemTray.getSystemTray().remove(icon) }
                     trayIconRef.value = null
@@ -280,7 +350,7 @@ fun main(args: Array<String>) {
                             addActionListener { fullExit() }
                         })
                     }
-                    val icon = TrayIcon(trayImg, "ASTAT ${CitrusCoreEngine.APP_VERSION} — Не подключён", popup).apply {
+                    val icon = TrayIcon(trayImg, "ASTAT ${CitrusCoreEngine.APP_VERSION} — ${vpnState.bootStage}", popup).apply {
                         isImageAutoSize = true
                         addMouseListener(object : MouseAdapter() {
                             override fun mouseClicked(e: MouseEvent) {
@@ -304,6 +374,7 @@ fun main(args: Array<String>) {
             }
             onDispose {
                 appClosing.set(true)
+                dismissSplashOnce()
                 trayIconRef.value?.let { icon ->
                     runCatching { SystemTray.getSystemTray().remove(icon) }
                     trayIconRef.value = null
@@ -315,7 +386,7 @@ fun main(args: Array<String>) {
             }
         }
 
-        // Swap in high-res app icon for tray once async load finishes (WIN-L5: wrap trayIconSize in runCatching)
+        // Swap in high-res app icon for tray once async load finishes
         LaunchedEffect(appIconBuffered, trayInstalled) {
             val img = appIconBuffered ?: return@LaunchedEffect
             val icon = trayIconRef.value ?: return@LaunchedEffect
@@ -325,12 +396,13 @@ fun main(args: Array<String>) {
             SwingUtilities.invokeLater { icon.image = scaled }
         }
 
-        LaunchedEffect(vpnState.status, trayInstalled) {
+        LaunchedEffect(vpnState.status, vpnState.bootStage, trayInstalled) {
             if (!trayInstalled) return@LaunchedEffect
-            val (toggleLabel, tooltip) = when (vpnState.status) {
-                VpnStatus.Connected -> "Отключить" to "ASTAT ${CitrusCoreEngine.APP_VERSION} — Подключён"
-                VpnStatus.Connecting -> "Отменить подключение" to "ASTAT ${CitrusCoreEngine.APP_VERSION} — Подключение…"
-                VpnStatus.Disconnected -> "Подключить" to "ASTAT ${CitrusCoreEngine.APP_VERSION} — Не подключён"
+            val (toggleLabel, tooltip) = when {
+                vpnState.status == VpnStatus.Connected -> "Отключить" to "ASTAT ${CitrusCoreEngine.APP_VERSION} — Подключён"
+                vpnState.status == VpnStatus.Connecting -> "Отменить подключение" to "ASTAT ${CitrusCoreEngine.APP_VERSION} — Подключение…"
+                vpnState.bootStage != "Готово" && startMinimized -> "Подключить" to "ASTAT ${CitrusCoreEngine.APP_VERSION} — ${vpnState.bootStage}"
+                else -> "Подключить" to "ASTAT ${CitrusCoreEngine.APP_VERSION} — Не подключён"
             }
             SwingUtilities.invokeLater {
                 trayToggleItem.label = toggleLabel
@@ -352,7 +424,7 @@ fun main(args: Array<String>) {
                 val rt = Runtime.getRuntime()
                 val usedHeapMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
                 ramMb = usedHeapMb
-                println("[ASTAT ${CitrusCoreEngine.APP_VERSION}][Perf] FPS=%.1f HeapUsed=%dMB HeapTotal=%dMB".format(measuredFps, usedHeapMb, rt.totalMemory() / (1024 * 1024)))
+                println("[ASTAT ${CitrusCoreEngine.APP_VERSION}][Perf] FPS=%.1f HeapUsed=%dMB HeapTotal=%dMB Lite=%b".format(measuredFps, usedHeapMb, rt.totalMemory() / (1024 * 1024), effectiveLiteMode))
                 System.out.flush()
             }
         }
@@ -380,6 +452,10 @@ fun main(args: Array<String>) {
                     awtWindowRef = window
                     window.minimumSize = Dimension(980, 640)
                     window.background = Color(6, 10, 19)
+                    SwingUtilities.invokeLater {
+                        val sc = runCatching { window.graphicsConfiguration?.defaultTransform?.scaleX ?: 1.0 }.getOrDefault(1.0)
+                        NativeWinBridge.applyRoundedFrame(window, (18.0 * sc).roundToInt())
+                    }
                     appIconBuffered?.let { img ->
                         val icons = withContext(Dispatchers.Default) { buildScaledIcons(img) }
                         window.iconImages = icons
@@ -390,6 +466,8 @@ fun main(args: Array<String>) {
                     val focusListener = object : WindowFocusListener {
                         override fun windowGainedFocus(e: WindowEvent?) {
                             isFocused = true
+                            lastResizeNanos.set(0L)
+                            wakeEpoch++
                         }
                         override fun windowLostFocus(e: WindowEvent?) {
                             isFocused = false
@@ -398,6 +476,8 @@ fun main(args: Array<String>) {
                     val resizeListener = object : ComponentAdapter() {
                         override fun componentResized(e: ComponentEvent?) {
                             lastResizeNanos.set(System.nanoTime())
+                            val sc = runCatching { window.graphicsConfiguration?.defaultTransform?.scaleX ?: 1.0 }.getOrDefault(1.0)
+                            NativeWinBridge.applyRoundedFrame(window, (18.0 * sc).roundToInt())
                         }
                     }
                     window.addWindowFocusListener(focusListener)
@@ -411,6 +491,9 @@ fun main(args: Array<String>) {
                 LiquidVpnScreen(
                     engine = engine,
                     shaders = shaders,
+                    shadersCompiling = shadersCompiling,
+                    effectiveLiteMode = effectiveLiteMode,
+                    wakeEpoch = wakeEpoch,
                     showDiagnostics = showDiagnostics,
                     isMinimized = windowState.isMinimized || !isWindowVisible,
                     isFocused = isFocused && isWindowVisible,
@@ -418,8 +501,23 @@ fun main(args: Array<String>) {
                     fpsValue = fpsValue,
                     ramMb = ramMb,
                     lastResizeNanos = lastResizeNanos,
-                    onMinimize = { windowState.isMinimized = true },
+                    onMinimize = {
+                        val w = awtWindowRef
+                        if (w == null || !NativeWinBridge.minimizeWindowAnimated(w)) {
+                            windowState.isMinimized = true
+                        }
+                    },
                     onClose = hideToTrayOrExit,
+                    onForceLiteMode = {
+                        engine.setGraphicsMode(GraphicsMode.Lite)
+                    },
+                    onRenderError = { err ->
+                        println("[ASTAT ${CitrusCoreEngine.APP_VERSION}][Render] Error -> Lite fallback: ${err.message}")
+                        shaderAutoLiteState.value = true
+                    },
+                    onFirstFrameReady = {
+                        dismissSplashOnce()
+                    },
                     draggableChrome = { content ->
                         WindowDraggableArea {
                             content()

@@ -88,6 +88,7 @@ import app.astat.liquid.model.ClientFingerprint
 import app.astat.liquid.model.ConnectionMode
 import app.astat.liquid.model.CustomRule
 import app.astat.liquid.model.DnsPreset
+import app.astat.liquid.model.GraphicsMode
 import app.astat.liquid.model.LogLevel
 import app.astat.liquid.model.NodeSort
 import app.astat.liquid.model.RoutingMode
@@ -894,6 +895,9 @@ fun ServersTabContent(
                         bgAlpha = if (nodeIsAccent) 0.16f else 0.12f,
                     )
                     MiniTag(node.transport, LiquidPalette.TextSecondary)
+                    if (node.skipCertVerify || node.insecure) {
+                        MiniTag("TLS !", LiquidPalette.AccentWarn, bgAlpha = 0.18f)
+                    }
                 }
 
                 Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.08f)))
@@ -908,22 +912,6 @@ fun ServersTabContent(
                 }
                 DetailKV("SNI", node.sni)
                 DetailKV("Задержка", "${node.basePingMs} мс", LiquidPalette.TextPrimary)
-                Column {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        BasicText("Нагрузка", style = TextStyle(fontFamily = LiquidFonts.Sans, fontSize = 11.sp, color = LiquidPalette.TextMuted))
-                        BasicText("${node.loadPercent}%", style = TextStyle(fontFamily = LiquidFonts.Mono, fontSize = 11.sp, color = LiquidPalette.TextSecondary))
-                    }
-                    Spacer(Modifier.height(5.dp))
-                    Box(modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.10f))) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth((node.loadPercent / 100f).coerceIn(0.05f, 1f))
-                                .height(4.dp)
-                                .clip(CircleShape)
-                                .background(pingColor(node.basePingMs).copy(alpha = 0.80f)),
-                        )
-                    }
-                }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1168,6 +1156,9 @@ private fun ServerNodeRow(
                         if (rowIsAccent) Color(0xFF5AE2E2) else LiquidPalette.TextSecondary,
                         bgAlpha = if (rowIsAccent) 0.16f else 0.08f,
                     )
+                    if (node.skipCertVerify || node.insecure) {
+                        MiniTag("TLS !", LiquidPalette.AccentWarn, bgAlpha = 0.18f)
+                    }
                 }
                 BasicText(node.endpoint, maxLines = 1, overflow = TextOverflow.Ellipsis, style = TextStyle(fontFamily = LiquidFonts.Mono, fontSize = 9.5.sp, color = LiquidPalette.TextMuted))
             }
@@ -1426,7 +1417,7 @@ fun SettingsTabContent(
     onSetAdvanced: (Boolean) -> Unit,
     onBackdropPreset: (BackdropPreset) -> Unit,
     onBackdropShape: (BackdropShape) -> Unit,
-    onRgbRibbon: (Float) -> Unit,
+    onGraphicsMode: (GraphicsMode) -> Unit,
     onHueShift: (Float) -> Unit,
     onIntensity: (Float) -> Unit,
     onFluteStrength: (Float) -> Unit,
@@ -1439,6 +1430,7 @@ fun SettingsTabContent(
     onToggleAdblock: () -> Unit,
     onToggleRejectInsecure: () -> Unit,
     onToggleAllowInsecureHttp: () -> Unit,
+    onToggleAutoUpdateSubscriptions: () -> Unit,
     onToggleAutoConnect: () -> Unit,
     onToggleAutoStart: () -> Unit,
     onToggleAutoFastest: () -> Unit,
@@ -1514,10 +1506,11 @@ fun SettingsTabContent(
             } else {
                 SettingSwitchRow("Автоподключение при старте", "Поднимать выбранный узел сразу", vpn.autoConnectOnStart, onToggleAutoConnect)
                 SettingSwitchRow("Запускать с Windows", "Тихий старт в системном трее", vpn.autoStartWindows, onToggleAutoStart)
+                SettingSwitchRow("Автообновление подписок", "Раз в 6 ч (через туннель при подключении)", vpn.autoUpdateSubscriptions, onToggleAutoUpdateSubscriptions)
                 SettingSwitchRow("Автовыбор быстрого узла", "SmartRouter EWMA по задержке", vpn.autoFastestEnabled, onToggleAutoFastest)
                 SettingSwitchRow("Kill Switch", "Блокировать утечки вне VPN", vpn.killSwitchEnabled, onToggleKillSwitch)
                 SettingSwitchRow("AdBlock (MRS)", "Фильтрация рекламы и трекеров", vpn.adblockEnabled, onToggleAdblock)
-                SettingSwitchRow("Отклонять insecure TLS", "Защита от подмены сертификатов", vpn.rejectInsecureTls, onToggleRejectInsecure)
+                SettingSwitchRow("Отклонять insecure TLS", "Принудительно проверять сертификаты", vpn.rejectInsecureTls, onToggleRejectInsecure)
             }
         }
     }
@@ -1578,8 +1571,19 @@ fun SettingsTabContent(
 
                     Spacer(Modifier.height(2.dp))
 
-                    SliderRow("RGB-лента внутри", if (vpn.rgbRibbonStrength < 0.01f) "Выкл" else "${(vpn.rgbRibbonStrength * 100).roundToInt()}%", vpn.rgbRibbonStrength, 0f..1f, onRgbRibbon, accent)
                     SliderRow("Рифление стекла", "${(vpn.fluteStrength * 100).roundToInt()}%", vpn.fluteStrength, 0f..1f, onFluteStrength, accent)
+
+                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        SectionCap("ГРАФИКА")
+                        LiquidSlimSwitch(
+                            options = GraphicsMode.entries.map { it to it.label },
+                            selected = vpn.graphicsMode,
+                            onSelect = onGraphicsMode,
+                            height = 30.dp,
+                            fontSizeSp = 10.6f,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
 
                     Spacer(Modifier.height(2.dp))
                     SectionCap("3D-ФИГУРА ФОНА")
@@ -1609,7 +1613,7 @@ fun SettingsTabContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    BasicText("ASTAT v6.2.4 · core", maxLines = 1, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = LiquidPalette.TextPrimary))
+                    BasicText("ASTAT v6.3.0 · core", maxLines = 1, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = LiquidPalette.TextPrimary))
                     BasicText(
                         vpn.updateStatus,
                         maxLines = 1,
