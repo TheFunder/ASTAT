@@ -21,6 +21,6 @@ Reference-only repos (never modified here):
 | Phase 0 | `rs-scaffold` | Repo init, safe static assets (9 fonts, icons, `asset-sha256.txt`), `Cargo.toml`/`Cargo.lock`, module skeletons, `src/scene.rs` contracts | DONE (`4116d0b`) |
 | Phase 1 | `rs-core` | `model`, `dpapi`, `storage`, `ipc`, `parser`, `config_builder`, `security`, `pulse`, `engine` + 24 byte-compat & fail-closed tests | DONE |
 | Phase 2 | `rs-gpu` | `window`, `renderer`, `text`, `ui_quads`, `shaders/` (WGSL Dual-Kawase + liquid glass + `DxgiFromVisual` DirectComposition + DX12->Vulkan->Lite fallback) + 12 naga/unit tests | DONE |
-| Phase 3 | `rs-ui-shell`, `rs-ui-tabs` | `src/ui/` all 4 screens, `taffy` layout, spring choreography, `RollingMetricText`, smooth Bezier sparkline, `app.rs` winit/tokio loop | IN PROGRESS |
-| Phase 4 | `rs-win-sys` | Tray (`Shell_NotifyIconW`), single-instance wake, native `IFileOpenDialog`/`IFileSaveDialog`, `installer/ASTAT-native-setup.iss` reusing `core/` & `zapret/` | PENDING |
+| Phase 3 | `rs-ui-shell`, `rs-ui-tabs` | `src/ui/` all 4 screens, 47 vector flags, 5 obsidian modals, `taffy` layout, spring choreography, `RollingMetricText`, smooth Bezier sparkline, `app.rs` 175/240 Hz loop | DONE (53 tests) |
+| Phase 4 | `rs-win-sys` | Tray (`Shell_NotifyIconW`), single-instance wake, native `IFileOpenDialog`/`IFileSaveDialog`, `--minimized`, `installer/ASTAT-native-setup.iss` reusing `core/` & `zapret/` | IN PROGRESS |
 | Phase 5 | 4 read-only auditors | `audit-security`, `audit-visual`, `audit-perf`, `audit-stubs` + final release `.exe` & installer + comparison table vs Compose | PENDING |

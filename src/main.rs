@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Entry point for the native Rust ASTAT Windows client.
 
 fn main() {
