@@ -1,5 +1,5 @@
 #define MyAppName "ASTAT"
-#define MyAppVersion "6.3.0"
+#define MyAppVersion "6.3.1"
 #define MyAppPublisher "TheFunder"
 #define MyAppURL "https://github.com/TheFunder/ASTAT"
 #define MyAppExeName "ASTAT.exe"

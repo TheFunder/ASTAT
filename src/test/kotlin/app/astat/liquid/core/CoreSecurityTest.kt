@@ -575,10 +575,10 @@ winws2.exe --lua-init="zero256=string.rep(string.char(0),256)" --wf-tcp-out=443"
 
     @Test
     fun updateVersionCheckRejectsPrereleases() {
-        assertTrue(CitrusCoreEngine.isNewerSemver("v6.3.1", "6.3.0"))
-        assertFalse(CitrusCoreEngine.isNewerSemver("v6.3.0", "6.3.0"))
-        assertFalse(CitrusCoreEngine.isNewerSemver("v6.2.4", "6.3.0"))
-        assertFalse(CitrusCoreEngine.isNewerSemver("v6.4.0-alpha.1", "6.3.0"))
+        assertTrue(CitrusCoreEngine.isNewerSemver("v6.3.2", "6.3.1"))
+        assertFalse(CitrusCoreEngine.isNewerSemver("v6.3.1", "6.3.1"))
+        assertFalse(CitrusCoreEngine.isNewerSemver("v6.3.0", "6.3.1"))
+        assertFalse(CitrusCoreEngine.isNewerSemver("v6.4.0-alpha.1", "6.3.1"))
     }
 
     // -------------------------------------------------------------------------

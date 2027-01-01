@@ -242,10 +242,11 @@ fun main(args: Array<String>) {
         val shaders by shaderState.collectAsState()
         val shadersCompiling by shaderCompilingState.collectAsState()
         val autoLiteFallback by shaderAutoLiteState.collectAsState()
+        var renderFailedFallbackToLite by remember { mutableStateOf(false) }
         val effectiveLiteMode = when (vpnState.graphicsMode) {
             GraphicsMode.Lite -> true
-            GraphicsMode.Optical -> false
-            GraphicsMode.Auto -> autoLiteFallback
+            GraphicsMode.Optical -> renderFailedFallbackToLite
+            GraphicsMode.Auto -> autoLiteFallback || renderFailedFallbackToLite
         }
         var wakeEpoch by remember { mutableIntStateOf(0) }
         var appIconBuffered by remember { mutableStateOf<BufferedImage?>(null) }
@@ -493,6 +494,7 @@ fun main(args: Array<String>) {
                     shaders = shaders,
                     shadersCompiling = shadersCompiling,
                     effectiveLiteMode = effectiveLiteMode,
+                    appIconPainter = appIconPainter,
                     wakeEpoch = wakeEpoch,
                     showDiagnostics = showDiagnostics,
                     isMinimized = windowState.isMinimized || !isWindowVisible,
@@ -511,9 +513,19 @@ fun main(args: Array<String>) {
                     onForceLiteMode = {
                         engine.setGraphicsMode(GraphicsMode.Lite)
                     },
+                    onSelectGraphicsMode = { mode ->
+                        if (mode == GraphicsMode.Optical) {
+                            renderFailedFallbackToLite = false
+                        }
+                        engine.setGraphicsMode(mode)
+                    },
                     onRenderError = { err ->
                         println("[ASTAT ${CitrusCoreEngine.APP_VERSION}][Render] Error -> Lite fallback: ${err.message}")
-                        shaderAutoLiteState.value = true
+                        if (!renderFailedFallbackToLite) {
+                            renderFailedFallbackToLite = true
+                            shaderAutoLiteState.value = true
+                            engine.updateUi { it.copy(statusNotice = "Сбой рендера GPU — включён лёгкий режим") }
+                        }
                     },
                     onFirstFrameReady = {
                         dismissSplashOnce()

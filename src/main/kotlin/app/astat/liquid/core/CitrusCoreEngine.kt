@@ -86,7 +86,7 @@ import kotlin.math.max
  */
 class CitrusCoreEngine : Closeable {
     companion object {
-        const val APP_VERSION = "6.3.0"
+        const val APP_VERSION = "6.3.1"
         // Pinned Ed25519 public key (Base64 raw 32 bytes) for signed manifest.json verification.
         internal const val PINNED_RELEASE_PUBKEY_BASE64 = "dfu9xgZXumuuJe9m1Il3knt1pLXkJIEaNkqL6OqjWRo="
         private const val AUTO_UPDATE_CHECK_INTERVAL_MS = 30L * 60L * 1000L

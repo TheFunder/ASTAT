@@ -11,7 +11,7 @@ plugins {
 }
 
 group = "app.astat.liquid"
-version = "6.3.0"
+version = "6.3.1"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_17
@@ -188,9 +188,9 @@ compose.desktop {
             targetFormats(TargetFormat.Exe, TargetFormat.Msi)
             modules("java.net.http", "jdk.crypto.ec", "java.logging")
             packageName = "ASTAT"
-            packageVersion = "6.3.0"
+            packageVersion = "6.3.1"
             vendor = "TheFunder"
-            description = "ASTAT v6.3.0 — Liquid Glass Optical VPN Client"
+            description = "ASTAT v6.3.1 — Liquid Glass Optical VPN Client"
             windows {
                 upgradeUuid = "8D6B4A31-9C2F-4E7A-A142-F921A0E4C102"
                 iconFile.set(project.file("assets/app_icon.ico"))

@@ -408,7 +408,7 @@ data class VpnUiState(
     val isElevated: Boolean = false,
     val coreAvailable: Boolean = false,
     val updateChecking: Boolean = false,
-    val updateStatus: String = "v6.3.0",
+    val updateStatus: String = "v6.3.1",
     val latestReleaseUrl: String? = null,
     val updateAvailableTag: String? = null,
 ) {

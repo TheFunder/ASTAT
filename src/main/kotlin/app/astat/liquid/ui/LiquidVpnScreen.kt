@@ -18,6 +18,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -67,10 +68,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -118,6 +121,7 @@ fun LiquidVpnScreen(
     shaders: ShaderLibrary?,
     shadersCompiling: Boolean,
     effectiveLiteMode: Boolean,
+    appIconPainter: Painter? = null,
     wakeEpoch: Int,
     showDiagnostics: Boolean,
     isMinimized: Boolean,
@@ -129,6 +133,7 @@ fun LiquidVpnScreen(
     onMinimize: () -> Unit,
     onClose: () -> Unit,
     onForceLiteMode: () -> Unit,
+    onSelectGraphicsMode: ((GraphicsMode) -> Unit)? = null,
     onRenderError: (Throwable) -> Unit,
     onFirstFrameReady: () -> Unit,
     draggableChrome: @Composable (content: @Composable () -> Unit) -> Unit,
@@ -712,21 +717,30 @@ fun LiquidVpnScreen(
             Box(modifier = Modifier.height(70.dp).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(36.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(Color.White.copy(alpha = 0.08f))
-                        .border(0.75.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(10.dp)),
+                        .background(Color(0xFF0D1117))
+                        .border(0.75.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(10.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    BasicText(
-                        "a",
-                        style = TextStyle(
-                            fontFamily = LiquidFonts.Brand,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.5.sp,
-                            color = LiquidPalette.TextPrimary,
-                        ),
-                    )
+                    if (appIconPainter != null) {
+                        Image(
+                            painter = appIconPainter,
+                            contentDescription = "ASTAT",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(10.dp)),
+                        )
+                    } else {
+                        BasicText(
+                            "a",
+                            style = TextStyle(
+                                fontFamily = LiquidFonts.Brand,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.5.sp,
+                                color = LiquidPalette.TextPrimary,
+                            ),
+                        )
+                    }
                 }
             }
 
@@ -914,7 +928,7 @@ fun LiquidVpnScreen(
                 onSetAdvanced = { v -> engine.updateUi { it.copy(advancedSettings = v) } },
                 onBackdropPreset = { p -> engine.setBackdropAndSave { it.copy(backdropPreset = p, backdropHueShiftDeg = 0f) } },
                 onBackdropShape = { sh -> engine.setBackdropAndSave { it.copy(backdropShape = sh) } },
-                onGraphicsMode = { gm -> engine.setGraphicsMode(gm) },
+                onGraphicsMode = { gm -> onSelectGraphicsMode?.invoke(gm) ?: engine.setGraphicsMode(gm) },
                 onHueShift = { h -> engine.setBackdropAndSave { it.copy(backdropHueShiftDeg = h) } },
                 onIntensity = { k -> engine.setBackdropAndSave { it.copy(backdropIntensity = k) } },
                 onFluteStrength = { f -> engine.setBackdropAndSave { it.copy(fluteStrength = f) } },
@@ -1098,7 +1112,7 @@ private fun HomeTabContent(
                 Row(verticalAlignment = Alignment.Bottom) {
                     RollingMetricText(
                         numericValue = vpn.currentPingMs.toFloat(),
-                        displayText = "${vpn.currentPingMs}",
+                        displayText = if (vpn.currentPingMs > 0) "${vpn.currentPingMs}" else "—",
                         style = TextStyle(fontFamily = LiquidFonts.Mono, fontWeight = FontWeight.Medium, fontSize = 35.sp, color = LiquidPalette.TextPrimary, letterSpacing = (-1.2).sp, shadow = LiquidPalette.ClearTextShadow),
                     )
                     Spacer(Modifier.width(6.dp))
@@ -1177,7 +1191,10 @@ private fun HomeTabContent(
             )
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            BasicText("${vpn.currentPingMs} мс", style = TextStyle(fontFamily = LiquidFonts.Mono, fontWeight = FontWeight.Medium, fontSize = 11.sp, color = LiquidPalette.TextSecondary))
+            BasicText(
+                if (vpn.currentPingMs > 0) "${vpn.currentPingMs} мс" else "—",
+                style = TextStyle(fontFamily = LiquidFonts.Mono, fontWeight = FontWeight.Medium, fontSize = 11.sp, color = LiquidPalette.TextSecondary),
+            )
             val rot by animateFloatAsState(if (vpn.isNodePickerOpen) 180f else 0f, spring(stiffness = 380f, dampingRatio = 1.0f))
             BasicText("⌄", modifier = Modifier.graphicsLayer { rotationZ = rot }, style = TextStyle(fontFamily = LiquidFonts.Sans, fontSize = 13.sp, color = LiquidPalette.TextSecondary))
         }
@@ -1235,7 +1252,10 @@ private fun HomeTabContent(
                                 )
                             }
                         }
-                        BasicText("${n.basePingMs} мс", style = TextStyle(fontFamily = LiquidFonts.Mono, fontWeight = FontWeight.Medium, fontSize = 10.8.sp, color = LiquidPalette.TextSecondary))
+                        BasicText(
+                            if (n.basePingMs > 0) "${n.basePingMs} мс" else "—",
+                            style = TextStyle(fontFamily = LiquidFonts.Mono, fontWeight = FontWeight.Medium, fontSize = 10.8.sp, color = LiquidPalette.TextSecondary),
+                        )
                     }
                 }
             }

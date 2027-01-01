@@ -8,7 +8,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Verified JNI bridge to `core/astat_win.dll`:
- * - Custom rounded undecorated window corners (`CreateRoundRectRgn` + `SetWindowRgn`)
+ * - Frameless Win11 hardware anti-aliased rounded corners (`DWMWCP_ROUND`), `DWMWA_COLOR_NONE`,
+ *   and `WM_NCCALCSIZE` / `WM_NCHITTEST` HWND subclassing (zero jagged GDI `SetWindowRgn` mask)
  * - Native Windows minimize/restore animation & Alt+Space (`WS_MINIMIZEBOX | WS_SYSMENU`, `ShowWindow(SW_MINIMIZE)`)
  * - In-process `InternetSetOptionW` WinINET proxy refresh (zero child process / zero PowerShell)
  * - Display adapter hint to flag genuinely weak/software GPUs for `GraphicsMode.Auto` -> `Lite`

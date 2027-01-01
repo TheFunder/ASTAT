@@ -911,7 +911,7 @@ fun ServersTabContent(
                     DetailKV("Backup-порты", node.backupPorts)
                 }
                 DetailKV("SNI", node.sni)
-                DetailKV("Задержка", "${node.basePingMs} мс", LiquidPalette.TextPrimary)
+                DetailKV("Задержка", if (node.basePingMs > 0) "${node.basePingMs} мс" else "—", LiquidPalette.TextPrimary)
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1167,7 +1167,10 @@ private fun ServerNodeRow(
             if (live) {
                 Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(LiquidPalette.AccentConnected.copy(alpha = 0.85f)))
             }
-            BasicText("${node.basePingMs} мс", style = TextStyle(fontFamily = LiquidFonts.Mono, fontWeight = FontWeight.Medium, fontSize = 11.5.sp, color = LiquidPalette.TextSecondary))
+            BasicText(
+                if (node.basePingMs > 0) "${node.basePingMs} мс" else "—",
+                style = TextStyle(fontFamily = LiquidFonts.Mono, fontWeight = FontWeight.Medium, fontSize = 11.5.sp, color = LiquidPalette.TextSecondary),
+            )
             ZeroRippleBox(onClick = onToggleFavorite, modifier = Modifier.size(22.dp)) {
                 BasicText(if (favorite) "★" else "☆", style = TextStyle(fontSize = 13.sp, color = if (favorite) LiquidPalette.TextPrimary else LiquidPalette.TextMuted))
             }
@@ -1613,7 +1616,7 @@ fun SettingsTabContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    BasicText("ASTAT v6.3.0 · core", maxLines = 1, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = LiquidPalette.TextPrimary))
+                    BasicText("ASTAT v6.3.1 · core", maxLines = 1, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = LiquidPalette.TextPrimary))
                     BasicText(
                         vpn.updateStatus,
                         maxLines = 1,

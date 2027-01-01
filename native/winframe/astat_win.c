@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <windowsx.h>
 #include <dwmapi.h>
 #include <wininet.h>
 #include <jawt.h>
@@ -20,11 +21,123 @@
 #ifndef DWMWCP_DONOTROUND
 #define DWMWCP_DONOTROUND 1
 #endif
+#ifndef DWMWCP_ROUND
+#define DWMWCP_ROUND 2
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWA_COLOR_NONE
+#define DWMWA_COLOR_NONE 0xFFFFFFFEU
+#endif
+#ifndef DWMWA_CAPTION_COLOR
+#define DWMWA_CAPTION_COLOR 35
+#endif
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
 
-static int g_last_w = -1;
-static int g_last_h = -1;
-static int g_last_r = -1;
-static HWND g_last_hwnd = NULL;
+typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+typedef int (WINAPI *PFN_GetSystemMetricsForDpi)(int, UINT);
+
+static HWND g_subclassed_hwnd = NULL;
+static WNDPROC g_orig_wndproc = NULL;
+static int g_last_corner_mode = -1;
+static PFN_GetDpiForWindow g_get_dpi_for_window = NULL;
+static PFN_GetSystemMetricsForDpi g_get_system_metrics_for_dpi = NULL;
+static int g_dpi_apis_resolved = 0;
+
+static void resolve_dpi_apis(void) {
+    if (g_dpi_apis_resolved) return;
+    g_dpi_apis_resolved = 1;
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        g_get_dpi_for_window = (PFN_GetDpiForWindow)(void *)GetProcAddress(user32, "GetDpiForWindow");
+        g_get_system_metrics_for_dpi = (PFN_GetSystemMetricsForDpi)(void *)GetProcAddress(user32, "GetSystemMetricsForDpi");
+    }
+}
+
+static UINT get_window_dpi(HWND hwnd) {
+    resolve_dpi_apis();
+    if (g_get_dpi_for_window) {
+        UINT dpi = g_get_dpi_for_window(hwnd);
+        if (dpi >= 72) return dpi;
+    }
+    return 96;
+}
+
+static int get_metric_dpi(int idx, UINT dpi) {
+    resolve_dpi_apis();
+    if (g_get_system_metrics_for_dpi) {
+        return g_get_system_metrics_for_dpi(idx, dpi);
+    }
+    return GetSystemMetrics(idx);
+}
+
+static LRESULT CALLBACK astat_frameless_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    WNDPROC orig = g_orig_wndproc;
+
+    if (msg == WM_NCDESTROY) {
+        if (hwnd == g_subclassed_hwnd) {
+            g_subclassed_hwnd = NULL;
+            g_orig_wndproc = NULL;
+            g_last_corner_mode = -1;
+            if (orig) {
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
+                return CallWindowProcW(orig, hwnd, msg, wParam, lParam);
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    if (msg == WM_NCCALCSIZE && wParam == TRUE) {
+        NCCALCSIZE_PARAMS *ncp = (NCCALCSIZE_PARAMS *)lParam;
+        if (ncp && IsZoomed(hwnd)) {
+            UINT dpi = get_window_dpi(hwnd);
+            int pad = get_metric_dpi(SM_CXPADDEDBORDER, dpi);
+            int fx = get_metric_dpi(SM_CXSIZEFRAME, dpi) + pad;
+            int fy = get_metric_dpi(SM_CYSIZEFRAME, dpi) + pad;
+            ncp->rgrc[0].left += fx;
+            ncp->rgrc[0].right -= fx;
+            ncp->rgrc[0].top += fy;
+            ncp->rgrc[0].bottom -= fy;
+        }
+        /* Removing non-client chrome eliminates the pale top frame & border on Win10/11
+           while preserving WS_THICKFRAME | WS_MINIMIZEBOX | WS_SYSMENU animations. */
+        return 0;
+    }
+
+    if (msg == WM_NCHITTEST) {
+        LRESULT base = orig ? CallWindowProcW(orig, hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+        if (base == HTCLIENT && !IsZoomed(hwnd)) {
+            RECT rc;
+            if (GetWindowRect(hwnd, &rc)) {
+                int x = GET_X_LPARAM(lParam);
+                int y = GET_Y_LPARAM(lParam);
+                UINT dpi = get_window_dpi(hwnd);
+                int b = (int)((6 * dpi + 48) / 96);
+                if (b < 5) b = 5;
+
+                int onLeft = (x >= rc.left && x < rc.left + b);
+                int onRight = (x <= rc.right && x > rc.right - b);
+                int onTop = (y >= rc.top && y < rc.top + b);
+                int onBottom = (y <= rc.bottom && y > rc.bottom - b);
+
+                if (onTop && onLeft) return HTTOPLEFT;
+                if (onTop && onRight) return HTTOPRIGHT;
+                if (onBottom && onLeft) return HTBOTTOMLEFT;
+                if (onBottom && onRight) return HTBOTTOMRIGHT;
+                if (onLeft) return HTLEFT;
+                if (onRight) return HTRIGHT;
+                if (onTop) return HTTOP;
+                if (onBottom) return HTBOTTOM;
+            }
+        }
+        return base;
+    }
+
+    return orig ? CallWindowProcW(orig, hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+}
 
 static HWND get_hwnd_from_window(JNIEnv *env, jobject window) {
     if (!env || !window) return NULL;
@@ -56,10 +169,60 @@ static HWND get_hwnd_from_window(JNIEnv *env, jobject window) {
 static jboolean apply_rounded_frame(HWND hwnd, jint radiusPx) {
     if (!hwnd || !IsWindow(hwnd)) return JNI_FALSE;
 
+    /* Always clear any legacy 1-bit GDI SetWindowRgn mask (never use CreateRoundRectRgn). */
+    SetWindowRgn(hwnd, NULL, TRUE);
+
+    int frameDirty = 0;
+
+    if (hwnd != g_subclassed_hwnd) {
+        if (g_subclassed_hwnd && IsWindow(g_subclassed_hwnd) && g_orig_wndproc) {
+            SetWindowLongPtrW(g_subclassed_hwnd, GWLP_WNDPROC, (LONG_PTR)g_orig_wndproc);
+        }
+        WNDPROC prev = (WNDPROC)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)astat_frameless_wndproc);
+        if (prev && prev != astat_frameless_wndproc) {
+            g_orig_wndproc = prev;
+            g_subclassed_hwnd = hwnd;
+            g_last_corner_mode = -1;
+            frameDirty = 1;
+        }
+    }
+
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     LONG_PTR want = style | WS_MINIMIZEBOX | WS_SYSMENU | WS_THICKFRAME;
     if (want != style) {
         SetWindowLongPtrW(hwnd, GWL_STYLE, want);
+        frameDirty = 1;
+    }
+
+    int wantRounded = (radiusPx > 0) ? 1 : 0;
+    if (wantRounded != g_last_corner_mode || frameDirty) {
+        int policy = DWMNCRP_ENABLED;
+        (void)DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy, sizeof(policy));
+
+        int darkMode = 1;
+        (void)DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkMode, sizeof(darkMode));
+
+        /* Hardware anti-aliased rounded corners on Windows 11 (silently ignored on Windows 10). */
+        int cornerPref = wantRounded ? DWMWCP_ROUND : DWMWCP_DONOTROUND;
+        (void)DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
+
+        /* Eliminate pale 1px DWM border on Windows 11. */
+        DWORD borderNone = DWMWA_COLOR_NONE;
+        (void)DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &borderNone, sizeof(borderNone));
+
+        /* Deep obsidian caption fallback (#060A13 in BGR). */
+        COLORREF captionDark = RGB(6, 10, 19);
+        (void)DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &captionDark, sizeof(captionDark));
+
+        /* Subtle 1px bottom extension yields crisp native DWM drop shadow with zero bright top band. */
+        MARGINS margins = { 0, 0, 0, 1 };
+        (void)DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+        g_last_corner_mode = wantRounded;
+        frameDirty = 1;
+    }
+
+    if (frameDirty) {
         SetWindowPos(
             hwnd,
             NULL,
@@ -68,43 +231,6 @@ static jboolean apply_rounded_frame(HWND hwnd, jint radiusPx) {
         );
     }
 
-    int policy = DWMNCRP_ENABLED;
-    (void)DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy, sizeof(policy));
-
-    RECT rc;
-    if (!GetWindowRect(hwnd, &rc)) return JNI_FALSE;
-    int w = rc.right - rc.left;
-    int h = rc.bottom - rc.top;
-    if (w <= 4 || h <= 4) return JNI_FALSE;
-
-    int r = (int)radiusPx;
-    if (r < 0) r = 0;
-    if (r > w / 2) r = w / 2;
-    if (r > h / 2) r = h / 2;
-
-    if (hwnd != g_last_hwnd || w != g_last_w || h != g_last_h || r != g_last_r) {
-        if (r > 0) {
-            int cornerPref = DWMWCP_DONOTROUND;
-            (void)DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
-            HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2);
-            if (rgn) {
-                if (!SetWindowRgn(hwnd, rgn, TRUE)) {
-                    DeleteObject(rgn);
-                } else {
-                    g_last_hwnd = hwnd;
-                    g_last_w = w;
-                    g_last_h = h;
-                    g_last_r = r;
-                }
-            }
-        } else {
-            SetWindowRgn(hwnd, NULL, TRUE);
-            g_last_hwnd = hwnd;
-            g_last_w = w;
-            g_last_h = h;
-            g_last_r = 0;
-        }
-    }
     return JNI_TRUE;
 }
 
