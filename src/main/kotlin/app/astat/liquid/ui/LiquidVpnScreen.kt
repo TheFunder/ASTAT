@@ -83,18 +83,24 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.astat.liquid.core.CitrusCoreEngine
+import app.astat.liquid.core.PulseEngine
+import app.astat.liquid.core.QrHelper
 import app.astat.liquid.engine.GlassFrame
 import app.astat.liquid.engine.GlassRect
 import app.astat.liquid.engine.LiquidGlassRenderer
 import app.astat.liquid.engine.ShaderLibrary
 import app.astat.liquid.engine.evaluateShapeTransition
 import app.astat.liquid.model.AstatTab
+import app.astat.liquid.model.AutoGoal
 import app.astat.liquid.model.BackdropShape
 import app.astat.liquid.model.ConnectionMode
 import app.astat.liquid.model.CustomRule
 import app.astat.liquid.model.EngineLogLine
 import app.astat.liquid.model.GraphicsMode
+import app.astat.liquid.model.LogFilter
 import app.astat.liquid.model.LogLevel
+import app.astat.liquid.model.NodeHealth
+import app.astat.liquid.model.NodeHealthFilter
 import app.astat.liquid.model.RoutingMode
 import app.astat.liquid.model.RuleAction
 import app.astat.liquid.model.RuleKind
@@ -181,6 +187,11 @@ fun LiquidVpnScreen(
         if (!vpn.diagCopied) return@LaunchedEffect
         delay(1800L)
         engine.updateUi { it.copy(diagCopied = false) }
+    }
+    LaunchedEffect(vpn.logsCopied) {
+        if (!vpn.logsCopied) return@LaunchedEffect
+        delay(1800L)
+        engine.updateUi { it.copy(logsCopied = false) }
     }
 
     // Calm damped spring physics (zero rubbery overshoot!)
@@ -284,6 +295,7 @@ fun LiquidVpnScreen(
         var lastNanos = 0L
         while (true) {
             val nowWall = System.nanoTime()
+            val resizeAge = nowWall - lastResizeNanos.get()
             val activelyAnimating =
                 orbHovered ||
                 orbPressed ||
@@ -292,6 +304,7 @@ fun LiquidVpnScreen(
                 showConnectedGreen ||
                 shapeAnimProgress.isRunning ||
                 cardTransition.isRunning ||
+                (resizeAge in 0L..250_000_000L) ||
                 (nowWall - lastInteractionNanos.get()) < 1_500_000_000L
             when {
                 !isFocused -> delay(60L)
@@ -301,7 +314,7 @@ fun LiquidVpnScreen(
             withFrameNanos { now ->
                 val dt = if (lastNanos == 0L) 1f / 60f else ((now - lastNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
                 lastNanos = now
-                val resizingNow = (System.nanoTime() - lastResizeNanos.get()) < 140_000_000L
+                val resizingNow = (System.nanoTime() - lastResizeNanos.get()) < 120_000_000L
                 if (!resizingNow) {
                     lastDt = dt
                     timeSec += dt
@@ -335,7 +348,7 @@ fun LiquidVpnScreen(
         val widthPx = with(density) { maxWidth.toPx() }
         val heightPx = with(density) { maxHeight.toPx() }
         val scale = density.density.coerceAtLeast(1f)
-        val isResizingFast = (System.nanoTime() - lastResizeNanos.get()) < 150_000_000L
+        val isResizingFast = (System.nanoTime() - lastResizeNanos.get()) < 120_000_000L
 
         if (!initialized && widthPx > 10f && heightPx > 10f) {
             pointerSpring.snapTo(widthPx * 0.62f, heightPx * 0.36f)
@@ -508,9 +521,9 @@ fun LiquidVpnScreen(
             val pillH = snap(40f * scale)
             nodePillRect = GlassRect(hc0.left + padX + pillW * 0.5f, pillY, pillW * 0.5f, pillH * 0.5f, pillH * 0.5f)
 
-            val drawerFullH = snap(238f * scale)
+            val drawerFullH = snap(252f * scale)
             val drawerH = (drawerFullH * openAmt).coerceAtLeast(0f)
-            val drawerW = snap(292f * scale)
+            val drawerW = snap((332f * scale).coerceAtMost((hc0.width - padX * 2f).coerceAtLeast(240f * scale)))
             drawerRect = GlassRect(
                 cx = nodePillRect.left + drawerW * 0.5f,
                 cy = nodePillRect.top - snap(10f * scale) * openAmt - drawerH * 0.5f,
@@ -581,54 +594,142 @@ fun LiquidVpnScreen(
                     onRenderError(err)
                 }
             } else {
-                // Sleek obsidian / Lite mode surface matching exact bento geometry
+                // Rich zero-shader obsidian aurora / Lite mode surface (fast on weak GPUs, never flat!)
                 val baseCol = Color(0xFF000000.toInt() or vpn.backdropPreset.baseHex)
                 val primaryCol = Color(0xFF000000.toInt() or vpn.backdropPreset.primaryHex)
-                val cardFill = Color(0xFF0E1420).copy(alpha = 0.74f)
-                val cardBorder = Color.White.copy(alpha = 0.09f)
+                val secondaryCol = Color(0xFF000000.toInt() or vpn.backdropPreset.secondaryHex)
+                val highlightCol = Color(0xFF000000.toInt() or vpn.backdropPreset.highlightHex)
+                val moodAccent = when (vpn.status) {
+                    VpnStatus.Connected -> LiquidPalette.AccentConnected
+                    VpnStatus.Connecting -> LiquidPalette.AccentConnecting
+                    VpnStatus.Disconnected -> primaryCol
+                }
                 val borderStroke = Stroke(width = (1f * scale).coerceAtLeast(1f))
+                val innerStroke = Stroke(width = (0.75f * scale).coerceAtLeast(0.75f))
 
-                drawRect(baseCol)
+                // Deep multi-layered obsidian aurora backdrop
+                drawRect(
+                    brush = Brush.linearGradient(
+                        colors = listOf(
+                            Color(0xFF05080E),
+                            baseCol,
+                            Color(0xFF070C16),
+                        ),
+                        start = Offset.Zero,
+                        end = Offset(size.width, size.height),
+                    ),
+                )
                 drawRect(
                     brush = Brush.radialGradient(
-                        colors = listOf(primaryCol.copy(alpha = 0.24f), Color.Transparent),
-                        center = Offset(size.width * 0.64f, size.height * 0.42f),
-                        radius = size.maxDimension * 0.58f,
+                        colors = listOf(primaryCol.copy(alpha = 0.40f), primaryCol.copy(alpha = 0.12f), Color.Transparent),
+                        center = Offset(size.width * 0.68f, size.height * 0.34f),
+                        radius = size.maxDimension * 0.56f,
+                    ),
+                )
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(secondaryCol.copy(alpha = 0.30f), Color.Transparent),
+                        center = Offset(size.width * 0.16f, size.height * 0.82f),
+                        radius = size.maxDimension * 0.48f,
+                    ),
+                )
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(moodAccent.copy(alpha = if (vpn.status == VpnStatus.Connected) 0.22f else 0.14f), Color.Transparent),
+                        center = Offset(size.width * 0.84f, size.height * 0.84f),
+                        radius = size.maxDimension * 0.36f,
+                    ),
+                )
+                // Soft ambient highlight streak evoking sculptural depth without shaders
+                drawRect(
+                    brush = Brush.linearGradient(
+                        colors = listOf(Color.Transparent, highlightCol.copy(alpha = 0.08f), Color.Transparent),
+                        start = Offset(size.width * 0.10f, 0f),
+                        end = Offset(size.width * 0.86f, size.height),
                     ),
                 )
 
-                fun drawPlaceholderCard(rect: GlassRect) {
-                    if (rect.width <= 4f || rect.height <= 4f) return
+                fun drawLiteGlassCard(rect: GlassRect, alphaMul: Float = 1f) {
+                    if (rect.width <= 4f || rect.height <= 4f || alphaMul <= 0.01f) return
                     val cr = CornerRadius(rect.radius, rect.radius)
                     val tl = Offset(rect.left, rect.top)
                     val sz = Size(rect.width, rect.height)
-                    drawRoundRect(color = cardFill, topLeft = tl, size = sz, cornerRadius = cr)
-                    drawRoundRect(color = cardBorder, topLeft = tl, size = sz, cornerRadius = cr, style = borderStroke)
+                    // Subtle smoked-glass fill with gentle top catch-light
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                Color(0xFF161F2E).copy(alpha = 0.72f * alphaMul),
+                                Color(0xFF0C121C).copy(alpha = 0.78f * alphaMul),
+                                Color(0xFF0A0F18).copy(alpha = 0.82f * alphaMul),
+                            ),
+                            startY = rect.top,
+                            endY = rect.top + rect.height,
+                        ),
+                        topLeft = tl,
+                        size = sz,
+                        cornerRadius = cr,
+                    )
+                    // Crisp specular hairline border (brighter at top & bottom)
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.19f * alphaMul),
+                                Color.White.copy(alpha = 0.06f * alphaMul),
+                                Color.White.copy(alpha = 0.13f * alphaMul),
+                            ),
+                            startY = rect.top,
+                            endY = rect.top + rect.height,
+                        ),
+                        topLeft = tl,
+                        size = sz,
+                        cornerRadius = cr,
+                        style = borderStroke,
+                    )
                 }
 
-                drawPlaceholderCard(navRailRect)
-                drawPlaceholderCard(card0)
-                drawPlaceholderCard(card1)
-                drawPlaceholderCard(card2)
+                drawLiteGlassCard(navRailRect)
+                drawLiteGlassCard(card0)
+                drawLiteGlassCard(card1)
+                drawLiteGlassCard(card2)
                 if (homeAlpha > 0.02f) {
                     val ha = homeAlpha.coerceIn(0f, 1f)
-                    if (nodePillRect.width > 4f && nodePillRect.height > 4f) {
-                        val cr = CornerRadius(nodePillRect.radius, nodePillRect.radius)
-                        val tl = Offset(nodePillRect.left, nodePillRect.top)
-                        val sz = Size(nodePillRect.width, nodePillRect.height)
-                        drawRoundRect(color = cardFill.copy(alpha = cardFill.alpha * ha), topLeft = tl, size = sz, cornerRadius = cr)
-                        drawRoundRect(color = cardBorder.copy(alpha = cardBorder.alpha * ha), topLeft = tl, size = sz, cornerRadius = cr, style = borderStroke)
+                    drawLiteGlassCard(nodePillRect, alphaMul = ha)
+                    if (openAmt > 0.04f) {
+                        drawLiteGlassCard(drawerRect, alphaMul = (openAmt * ha).coerceIn(0f, 1f))
                     }
                     if (orbRect.width > 12f) {
                         val orbCenter = Offset(orbRect.cx, orbRect.cy)
                         val orbR = orbRect.halfW.coerceAtMost(orbRect.halfH)
-                        val accentRing = if (vpn.status == VpnStatus.Connected) Color(0xFF3FD6A8) else primaryCol
-                        drawCircle(color = Color(0xFF121926).copy(alpha = 0.85f * ha), radius = orbR, center = orbCenter)
+                        // Soft ambient halo around orb
                         drawCircle(
-                            color = accentRing.copy(alpha = (if (vpn.status == VpnStatus.Connected) 0.42f else 0.16f) * ha),
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    moodAccent.copy(alpha = (if (vpn.status != VpnStatus.Disconnected) 0.28f else 0.14f) * ha),
+                                    Color.Transparent,
+                                ),
+                                center = orbCenter,
+                                radius = orbR * 1.48f,
+                            ),
+                            radius = orbR * 1.48f,
+                            center = orbCenter,
+                        )
+                        drawCircle(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color(0xFF1F2B3F).copy(alpha = 0.90f * ha),
+                                    Color(0xFF0D1420).copy(alpha = 0.94f * ha),
+                                ),
+                                startY = orbCenter.y - orbR,
+                                endY = orbCenter.y + orbR,
+                            ),
                             radius = orbR,
                             center = orbCenter,
-                            style = Stroke(width = (1.5f * scale).coerceAtLeast(1f)),
+                        )
+                        drawCircle(
+                            color = moodAccent.copy(alpha = (if (vpn.status != VpnStatus.Disconnected) 0.56f else 0.24f) * ha),
+                            radius = orbR,
+                            center = orbCenter,
+                            style = Stroke(width = (1.6f * scale).coerceAtLeast(1f)),
                         )
                     }
                 }
@@ -638,14 +739,26 @@ fun LiquidVpnScreen(
                         val cr = CornerRadius(tr.height * 0.5f, tr.height * 0.5f)
                         val tl = Offset(tr.left, tr.top)
                         val sz = Size(tr.width, tr.height)
-                        drawRoundRect(Color.White.copy(alpha = 0.05f), tl, sz, cr)
-                        drawRoundRect(Color.White.copy(alpha = 0.10f), tl, sz, cr, style = borderStroke)
+                        drawRoundRect(Color(0xFF0D131F).copy(alpha = 0.72f), tl, sz, cr)
+                        drawRoundRect(Color.White.copy(alpha = 0.14f), tl, sz, cr, style = innerStroke)
                     }
                 }
                 swThumbs.forEach { th ->
                     if (th.width > 4f && th.height > 4f) {
                         val cr = CornerRadius(th.height * 0.5f, th.height * 0.5f)
-                        drawRoundRect(Color.White.copy(alpha = 0.14f), Offset(th.left, th.top), Size(th.width, th.height), cr)
+                        val tl = Offset(th.left, th.top)
+                        val sz = Size(th.width, th.height)
+                        drawRoundRect(
+                            brush = Brush.verticalGradient(
+                                listOf(Color.White.copy(alpha = 0.22f), Color.White.copy(alpha = 0.11f)),
+                                startY = th.top,
+                                endY = th.top + th.height,
+                            ),
+                            topLeft = tl,
+                            size = sz,
+                            cornerRadius = cr,
+                        )
+                        drawRoundRect(Color.White.copy(alpha = 0.24f), tl, sz, cr, style = innerStroke)
                     }
                 }
             }
@@ -857,6 +970,11 @@ fun LiquidVpnScreen(
                 onOrbPress = { orbPressed = it },
                 onToggleConnect = { engine.toggleConnect() },
                 onAutoFix = { engine.autoFixPickFastest() },
+                onSwitchToAuto = { goal -> engine.switchToAuto(goal) },
+                onSetAutoGoal = { goal -> engine.setAutoGoal(goal) },
+                onDrawerSearch = { q -> engine.updateUi { it.copy(homeDrawerSearch = q) } },
+                onFetchExitIp = { engine.fetchExitIp() },
+                onToggleRevealExitIp = { engine.updateUi { it.copy(exitIpRevealed = !it.exitIpRevealed) } },
                 onToggleFavorite = { id -> engine.toggleFavorite(id) },
                 onToggleNodePicker = { engine.updateUi { it.copy(isNodePickerOpen = !it.isNodePickerOpen) } },
                 onSelectNode = { node -> engine.selectNode(node, autoConnectIfDisconnected = false) },
@@ -890,12 +1008,15 @@ fun LiquidVpnScreen(
                 onImportName = { v -> engine.updateUi { it.copy(importName = v) } },
                 onImportValue = { v -> engine.updateUi { it.copy(importValue = v) } },
                 onSubmitImport = { engine.submitImport() },
+                onImportClipboard = { engine.importFromClipboard() },
+                onImportQrFile = { path -> engine.importQrFromFile(path) },
                 onSearch = { q -> engine.updateUi { it.copy(nodeSearch = q) } },
                 onFilterSub = { subId -> engine.updateUi { it.copy(nodeFilterSubId = subId) } },
                 onToggleOnlyFavorites = { engine.updateUi { it.copy(onlyFavorites = !it.onlyFavorites) } },
+                onHealthFilter = { hf -> engine.updateUi { it.copy(nodeHealthFilter = hf) } },
                 onSort = { sort -> engine.updateUi { it.copy(nodeSort = sort) } },
                 onPingAll = { engine.pingAllNodes() },
-                onPickFastest = { engine.autoFixPickFastest() },
+                onPickFastest = { engine.switchToAuto() },
             )
 
             AstatTab.Bypass -> BypassTabContent(
@@ -906,10 +1027,19 @@ fun LiquidVpnScreen(
                 density = scale,
                 onRoutingMode = { engine.setRoutingMode(it) },
                 onToggleZapret = { engine.toggleZapret() },
-                onToggleTelegramDpi = { engine.toggleSetting({ it.copy(telegramDpiEnabled = !it.telegramDpiEnabled) }) },
-                onToggleGameFilter = { engine.toggleSetting({ it.copy(gameFilterEnabled = !it.gameFilterEnabled) }) },
                 onSelectPreset = { engine.selectZapretPreset(it) },
-                onRightTab = { t -> engine.updateUi { it.copy(bypassRightTab = t) } },
+                onRightTab = { t -> engine.updateUi { it.copy(bypassRightTab = t, showPulseDrawer = false, showAppPicker = false) } },
+                onToggleAppPicker = {
+                    val opening = !vpn.showAppPicker
+                    engine.updateUi { it.copy(showAppPicker = opening, showPulseDrawer = false) }
+                    if (opening) engine.refreshRunningApps()
+                },
+                onRefreshRunningApps = { engine.refreshRunningApps() },
+                onAppPickerSearch = { q -> engine.updateUi { it.copy(appPickerSearch = q) } },
+                onSetProcessRule = { exe, action -> engine.setProcessRule(exe, action) },
+                onRunPulse = { engine.runPulseDiagnostic() },
+                onTogglePulseDrawer = { engine.updateUi { it.copy(showPulseDrawer = !it.showPulseDrawer, showAppPicker = false) } },
+                onCopyPulseReport = { engine.copyPulseReport() },
                 onNewRuleValue = { v -> engine.updateUi { it.copy(newRuleValue = v) } },
                 onNewRuleAction = { a -> engine.updateUi { it.copy(newRuleAction = a) } },
                 onAddRule = { engine.addRule() },
@@ -934,10 +1064,23 @@ fun LiquidVpnScreen(
                 onFluteStrength = { f -> engine.setBackdropAndSave { it.copy(fluteStrength = f) } },
                 onConnectionMode = { engine.setConnectionMode(it) },
                 onDnsPreset = { engine.setDnsPreset(it) },
+                onCustomDoh = { url -> engine.setCustomDohUrl(url) },
                 onTunStack = { engine.setTunStack(it) },
                 onFingerprint = { engine.setFingerprint(it) },
                 onToggleFakeIp = { engine.toggleSetting({ it.copy(fakeIpEnabled = !it.fakeIpEnabled) }, requiresRestart = true) },
-                onToggleKillSwitch = { engine.toggleSetting({ it.copy(killSwitchEnabled = !it.killSwitchEnabled) }, requiresRestart = true) },
+                onToggleKillSwitch = { engine.setKillSwitchEnabled(!vpn.killSwitchEnabled) },
+                onToggleAllowLanKs = { engine.setAllowLanInKillSwitch(!vpn.allowLanInKillSwitch) },
+                onSetFixedMixedPort = { p -> engine.setFixedMixedPort(p) },
+                onToggleAllowLan = { engine.setAllowLanEnabled(!vpn.allowLanEnabled) },
+                onSetLanPort = { p -> engine.setLanPort(p) },
+                onToggleShowLanPassword = { engine.updateUi { it.copy(showLanPassword = !it.showLanPassword) } },
+                onCopyLanPassword = { engine.copyLanPassword() },
+                onRegenerateLanPassword = { engine.regenerateLanPassword() },
+                onToggleFragment = { engine.toggleSetting({ it.copy(fragmentEnabled = !it.fragmentEnabled) }, requiresRestart = true) },
+                onToggleSingMux = { engine.toggleSetting({ it.copy(singMuxEnabled = !it.singMuxEnabled) }, requiresRestart = true) },
+                onToggleTransferCheck = { engine.toggleSetting({ it.copy(transferCheckEnabled = !it.transferCheckEnabled) }, requiresRestart = true) },
+                onExportBackup = { dest, pw -> engine.exportEncryptedBackup(dest, pw) },
+                onImportBackup = { src, pw -> engine.importEncryptedBackup(src, pw) },
                 onToggleAdblock = { engine.toggleSetting({ it.copy(adblockEnabled = !it.adblockEnabled) }, requiresRestart = true) },
                 onToggleRejectInsecure = { engine.toggleSetting({ it.copy(rejectInsecureTls = !it.rejectInsecureTls) }, requiresRestart = true) },
                 onToggleAllowInsecureHttp = { engine.toggleSetting({ it.copy(allowInsecureHttpSubscriptions = !it.allowInsecureHttpSubscriptions) }) },
@@ -950,6 +1093,9 @@ fun LiquidVpnScreen(
                     if (vpn.updateAvailableTag != null) engine.openLatestRelease() else engine.checkForUpdates()
                 },
                 onToggleLogs = { engine.updateUi { it.copy(showLogsDrawer = !it.showLogsDrawer) } },
+                onLogFilter = { lf -> engine.updateUi { it.copy(logFilter = lf) } },
+                onLogSearch = { q -> engine.updateUi { it.copy(logSearch = q) } },
+                onCopyFilteredLogs = { engine.copyFilteredLogs() },
                 onClearLogs = { engine.updateUi { it.copy(logs = emptyList()) } },
             )
         }
@@ -1011,6 +1157,11 @@ private fun HomeTabContent(
     onOrbPress: (Boolean) -> Unit,
     onToggleConnect: () -> Unit,
     onAutoFix: () -> Unit,
+    onSwitchToAuto: (AutoGoal?) -> Unit,
+    onSetAutoGoal: (AutoGoal) -> Unit,
+    onDrawerSearch: (String) -> Unit,
+    onFetchExitIp: () -> Unit,
+    onToggleRevealExitIp: () -> Unit,
     onToggleFavorite: (String) -> Unit,
     onToggleNodePicker: () -> Unit,
     onSelectNode: (ServerNode) -> Unit,
@@ -1021,7 +1172,12 @@ private fun HomeTabContent(
     onNavigateTab: (AstatTab) -> Unit,
 ) {
     fun pxToDp(px: Float): Dp = (px / density).dp
-    val node = vpn.selectedNode
+    val usingAuto = !vpn.manualNodePinned && vpn.autoFastestEnabled && vpn.nodes.count { it.protocolKind != "vkturn" } > 1
+    val node = if (usingAuto) (vpn.effectiveAutoNode ?: vpn.selectedNode) else vpn.selectedNode
+    val nodePing = if (usingAuto) node.basePingMs else vpn.currentPingMs
+    val aliveCount = remember(vpn.nodes, vpn.nodeHealthMap) {
+        vpn.nodes.count { vpn.healthOf(it).isAlive }
+    }
     val isConnected = vpn.status == VpnStatus.Connected
     val isConnecting = vpn.status == VpnStatus.Connecting
     val accentCol = when (vpn.status) {
@@ -1029,7 +1185,7 @@ private fun HomeTabContent(
         VpnStatus.Connecting -> LiquidPalette.AccentConnecting
         VpnStatus.Disconnected -> LiquidPalette.TextSecondary
     }
-    val drawerFade = (1f - drawerOpen * 1.75f).coerceIn(0f, 1f)
+    val drawerFade = (1f - drawerOpen * 2.5f).coerceIn(0f, 1f)
 
     // ---- Card 0: Hero Connection Panel ----
     GlassSlot(card0, density, padDp = 26.dp) {
@@ -1043,8 +1199,17 @@ private fun HomeTabContent(
                     },
                     style = TextStyle(fontFamily = LiquidFonts.Mono, fontWeight = FontWeight.Medium, fontSize = 10.sp, color = LiquidPalette.TextSecondary, letterSpacing = 1.4.sp, shadow = LiquidPalette.ClearTextShadow),
                 )
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    GlassActionButton(label = "Не грузит?", onClick = onAutoFix)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (vpn.shouldShowAutoRescuePill) {
+                        GlassActionButton(
+                            label = "Перейти на Авто",
+                            active = true,
+                            accent = LiquidPalette.AccentConnected,
+                            onClick = { onSwitchToAuto(null) },
+                        )
+                    } else {
+                        GlassActionButton(label = "Не грузит?", onClick = onAutoFix)
+                    }
                     RollingMetricText(
                         numericValue = elapsedSec.toFloat(),
                         displayText = formatDuration(elapsedSec),
@@ -1061,6 +1226,7 @@ private fun HomeTabContent(
                     VpnStatus.Connecting -> "Подключение…"
                     VpnStatus.Connected -> "Подключён"
                 },
+                modifier = Modifier.graphicsLayer { alpha = drawerFade },
                 style = TextStyle(
                     fontFamily = LiquidFonts.Brand,
                     fontWeight = FontWeight.SemiBold,
@@ -1073,10 +1239,24 @@ private fun HomeTabContent(
 
             Spacer(Modifier.height(9.dp))
 
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier.graphicsLayer { alpha = drawerFade },
+            ) {
+                if (usingAuto) {
+                    MiniTag("Авто (${vpn.autoGoal.label})", LiquidPalette.AccentConnected, bgAlpha = 0.16f)
+                    BasicText("→", style = TextStyle(fontFamily = LiquidFonts.Mono, fontSize = 12.sp, color = LiquidPalette.TextMuted))
+                }
                 CountryFlagBadge(node.countryCode, widthDp = 22.dp, heightDp = 15.dp)
                 BasicText(
-                    "${node.country} · ${node.city}",
+                    if (usingAuto) {
+                        "${node.city}${if (nodePing > 0) " · $nodePing мс" else ""}"
+                    } else {
+                        "${node.country} · ${node.city}"
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     style = TextStyle(
                         fontFamily = LiquidFonts.Sans,
                         fontWeight = FontWeight.Medium,
@@ -1101,26 +1281,118 @@ private fun HomeTabContent(
                     bgAlpha = if (isAccentProto) 0.16f else 0.11f,
                 )
                 MiniTag(node.transport, LiquidPalette.TextSecondary, bgAlpha = 0.06f)
+                if (vpn.manualNodePinned) {
+                    MiniTag("Вручную", LiquidPalette.AccentConnecting, bgAlpha = 0.15f)
+                }
                 if (node.skipCertVerify || node.insecure) {
                     MiniTag("TLS !", LiquidPalette.AccentWarn, bgAlpha = 0.18f)
                 }
             }
 
-            Spacer(Modifier.height(18.dp))
+            // Compact 5-goal chip strip
+            Spacer(Modifier.height(10.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.graphicsLayer { alpha = drawerFade },
+            ) {
+                AutoGoal.entries.forEach { goal ->
+                    val activeGoal = usingAuto && vpn.autoGoal == goal
+                    Box(
+                        modifier = Modifier
+                            .height(22.dp)
+                            .clip(CircleShape)
+                            .background(if (activeGoal) LiquidPalette.AccentConnected.copy(alpha = 0.20f) else Color(0x4605080F))
+                            .border(
+                                0.65.dp,
+                                if (activeGoal) LiquidPalette.AccentConnected.copy(alpha = 0.56f) else Color.White.copy(alpha = 0.13f),
+                                CircleShape,
+                            )
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                                onSetAutoGoal(goal)
+                            }
+                            .padding(horizontal = 9.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        BasicText(
+                            goal.label,
+                            maxLines = 1,
+                            style = TextStyle(
+                                fontFamily = LiquidFonts.Sans,
+                                fontWeight = if (activeGoal) FontWeight.SemiBold else FontWeight.Medium,
+                                fontSize = 9.8.sp,
+                                color = if (activeGoal) LiquidPalette.AccentConnected else LiquidPalette.TextSecondary,
+                            ),
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
 
             Column(modifier = Modifier.graphicsLayer { alpha = drawerFade }) {
-                Row(verticalAlignment = Alignment.Bottom) {
-                    RollingMetricText(
-                        numericValue = vpn.currentPingMs.toFloat(),
-                        displayText = if (vpn.currentPingMs > 0) "${vpn.currentPingMs}" else "—",
-                        style = TextStyle(fontFamily = LiquidFonts.Mono, fontWeight = FontWeight.Medium, fontSize = 35.sp, color = LiquidPalette.TextPrimary, letterSpacing = (-1.2).sp, shadow = LiquidPalette.ClearTextShadow),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    BasicText("мс", modifier = Modifier.padding(bottom = 6.dp), style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.Medium, fontSize = 13.sp, color = LiquidPalette.TextSecondary, shadow = LiquidPalette.ClearTextShadow))
+                if (nodePing < 0) {
+                    Box(
+                        modifier = Modifier.height(44.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(LiquidPalette.AccentDanger.copy(alpha = 0.14f))
+                                .border(0.75.dp, LiquidPalette.AccentDanger.copy(alpha = 0.42f), RoundedCornerShape(12.dp))
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(LiquidPalette.AccentDanger),
+                            )
+                            BasicText(
+                                "Не отвечает",
+                                style = TextStyle(
+                                    fontFamily = LiquidFonts.Sans,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.5.sp,
+                                    color = LiquidPalette.AccentDanger,
+                                    shadow = LiquidPalette.ClearTextShadow,
+                                ),
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.height(44.dp),
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
+                        val displayPing = if (nodePing > 0) "$nodePing" else "—"
+                        RollingMetricText(
+                            numericValue = nodePing.toFloat(),
+                            displayText = displayPing,
+                            style = TextStyle(
+                                fontFamily = LiquidFonts.Mono,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 35.sp,
+                                color = LiquidPalette.TextPrimary,
+                                letterSpacing = (-1.2).sp,
+                                shadow = LiquidPalette.ClearTextShadow,
+                            ),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        BasicText(
+                            "мс",
+                            modifier = Modifier.padding(bottom = 6.dp),
+                            style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.Medium, fontSize = 13.sp, color = LiquidPalette.TextSecondary, shadow = LiquidPalette.ClearTextShadow),
+                        )
+                    }
                 }
                 BasicText(
                     vpn.statusNotice ?: node.endpoint,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     style = TextStyle(fontFamily = LiquidFonts.Mono, fontSize = 10.sp, color = LiquidPalette.TextMuted, shadow = LiquidPalette.ClearTextShadow),
                 )
             }
@@ -1184,7 +1456,7 @@ private fun HomeTabContent(
         ) {
             CountryFlagBadge(node.countryCode, widthDp = 22.dp, heightDp = 15.dp)
             BasicText(
-                node.city,
+                if (usingAuto) "Авто · ${node.city}" else node.city,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.Medium, fontSize = 12.2.sp, color = LiquidPalette.TextPrimary),
@@ -1192,70 +1464,125 @@ private fun HomeTabContent(
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             BasicText(
-                if (vpn.currentPingMs > 0) "${vpn.currentPingMs} мс" else "—",
-                style = TextStyle(fontFamily = LiquidFonts.Mono, fontWeight = FontWeight.Medium, fontSize = 11.sp, color = LiquidPalette.TextSecondary),
+                if (nodePing > 0) "$nodePing мс" else "—",
+                style = TextStyle(fontFamily = LiquidFonts.Mono, fontWeight = FontWeight.Medium, fontSize = 11.sp, color = if (nodePing > 0) pingColor(nodePing) else LiquidPalette.TextSecondary),
             )
             val rot by animateFloatAsState(if (vpn.isNodePickerOpen) 180f else 0f, spring(stiffness = 380f, dampingRatio = 1.0f))
             BasicText("⌄", modifier = Modifier.graphicsLayer { rotationZ = rot }, style = TextStyle(fontFamily = LiquidFonts.Sans, fontSize = 13.sp, color = LiquidPalette.TextSecondary))
         }
     }
 
-    // ---- Morphing Node Drawer Items (STRICTLY clipped inside growing drawerRect above nodePill!) ----
+    // ---- Morphing Node Drawer Items (with Search + Alive count + Auto row!) ----
     if (drawerOpen > 0.04f && drawerRect.height > 12f * density) {
+        val dq = vpn.homeDrawerSearch.trim().lowercase()
+        val drawerNodes = remember(vpn.nodes, dq) {
+            if (dq.isEmpty()) vpn.nodes
+            else vpn.nodes.filter {
+                it.city.lowercase().contains(dq) || it.country.lowercase().contains(dq) || it.protocolLabel.lowercase().contains(dq)
+            }
+        }
         Box(
             modifier = Modifier
                 .offset { IntOffset(drawerRect.left.roundToInt(), drawerRect.top.roundToInt()) }
                 .size(pxToDp(drawerRect.width), pxToDp(drawerRect.height))
                 .clip(RoundedCornerShape(20.dp))
-                .graphicsLayer { alpha = ((drawerOpen - 0.18f) / 0.65f).coerceIn(0f, 1f) },
+                .background(Color(0xD80A101B))
+                .graphicsLayer { alpha = ((drawerOpen - 0.16f) / 0.65f).coerceIn(0f, 1f) },
             contentAlignment = Alignment.BottomCenter,
         ) {
-            LazyColumn(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .requiredHeight(238.dp)
+                    .requiredHeight(252.dp)
                     .padding(horizontal = 10.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                items(vpn.nodes, key = { it.id }) { n ->
-                    val selected = n.id == vpn.selectedNodeId
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(40.dp)
-                            .clip(RoundedCornerShape(11.dp))
-                            .background(if (selected) Color.White.copy(alpha = 0.13f) else Color.Transparent)
-                            .pointerHoverIcon(PointerIcon.Hand)
-                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onSelectNode(n) }
-                            .padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(if (selected) accentCol else Color.White.copy(alpha = 0.26f)))
-                            CountryFlagBadge(n.countryCode, widthDp = 20.dp, heightDp = 14.dp)
-                            Column {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    BasicText(n.city, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium, fontSize = 12.sp, color = LiquidPalette.TextPrimary))
-                                    if (n.skipCertVerify || n.insecure) {
-                                        MiniTag("TLS !", LiquidPalette.AccentWarn, bgAlpha = 0.18f)
-                                    }
-                                }
-                                val nAccent = n.obfsKind.equals("webrtc", ignoreCase = true) || n.protocolKind == "vkturn"
-                                BasicText(
-                                    n.protocolLabel,
-                                    style = TextStyle(
-                                        fontFamily = LiquidFonts.Mono,
-                                        fontSize = 8.8.sp,
-                                        color = if (nAccent) Color(0xFF5AE2E2) else LiquidPalette.TextMuted,
-                                    ),
-                                )
-                            }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    GlassInputField(
+                        value = vpn.homeDrawerSearch,
+                        placeholder = "Поиск сервера…",
+                        onValueChange = onDrawerSearch,
+                        modifier = Modifier.weight(1f).height(28.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    MiniTag("$aliveCount/${vpn.nodes.size} живых", if (aliveCount > 0) LiquidPalette.AccentConnected else LiquidPalette.TextMuted)
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    item(key = "__auto__") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (usingAuto) LiquidPalette.AccentConnected.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.05f))
+                                .pointerHoverIcon(PointerIcon.Hand)
+                                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onSwitchToAuto(null) }
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            BasicText(
+                                "Авто (${vpn.autoGoal.label})",
+                                style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.SemiBold, fontSize = 11.8.sp, color = LiquidPalette.AccentConnected),
+                            )
+                            BasicText(
+                                "Балансировщик",
+                                style = TextStyle(fontFamily = LiquidFonts.Mono, fontSize = 9.2.sp, color = LiquidPalette.TextMuted),
+                            )
                         }
-                        BasicText(
-                            if (n.basePingMs > 0) "${n.basePingMs} мс" else "—",
-                            style = TextStyle(fontFamily = LiquidFonts.Mono, fontWeight = FontWeight.Medium, fontSize = 10.8.sp, color = LiquidPalette.TextSecondary),
-                        )
+                    }
+                    items(drawerNodes, key = { it.id }) { n ->
+                        val selected = !usingAuto && n.id == vpn.selectedNodeId
+                        val inUse = n.id in vpn.inUseNodeIds
+                        val h = vpn.healthOf(n)
+                        val (pText, pCol) = pingDisplayAndColor(h)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(40.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(if (selected) Color.White.copy(alpha = 0.13f) else Color.Transparent)
+                                .pointerHoverIcon(PointerIcon.Hand)
+                                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onSelectNode(n) }
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+                                Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(if (inUse) LiquidPalette.AccentConnected else if (selected) accentCol else Color.White.copy(alpha = 0.24f)))
+                                CountryFlagBadge(n.countryCode, widthDp = 20.dp, heightDp = 14.dp)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        BasicText(n.city, maxLines = 1, overflow = TextOverflow.Ellipsis, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium, fontSize = 12.sp, color = LiquidPalette.TextPrimary))
+                                        if (n.skipCertVerify || n.insecure) {
+                                            MiniTag("TLS !", LiquidPalette.AccentWarn, bgAlpha = 0.18f)
+                                        }
+                                    }
+                                    val nAccent = n.obfsKind.equals("webrtc", ignoreCase = true) || n.protocolKind == "vkturn"
+                                    BasicText(
+                                        n.protocolLabel,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = TextStyle(
+                                            fontFamily = LiquidFonts.Mono,
+                                            fontSize = 8.8.sp,
+                                            color = if (nAccent) Color(0xFF5AE2E2) else LiquidPalette.TextMuted,
+                                        ),
+                                    )
+                                }
+                            }
+                            BasicText(
+                                pText,
+                                style = TextStyle(fontFamily = LiquidFonts.Mono, fontWeight = FontWeight.Medium, fontSize = 10.2.sp, color = pCol),
+                            )
+                        }
                     }
                 }
             }
@@ -1307,12 +1634,12 @@ private fun HomeTabContent(
                 Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.09f)))
                 QuickModeRow("Smart Routing", vpn.routingMode.caption, vpn.routingMode.shortTag, vpn.routingMode == RoutingMode.AllExceptRu, onToggleSmart) { onNavigateTab(AstatTab.Bypass) }
                 Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.09f)))
-                QuickModeRow("Zapret DPI", "Десинхронизация без прокси", if (vpn.telegramDpiEnabled) "ALT + TG" else "ALT", vpn.zapretEnabled, onToggleZapret) { onNavigateTab(AstatTab.Bypass) }
+                QuickModeRow("Zapret DPI", "Десинхронизация без прокси", "Zapret 2.0", vpn.zapretEnabled, onToggleZapret) { onNavigateTab(AstatTab.Bypass) }
             }
 
             Spacer(Modifier.weight(1f))
 
-            // Compact active subscription & DNS overview card fills dead space cleanly!
+            // Compact active subscription & Exit IP (opt-in masked) overview
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1323,7 +1650,7 @@ private fun HomeTabContent(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    BasicText(activeSub.name, style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.SemiBold, fontSize = 11.8.sp, color = LiquidPalette.TextPrimary))
+                    BasicText(activeSub.name, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f), style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.SemiBold, fontSize = 11.8.sp, color = LiquidPalette.TextPrimary))
                     BasicText(formatQuotaLabel(activeSub.usedGb, activeSub.totalGb), style = TextStyle(fontFamily = LiquidFonts.Mono, fontSize = 10.sp, color = LiquidPalette.TextSecondary))
                 }
                 Box(modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(Color.White.copy(alpha = if (isUnlimited) 0.16f else 0.10f))) {
@@ -1333,9 +1660,45 @@ private fun HomeTabContent(
                         Box(modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(LiquidPalette.AccentConnected.copy(alpha = 0.25f)))
                     }
                 }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    BasicText("DNS: ${vpn.dnsPreset.label} DoH", style = TextStyle(fontFamily = LiquidFonts.Mono, fontSize = 9.5.sp, color = LiquidPalette.TextMuted))
-                    BasicText(if (vpn.adblockEnabled) "AdBlock · KillSwitch" else "KillSwitch", style = TextStyle(fontFamily = LiquidFonts.Mono, fontSize = 9.5.sp, color = LiquidPalette.TextMuted))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    BasicText(
+                        "DNS: ${if (vpn.customDohUrl.isNotBlank()) "Custom DoH" else "${vpn.dnsPreset.label} DoH"}",
+                        style = TextStyle(fontFamily = LiquidFonts.Mono, fontSize = 9.5.sp, color = LiquidPalette.TextMuted),
+                    )
+                    BasicText(
+                        if (vpn.killSwitchEngaged) "WFP KS" else if (vpn.adblockEnabled) "AdBlock · KS" else "KS",
+                        style = TextStyle(fontFamily = LiquidFonts.Mono, fontSize = 9.5.sp, color = if (vpn.killSwitchEngaged) LiquidPalette.AccentConnected else LiquidPalette.TextMuted),
+                    )
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    val info = vpn.exitIpInfo
+                    val exitLabel = when {
+                        vpn.exitIpLoading -> "Exit IP: проверка…"
+                        info == null -> "Exit IP: не проверен"
+                        vpn.exitIpRevealed -> "${info.countryCode ?: "??"} · ${info.ip}"
+                        else -> "${info.countryCode ?: "??"} · ${PulseEngine.maskIp(info.ip)}"
+                    }
+                    BasicText(
+                        exitLabel,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                                if (info != null) onToggleRevealExitIp() else onFetchExitIp()
+                            },
+                        style = TextStyle(fontFamily = LiquidFonts.Mono, fontSize = 9.5.sp, color = LiquidPalette.TextSecondary),
+                    )
+                    BasicText(
+                        if (vpn.exitIpLoading) "…" else if (info == null) "Проверить" else if (vpn.exitIpRevealed) "Скрыть" else "Показать",
+                        modifier = Modifier
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                                if (info == null) onFetchExitIp() else onToggleRevealExitIp()
+                            },
+                        style = TextStyle(fontFamily = LiquidFonts.Sans, fontWeight = FontWeight.Medium, fontSize = 9.6.sp, color = LiquidPalette.AccentConnecting),
+                    )
                 }
             }
 

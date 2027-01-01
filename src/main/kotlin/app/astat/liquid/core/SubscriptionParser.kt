@@ -59,7 +59,7 @@ data class PersistedAppData(
     val dnsPreset: String = "Cloudflare",
     val fakeIpEnabled: Boolean = true,
     val tunStack: String = "Mixed",
-    val killSwitchEnabled: Boolean = true,
+    val killSwitchEnabled: Boolean = false,
     val adblockEnabled: Boolean = true,
     val rejectInsecureTls: Boolean = true,
     val allowInsecureHttpSubscriptions: Boolean = false,
@@ -67,6 +67,17 @@ data class PersistedAppData(
     val fingerprint: String = "Chrome",
     val autoConnectOnStart: Boolean = false,
     val autoFastestEnabled: Boolean = true,
+    val autoGoal: String = "Fastest",
+    val manualNodePinned: Boolean = false,
+    val allowLanInKillSwitch: Boolean = true,
+    val fixedMixedPort: Int = 0,
+    val allowLanEnabled: Boolean = false,
+    val lanPort: Int = 0,
+    val lanPassword: String = "",
+    val customDohUrl: String = "",
+    val fragmentEnabled: Boolean = false,
+    val singMuxEnabled: Boolean = false,
+    val transferCheckEnabled: Boolean = false,
     val zapretEnabled: Boolean = false,
     val selectedZapretPreset: String = "",
     val backdropPreset: String = "astat",
@@ -429,11 +440,36 @@ object SubscriptionParser {
         return s.ifEmpty { countryLabel(cc) }
     }
 
-    fun fetchSubscription(
+    internal fun validateCustomDohUrl(
+        raw: String,
+        skipDnsLookup: Boolean = false,
+    ): URI {
+        val trimmed = raw.trim()
+        require(trimmed.startsWith("https://", ignoreCase = true)) {
+            "Пользовательский DoH должен использовать https://"
+        }
+        return validateSubscriptionUri(
+            raw = trimmed,
+            allowInsecureHttp = false,
+            skipDnsLookup = skipDnsLookup,
+        )
+    }
+
+    internal val FALLBACK_USER_AGENTS = listOf(
+        "clash-verge/v2.0.0",
+        "mihomo/1.19.0",
+        "v2rayN/7.0",
+        "sing-box/1.11.0",
+    )
+
+    private const val MULTI_UA_MIN_NODES = 3
+
+    private fun fetchSubscriptionSingleUa(
         url: String,
         subId: String,
-        allowInsecureHttp: Boolean = false,
-        proxyPort: Int? = null,
+        userAgent: String,
+        allowInsecureHttp: Boolean,
+        proxyPort: Int?,
     ): SubscriptionFetchOutput {
         val useProxy = proxyPort != null && proxyPort in 1..65535
         val client = clientForProxy(if (useProxy) proxyPort else null)
@@ -447,7 +483,7 @@ object SubscriptionParser {
         while (true) {
             val req = HttpRequest.newBuilder(currentUri)
                 .timeout(Duration.ofSeconds(18))
-                .header("User-Agent", "ASTAT/${CitrusCoreEngine.APP_VERSION}/Windows (citrus/1.0.0-beta.5; webrtc)")
+                .header("User-Agent", userAgent)
                 .header("Accept", "*/*")
                 .GET()
                 .build()
@@ -501,6 +537,34 @@ object SubscriptionParser {
         )
     }
 
+    fun fetchSubscription(
+        url: String,
+        subId: String,
+        allowInsecureHttp: Boolean = false,
+        proxyPort: Int? = null,
+    ): SubscriptionFetchOutput {
+        val primaryUa = "ASTAT/${CitrusCoreEngine.APP_VERSION}/Windows (citrus/1.0.0-beta.5; webrtc)"
+        var best = fetchSubscriptionSingleUa(url, subId, primaryUa, allowInsecureHttp, proxyPort)
+        if (best.nodes.size >= MULTI_UA_MIN_NODES) return best
+        // Multi-UA fallback (<3 nodes) inside the exact same SSRF-guarded fetcher
+        for (ua in FALLBACK_USER_AGENTS) {
+            val candidate = runCatching {
+                fetchSubscriptionSingleUa(url, subId, ua, allowInsecureHttp, proxyPort)
+            }.getOrNull() ?: continue
+            if (candidate.nodes.size > best.nodes.size) {
+                best = candidate.copy(
+                    title = candidate.title ?: best.title,
+                    usedBytes = candidate.usedBytes ?: best.usedBytes,
+                    totalBytes = candidate.totalBytes ?: best.totalBytes,
+                    expireTs = candidate.expireTs ?: best.expireTs,
+                    updateIntervalHours = candidate.updateIntervalHours ?: best.updateIntervalHours,
+                )
+            }
+            if (best.nodes.size >= MULTI_UA_MIN_NODES) break
+        }
+        return best
+    }
+
     private fun decodeProfileTitle(raw: String): String? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
@@ -532,6 +596,12 @@ object SubscriptionParser {
         if (body.startsWith("{")) {
             val fromJson = runCatching { parseClashJsonProxies(body, subId) }.getOrNull()
             if (!fromJson.isNullOrEmpty()) return fromJson.take(MAX_NODES)
+        }
+
+        // 1b. Try AmneziaWG / WireGuard INI config
+        if (body.contains("[Interface]", ignoreCase = true) && body.contains("[Peer]", ignoreCase = true)) {
+            val fromIni = parseAmneziaWgIni(body, subId)
+            if (fromIni != null) return listOf(fromIni)
         }
 
         // 2. Try raw URI lines first
@@ -577,6 +647,10 @@ object SubscriptionParser {
                 lower.startsWith("ss://") -> parseShadowsocks(line, subId)
                 lower.startsWith("tuic://") -> parseTuic(line, subId)
                 lower.startsWith("wireguard://") || lower.startsWith("wg://") -> parseWireGuard(line, subId)
+                lower.startsWith("awg://") -> parseAmneziaWgUri(line, subId)
+                lower.startsWith("anytls://") -> parseAnyTls(line, subId)
+                lower.startsWith("socks5://") || lower.startsWith("socks://") -> parseSocks5(line, subId)
+                lower.startsWith("http://") || lower.startsWith("https://") -> parseHttpProxyUri(line, subId)
                 lower.startsWith("vkturn://") || lower.startsWith("turn://") -> parseVkTurn(line, subId)
                 else -> null
             }
@@ -894,6 +968,298 @@ object SubscriptionParser {
             realityPublicKey = q["publickey"]?.ifBlank { null },
             rawUri = line,
         )
+    }
+
+    private fun parseAnyTls(line: String, subId: String): ServerNode? {
+        val uri = splitUriParts(line) ?: return null
+        val host = uri.host ?: return null
+        val port = if (uri.port > 0) uri.port else 443
+        val password = uri.rawUserInfo?.let(::urlDecode).orEmpty()
+        if (!isValidServerHost(host) || port !in 1..65535 || password.isBlank()) return null
+        val q = parseQuery(uri.rawQuery)
+        val rawName = uri.rawFragment?.let(::urlDecode).orEmpty().ifBlank { "$host:$port" }
+        val cc = detectCountryCode(rawName)
+        val city = cleanNodeName(rawName, cc)
+        val sni = q["sni"]?.ifBlank { null } ?: host
+        val fp = q["fp"]?.ifBlank { null }
+        val alpn = q["alpn"]?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        val insecure = q["allowinsecure"] == "1" || q["insecure"] == "1"
+        return ServerNode(
+            id = stableId("anytls|$host|$port|$password|$city"),
+            code = if (cc != "XX") cc else city.take(3).uppercase(Locale.ROOT),
+            countryCode = cc,
+            city = city,
+            country = countryLabel(cc),
+            protocolKind = "anytls",
+            protocolLabel = "AnyTLS",
+            transport = "TLS",
+            security = "TLS 1.3${fp?.let { " · $it" }.orEmpty()}",
+            sni = sni,
+            endpoint = "$host:$port",
+            server = host,
+            port = port,
+            basePingMs = 0,
+            loadPercent = 0,
+            subscriptionId = subId,
+            credential = password,
+            tls = true,
+            alpn = alpn,
+            fingerprint = fp,
+            skipCertVerify = insecure,
+            insecure = insecure,
+            rawUri = line,
+        )
+    }
+
+    private fun parseSocks5(line: String, subId: String): ServerNode? {
+        val normalized = if (line.startsWith("socks://", true)) "socks5://" + line.substring(8) else line
+        val uri = splitUriParts(normalized) ?: return null
+        val host = uri.host ?: return null
+        val port = if (uri.port > 0) uri.port else 1080
+        if (!isValidServerHost(host) || port !in 1..65535) return null
+        val rawCred = uri.rawUserInfo?.let(::urlDecode).orEmpty()
+        val decodedCred = if (rawCred.isNotEmpty() && !rawCred.contains(':')) {
+            tryDecodeBase64Plain(rawCred) ?: rawCred
+        } else rawCred
+        val user = if (decodedCred.contains(':')) decodedCred.substringBefore(':').ifBlank { null } else null
+        val pass = if (decodedCred.contains(':')) decodedCred.substringAfter(':') else decodedCred
+        val q = parseQuery(uri.rawQuery)
+        val rawName = uri.rawFragment?.let(::urlDecode).orEmpty().ifBlank { "$host:$port" }
+        val cc = detectCountryCode(rawName)
+        val city = cleanNodeName(rawName, cc)
+        val tls = q["tls"] == "1" || q["tls"].equals("true", true)
+        val insecure = q["insecure"] == "1" || q["allowinsecure"] == "1"
+        return ServerNode(
+            id = stableId("socks5|$host|$port|${user.orEmpty()}|$city"),
+            code = if (cc != "XX") cc else city.take(3).uppercase(Locale.ROOT),
+            countryCode = cc,
+            city = city,
+            country = countryLabel(cc),
+            protocolKind = "socks5",
+            protocolLabel = "SOCKS5",
+            transport = if (tls) "TCP · TLS" else "TCP · UDP",
+            security = if (tls) "TLS 1.3" else if (user != null || pass.isNotEmpty()) "Auth" else "Plain",
+            sni = q["sni"]?.ifBlank { null } ?: "—",
+            endpoint = "$host:$port",
+            server = host,
+            port = port,
+            basePingMs = 0,
+            loadPercent = 0,
+            subscriptionId = subId,
+            credential = pass,
+            flow = user,
+            tls = tls,
+            skipCertVerify = insecure,
+            insecure = insecure,
+            rawUri = line,
+        )
+    }
+
+    private fun parseHttpProxyUri(line: String, subId: String): ServerNode? {
+        val uri = splitUriParts(line) ?: return null
+        // Only treat http(s):// as a proxy node when userinfo or explicit proxy fragment/port is present
+        val rawCred = uri.rawUserInfo?.let(::urlDecode).orEmpty()
+        if (rawCred.isEmpty()) return null
+        val host = uri.host ?: return null
+        val isTls = uri.scheme.equals("https", true)
+        val port = if (uri.port > 0) uri.port else if (isTls) 443 else 8080
+        if (!isValidServerHost(host) || port !in 1..65535) return null
+        val user = if (rawCred.contains(':')) rawCred.substringBefore(':').ifBlank { null } else rawCred.ifBlank { null }
+        val pass = if (rawCred.contains(':')) rawCred.substringAfter(':') else ""
+        val q = parseQuery(uri.rawQuery)
+        val rawName = uri.rawFragment?.let(::urlDecode).orEmpty().ifBlank { "$host:$port" }
+        val cc = detectCountryCode(rawName)
+        val city = cleanNodeName(rawName, cc)
+        val insecure = q["insecure"] == "1" || q["allowinsecure"] == "1"
+        return ServerNode(
+            id = stableId("http|$isTls|$host|$port|${user.orEmpty()}|$city"),
+            code = if (cc != "XX") cc else city.take(3).uppercase(Locale.ROOT),
+            countryCode = cc,
+            city = city,
+            country = countryLabel(cc),
+            protocolKind = "http",
+            protocolLabel = if (isTls) "HTTPS Proxy" else "HTTP Proxy",
+            transport = if (isTls) "TLS" else "TCP",
+            security = if (isTls) "TLS 1.3" else "Auth",
+            sni = q["sni"]?.ifBlank { null } ?: if (isTls) host else "—",
+            endpoint = "$host:$port",
+            server = host,
+            port = port,
+            basePingMs = 0,
+            loadPercent = 0,
+            subscriptionId = subId,
+            credential = pass,
+            flow = user,
+            tls = isTls,
+            skipCertVerify = insecure,
+            insecure = insecure,
+            rawUri = line,
+        )
+    }
+
+    private fun parseAmneziaWgUri(line: String, subId: String): ServerNode? {
+        val body = line.substring(6).trim()
+        val bodyNoFrag = body.substringBefore('#')
+        val frag = if (body.contains('#')) urlDecode(body.substringAfter('#')) else ""
+        // Form 1: awg://<base64-encoded-INI>
+        if (!bodyNoFrag.contains('@')) {
+            val decoded = tryDecodeBase64Plain(bodyNoFrag) ?: return null
+            if (decoded.contains("[Interface]", true) && decoded.contains("[Peer]", true)) {
+                return parseAmneziaWgIni(decoded, subId, nameOverride = frag.ifBlank { null }, rawOverride = line)
+            }
+            return null
+        }
+        // Form 2: awg://<privateKey>@host:port?publickey=...&address=...&jc=4&jmin=50&jmax=1000&s1=...&s2=...&h1=...#Name
+        val normalized = "wireguard://$body"
+        val uri = splitUriParts(normalized) ?: return null
+        val host = uri.host ?: return null
+        val port = if (uri.port > 0) uri.port else 51820
+        val privKey = uri.rawUserInfo?.let(::urlDecode).orEmpty()
+        if (!isValidServerHost(host) || port !in 1..65535 || privKey.isBlank()) return null
+        val q = parseQuery(uri.rawQuery)
+        val rawName = frag.ifBlank { "$host:$port" }
+        val cc = detectCountryCode(rawName)
+        val city = cleanNodeName(rawName, cc)
+        val awgOpts = buildJsonObjectFromAwg(q)
+        val extra = linkedMapOf<String, JsonElement>()
+        q["address"]?.substringBefore('/')?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            extra["ip"] = JsonPrimitive(it)
+        }
+        q["psk"]?.takeIf { it.isNotBlank() }?.let { extra["pre-shared-key"] = JsonPrimitive(it) }
+        q["mtu"]?.toIntOrNull()?.takeIf { it in 576..1500 }?.let { extra["mtu"] = JsonPrimitive(it) }
+        if (awgOpts.isNotEmpty()) extra["amnezia-wg-option"] = awgOpts
+        return ServerNode(
+            id = stableId("awg|$host|$port|$city"),
+            code = if (cc != "XX") cc else city.take(3).uppercase(Locale.ROOT),
+            countryCode = cc,
+            city = city,
+            country = countryLabel(cc),
+            protocolKind = "wireguard",
+            protocolLabel = "AmneziaWG",
+            transport = "UDP · AWG",
+            security = "Noise + Junk",
+            sni = "—",
+            endpoint = "$host:$port",
+            server = host,
+            port = port,
+            basePingMs = 0,
+            loadPercent = 0,
+            subscriptionId = subId,
+            credential = privKey,
+            tls = false,
+            realityPublicKey = q["publickey"]?.ifBlank { null } ?: q["pbk"]?.ifBlank { null },
+            rawUri = line,
+            extraParamsJson = if (extra.isNotEmpty()) JsonObject(extra).toString() else null,
+        )
+    }
+
+    internal fun parseAmneziaWgIni(
+        ini: String,
+        subId: String,
+        nameOverride: String? = null,
+        rawOverride: String? = null,
+    ): ServerNode? {
+        var section = ""
+        val iface = linkedMapOf<String, String>()
+        val peer = linkedMapOf<String, String>()
+        var commentName: String? = null
+        for (rawLine in ini.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#") || line.startsWith(";")) {
+                if (commentName == null && line.length > 2) {
+                    val hint = line.trimStart('#', ';', ' ').take(48)
+                    if (hint.isNotEmpty() && !hint.contains("=")) commentName = hint
+                }
+                continue
+            }
+            if (line.startsWith("[") && line.endsWith("]")) {
+                section = line.substring(1, line.length - 1).trim().lowercase(Locale.ROOT)
+                continue
+            }
+            val eq = line.indexOf('=')
+            if (eq <= 0) continue
+            val k = line.substring(0, eq).trim().lowercase(Locale.ROOT)
+            val v = line.substring(eq + 1).trim()
+            if (section == "interface") iface[k] = v
+            else if (section == "peer") peer[k] = v
+        }
+        val privKey = iface["privatekey"].orEmpty()
+        val pubKey = peer["publickey"].orEmpty()
+        val endpoint = peer["endpoint"].orEmpty()
+        if (privKey.isBlank() || pubKey.isBlank() || endpoint.isBlank()) return null
+        val host = endpoint.substringBeforeLast(':').trim('[', ']')
+        val port = endpoint.substringAfterLast(':').toIntOrNull() ?: return null
+        if (!isValidServerHost(host) || port !in 1..65535) return null
+
+        val awgOpts = buildJsonObjectFromAwg(iface)
+        val isAwg = awgOpts.isNotEmpty()
+        val extra = linkedMapOf<String, JsonElement>()
+        val addrs = iface["address"]?.split(',')?.map { it.trim() }.orEmpty()
+        addrs.firstOrNull { !it.contains(':') }?.substringBefore('/')?.let { extra["ip"] = JsonPrimitive(it) }
+        addrs.firstOrNull { it.contains(':') }?.substringBefore('/')?.let { extra["ipv6"] = JsonPrimitive(it) }
+        iface["mtu"]?.toIntOrNull()?.takeIf { it in 576..1500 }?.let { extra["mtu"] = JsonPrimitive(it) }
+        peer["presharedkey"]?.takeIf { it.isNotBlank() }?.let { extra["pre-shared-key"] = JsonPrimitive(it) }
+        val dnsList = iface["dns"]?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        if (dnsList.isNotEmpty()) extra["dns"] = JsonArray(dnsList.map(::JsonPrimitive))
+        if (isAwg) extra["amnezia-wg-option"] = awgOpts
+
+        val rawName = nameOverride ?: commentName ?: "$host:$port"
+        val cc = detectCountryCode(rawName)
+        val city = cleanNodeName(rawName, cc)
+        return ServerNode(
+            id = stableId("${if (isAwg) "awg" else "wg"}|$host|$port|$city"),
+            code = if (cc != "XX") cc else city.take(3).uppercase(Locale.ROOT),
+            countryCode = cc,
+            city = city,
+            country = countryLabel(cc),
+            protocolKind = "wireguard",
+            protocolLabel = if (isAwg) "AmneziaWG" else "WireGuard",
+            transport = if (isAwg) "UDP · AWG" else "UDP · Noise",
+            security = if (isAwg) "Noise + Junk" else "Noise IKpsk2",
+            sni = "—",
+            endpoint = "$host:$port",
+            server = host,
+            port = port,
+            basePingMs = 0,
+            loadPercent = 0,
+            subscriptionId = subId,
+            credential = privKey,
+            tls = false,
+            realityPublicKey = pubKey,
+            rawUri = rawOverride,
+            extraParamsJson = if (extra.isNotEmpty()) JsonObject(extra).toString() else null,
+        )
+    }
+
+    private fun buildJsonObjectFromAwg(map: Map<String, String>): JsonObject {
+        val intKeys = listOf("jc", "jmin", "jmax", "s1", "s2", "s3", "s4")
+        val rangeStrKeys = listOf("h1", "h2", "h3", "h4")
+        val awgRangeRegex = Regex("""^\d+(?:-\d+)?$""")
+        val out = linkedMapOf<String, JsonElement>()
+        for (k in intKeys) {
+            val v = map[k]?.trim()?.toLongOrNull() ?: continue
+            out[k] = JsonPrimitive(v)
+        }
+        // AmneziaWG v1.5+/v2 allows uint32 or "min-max" range strings for H1-H4 (Go wireguard.go:127-130)
+        for (k in rangeStrKeys) {
+            val v = map[k]?.trim() ?: continue
+            if (awgRangeRegex.matches(v)) {
+                out[k] = JsonPrimitive(v)
+            }
+        }
+        return JsonObject(out)
+    }
+
+    private fun tryDecodeBase64Plain(input: String): String? {
+        if (input.length > MAX_SUBSCRIPTION_BYTES || !base64AlphabetRegex.matches(input)) return null
+        val compact = input.filterNot { it.isWhitespace() }
+        if (compact.isEmpty() || compact.length > MAX_SUBSCRIPTION_BYTES) return null
+        val padded = compact + "=".repeat((4 - compact.length % 4) % 4)
+        val bytes = runCatching { Base64.getDecoder().decode(padded) }.getOrNull()
+            ?: runCatching { Base64.getUrlDecoder().decode(padded) }.getOrNull()
+            ?: return null
+        return bytes.toString(StandardCharsets.UTF_8)
     }
 
     private fun parseVkTurn(line: String, subId: String): ServerNode? {
@@ -1405,10 +1771,37 @@ object SubscriptionParser {
     }
 
     // =========================================================================
-    // Read-only initial seed from existing RemontyashConnect config.json (zero writes!)
+    // Smart one-time read-only import from RemontyashConnect config.json (zero writes!)
     // =========================================================================
-    fun readOnlyImportFromRemontyashConnect(path: Path): Pair<List<Subscription>, List<ServerNode>>? {
-        if (!Files.isRegularFile(path)) return null
+    data class RemontyashImportBundle(
+        val subscriptions: List<Subscription>,
+        val nodes: List<ServerNode>,
+        val rules: List<CustomRule> = emptyList(),
+        val favoriteIds: Set<String> = emptySet(),
+        val selectedNodeId: String = "",
+        val routingMode: String? = null,
+        val connectionMode: String? = null,
+        val dnsPreset: String? = null,
+        val fakeIpEnabled: Boolean? = null,
+        val adblockEnabled: Boolean? = null,
+        val killSwitchEnabled: Boolean? = null,
+        val allowLanEnabled: Boolean? = null,
+        val autoConnectOnStart: Boolean? = null,
+        val autoStartWindows: Boolean? = null,
+        val autoFastestEnabled: Boolean? = null,
+        val customDohUrl: String? = null,
+        val tunStack: String? = null,
+        val fingerprint: String? = null,
+        val fragmentEnabled: Boolean? = null,
+        val singMuxEnabled: Boolean? = null,
+        val fixedMixedPort: Int? = null,
+    )
+
+    fun readOnlyImportFromRemontyashConnect(path: Path): Pair<List<Subscription>, List<ServerNode>>? =
+        parseRemontyashConnectConfig(path)?.let { it.subscriptions to it.nodes }
+
+    fun parseRemontyashConnectConfig(path: Path): RemontyashImportBundle? {
+        if (!AssetIntegrity.isRegularNonReparseFile(path)) return null
         val size = runCatching { Files.size(path) }.getOrDefault(Long.MAX_VALUE)
         if (size <= 0L || size > MAX_STATE_BYTES) return null
         return runCatching {
@@ -1422,6 +1815,9 @@ object SubscriptionParser {
                 val name = o.str("name") ?: "Подписка"
                 val used = o.lng("used_bytes") ?: 0L
                 val total = o.lng("total_bytes") ?: 0L
+                val interval = parseProfileUpdateIntervalHours(
+                    o.str("update_interval_hours") ?: o.int("update_interval_hours")?.toString(),
+                ) ?: DEFAULT_UPDATE_INTERVAL_HOURS
                 Subscription(
                     id = id,
                     name = name,
@@ -1432,6 +1828,7 @@ object SubscriptionParser {
                     usedGb = used / (1024f * 1024f * 1024f),
                     totalGb = if (total > 0L) total / (1024f * 1024f * 1024f) else 0f,
                     expireLabel = formatExpire(o.lng("expire_ts")),
+                    updateIntervalHours = interval,
                 )
             }
 
@@ -1466,10 +1863,10 @@ object SubscriptionParser {
                 val obfsKind = obfsObj?.str("kind")?.ifBlank { null }
                 val protoLabel = when (protoKind) {
                     "hysteria2" -> when {
-                obfsKind.equals("webrtc", true) -> "Hy2 · WebRTC"
-                obfsKind.equals("gecko", true) -> "Hysteria 2 + Gecko"
-                else -> "Hysteria 2"
-            }
+                        obfsKind.equals("webrtc", true) -> "Hy2 · WebRTC"
+                        obfsKind.equals("gecko", true) -> "Hysteria 2 + Gecko"
+                        else -> "Hysteria 2"
+                    }
                     "vless" -> when {
                         realityObj != null && (net == "xhttp" || net == "splithttp") -> "VLESS REALITY XHTTP"
                         realityObj != null -> "VLESS REALITY"
@@ -1537,7 +1934,121 @@ object SubscriptionParser {
                     extraParamsJson = (o["extra_params"] as? JsonObject)?.toString(),
                 )
             }
-            if (subs.isEmpty() && nodes.isEmpty()) null else subs to nodes
+
+            val nodeIds = nodes.map { it.id }.toSet()
+            val rulesArr = (root["rules"] as? JsonArray) ?: (root["custom_rules"] as? JsonArray) ?: JsonArray(emptyList())
+            val rules = rulesArr.mapNotNull { el ->
+                val o = el as? JsonObject ?: return@mapNotNull null
+                val rawVal = (o.str("value") ?: o.str("pattern") ?: o.str("target"))?.trim().orEmpty()
+                if (rawVal.isEmpty()) return@mapNotNull null
+                val kindRaw = (o.str("kind") ?: o.str("type")).orEmpty().lowercase(Locale.ROOT)
+                val kind = when (kindRaw) {
+                    "domain", "exact" -> RuleKind.Domain
+                    "domain_suffix", "domain-suffix", "domainsuffix", "suffix" -> RuleKind.DomainSuffix
+                    "ip_cidr", "ip-cidr", "ipcidr", "cidr" -> RuleKind.IpCidr
+                    "process", "process_name", "process-name", "processname", "app" -> RuleKind.ProcessName
+                    else -> when {
+                        rawVal.contains("/") -> RuleKind.IpCidr
+                        rawVal.endsWith(".exe", true) -> RuleKind.ProcessName
+                        else -> RuleKind.DomainSuffix
+                    }
+                }
+                val actionRaw = (o.str("action") ?: o.str("policy")).orEmpty().lowercase(Locale.ROOT)
+                val action = when (actionRaw) {
+                    "direct", "bypass" -> RuleAction.Direct
+                    "reject", "block" -> RuleAction.Reject
+                    else -> RuleAction.Proxy
+                }
+                val enabled = o.bool("enabled") ?: true
+                val id = o.str("id")?.takeIf { it.isNotBlank() } ?: "rc-${stableId("$kind|$rawVal|$action")}"
+                CustomRule(id = id, kind = kind, value = rawVal, action = action, enabled = enabled)
+            }
+
+            val favArr = (root["favorite_ids"] as? JsonArray)
+                ?: (root["favorites"] as? JsonArray)
+                ?: (root["favorite_node_ids"] as? JsonArray)
+            val favs = favArr?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                ?.filter { it in nodeIds }
+                ?.toSet()
+                .orEmpty()
+
+            val selectedId = (root.str("selected_node_id") ?: root.str("active_node_id"))
+                ?.takeIf { it in nodeIds }
+                .orEmpty()
+
+            val settingsObj = root["settings"] as? JsonObject
+            fun sStr(vararg keys: String): String? =
+                keys.firstNotNullOfOrNull { root.str(it)?.takeIf(String::isNotBlank) }
+                    ?: keys.firstNotNullOfOrNull { settingsObj?.str(it)?.takeIf(String::isNotBlank) }
+            fun sBool(vararg keys: String): Boolean? =
+                keys.firstNotNullOfOrNull { root.bool(it) }
+                    ?: keys.firstNotNullOfOrNull { settingsObj?.bool(it) }
+            fun sInt(vararg keys: String): Int? =
+                keys.firstNotNullOfOrNull { root.int(it) }
+                    ?: keys.firstNotNullOfOrNull { settingsObj?.int(it) }
+
+            val routingMode = when (sStr("routing_mode", "routingMode", "route_mode")?.lowercase(Locale.ROOT)) {
+                "allexceptru", "all_except_ru", "bypass_ru", "ru_direct", "direct_ru" -> "AllExceptRu"
+                "rublocked", "ru_blocked", "blocked", "split" -> "RuBlocked"
+                "global", "all" -> "Global"
+                "onlyru", "only_ru", "ru_only" -> "OnlyRu"
+                else -> null
+            }
+            val connectionMode = when (sStr("connection_mode", "connectionMode", "mode")?.lowercase(Locale.ROOT)) {
+                "vpntun", "vpn_tun", "tun", "wintun" -> "VpnTun"
+                "systemproxy", "system_proxy", "proxy" -> "SystemProxy"
+                "local", "socks" -> "Local"
+                else -> null
+            }
+            val dnsPreset = when (sStr("dns_preset", "dnsPreset", "dns")?.lowercase(Locale.ROOT)) {
+                "yandex", "yandexdoh", "yandex_doh" -> "YandexDoh"
+                "cloudflare", "cf" -> "Cloudflare"
+                "quad9" -> "Quad9"
+                "adguard" -> "AdGuard"
+                else -> null
+            }
+            val tunStack = when (sStr("tun_stack", "tunStack")?.lowercase(Locale.ROOT)) {
+                "mixed" -> "Mixed"
+                "system" -> "System"
+                "gvisor" -> "Gvisor"
+                else -> null
+            }
+            val fingerprint = when (sStr("fingerprint", "client_fingerprint")?.lowercase(Locale.ROOT)) {
+                "chrome" -> "Chrome"
+                "firefox" -> "Firefox"
+                "safari" -> "Safari"
+                "random" -> "Random"
+                else -> null
+            }
+            val customDoh = sStr("custom_doh_url", "customDohUrl", "doh_url")?.let { candidate ->
+                runCatching { validateCustomDohUrl(candidate, skipDnsLookup = true).toString() }.getOrNull()
+            }
+            val mixedPort = sInt("fixed_mixed_port", "fixedMixedPort", "mixed_port")?.takeIf { it in 1024..65535 }
+
+            if (subs.isEmpty() && nodes.isEmpty() && rules.isEmpty()) null
+            else RemontyashImportBundle(
+                subscriptions = subs,
+                nodes = nodes,
+                rules = rules,
+                favoriteIds = favs,
+                selectedNodeId = selectedId,
+                routingMode = routingMode,
+                connectionMode = connectionMode,
+                dnsPreset = dnsPreset,
+                fakeIpEnabled = sBool("fake_ip", "fake_ip_enabled", "fakeIpEnabled"),
+                adblockEnabled = sBool("adblock", "adblock_enabled", "adblockEnabled"),
+                killSwitchEnabled = sBool("kill_switch", "kill_switch_enabled", "killSwitchEnabled"),
+                allowLanEnabled = sBool("allow_lan", "allow_lan_enabled", "allowLanEnabled"),
+                autoConnectOnStart = sBool("auto_connect", "auto_connect_on_start", "autoConnectOnStart"),
+                autoStartWindows = sBool("auto_start", "autostart", "launch_on_startup", "auto_start_windows", "autoStartWindows"),
+                autoFastestEnabled = sBool("auto_fastest", "auto_fastest_enabled", "autoFastestEnabled"),
+                customDohUrl = customDoh,
+                tunStack = tunStack,
+                fingerprint = fingerprint,
+                fragmentEnabled = sBool("fragment", "fragment_enabled", "fragmentEnabled"),
+                singMuxEnabled = sBool("sing_mux", "sing_mux_enabled", "singMuxEnabled", "mux"),
+                fixedMixedPort = mixedPort,
+            )
         }.getOrNull()
     }
 

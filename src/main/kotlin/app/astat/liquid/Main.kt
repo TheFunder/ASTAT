@@ -26,6 +26,8 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import app.astat.liquid.core.CitrusCoreEngine
 import app.astat.liquid.core.NativeWinBridge
+import app.astat.liquid.core.ServiceIpcClient
+import app.astat.liquid.core.WindowsKillSwitch
 import app.astat.liquid.core.WindowsSystemBridge
 import app.astat.liquid.engine.ShaderLibrary
 import app.astat.liquid.model.GraphicsMode
@@ -121,6 +123,22 @@ private fun acquireSingleInstanceLock(): Pair<FileChannel, FileLock>? = runCatch
 }.getOrNull()
 
 fun main(args: Array<String>) {
+    // Uninstall / emergency recovery hook: remove ASTAT persistent WFP Kill Switch filters
+    // cleanly BEFORE acquiring single-instance lock or initializing Swing/Skiko UI.
+    if (args.any { it.equals("--disengage-ks", ignoreCase = true) }) {
+        val svcRes = if (ServiceIpcClient.shared.isAvailable(forceRefresh = true)) {
+            ServiceIpcClient.shared.disengageKillSwitch()
+        } else null
+        val res = if (svcRes != null && svcRes.isSuccess) Result.success(Unit) else WindowsKillSwitch.disengage()
+        if (res.isSuccess) {
+            println("[ASTAT] Kill Switch (WFP) disengaged.")
+            exitProcess(0)
+        } else {
+            System.err.println("[ASTAT] Kill Switch disengage failed: ${res.exceptionOrNull()?.message}")
+            exitProcess(1)
+        }
+    }
+
     // Enforce single running instance BEFORE CitrusCoreEngine cleans up stale proxy/WinDivert state.
     val instanceGuard = acquireSingleInstanceLock()
     if (instanceGuard == null) {
@@ -138,7 +156,10 @@ fun main(args: Array<String>) {
 
     System.setProperty("sun.java2d.d3d", "false")
     System.setProperty("sun.java2d.noddraw", "true")
-    System.setProperty("skiko.rendering.windows.direct3DSynchronousLiveResize", "true")
+    // Keep Skiko 0.156.1 default async D3D12 live resize (false): forcing true installs a
+    // second GWLP_WNDPROC hook alongside astat_win.c and blocks the modal Win32 drag loop
+    // via WinApiEdtInvoker.invokeAndWaitWhilePumping + waitForComposition on every pixel.
+    System.setProperty("skiko.rendering.windows.direct3DSynchronousLiveResize", "false")
     System.setProperty("skiko.vsync.enabled", "true")
 
     // Load verified core/astat_win.dll early so splash & window frame get rounded corners + GPU hint
@@ -451,7 +472,7 @@ fun main(args: Array<String>) {
             ) {
                 LaunchedEffect(window, appIconBuffered) {
                     awtWindowRef = window
-                    window.minimumSize = Dimension(980, 640)
+                    window.minimumSize = Dimension(1140, 720)
                     window.background = Color(6, 10, 19)
                     SwingUtilities.invokeLater {
                         val sc = runCatching { window.graphicsConfiguration?.defaultTransform?.scaleX ?: 1.0 }.getOrDefault(1.0)
@@ -477,8 +498,8 @@ fun main(args: Array<String>) {
                     val resizeListener = object : ComponentAdapter() {
                         override fun componentResized(e: ComponentEvent?) {
                             lastResizeNanos.set(System.nanoTime())
-                            val sc = runCatching { window.graphicsConfiguration?.defaultTransform?.scaleX ?: 1.0 }.getOrDefault(1.0)
-                            NativeWinBridge.applyRoundedFrame(window, (18.0 * sc).roundToInt())
+                            // DWM maintains hardware DWMWCP_ROUND automatically during resize;
+                            // calling applyRoundedFrame/JAWT_Lock on every resize tick stalls EDT+D3D12.
                         }
                     }
                     window.addWindowFocusListener(focusListener)

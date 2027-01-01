@@ -1,14 +1,17 @@
 #define MyAppName "ASTAT"
-#define MyAppVersion "6.3.1"
+#define MyAppVersion "7.0.0"
 #define MyAppPublisher "TheFunder"
 #define MyAppURL "https://github.com/TheFunder/ASTAT"
 #define MyAppExeName "ASTAT.exe"
+#define ServiceExeName "astat_service.exe"
+#define ServiceName "ASTATService"
 #define OldAppExeName "RemontyashConnect.exe"
 #define OldHelperExeName "astat-helper.exe"
 #define OldHelperServiceName "ASTATHelper"
+#define LegacyDirName "Remontyash Relay"
 
 [Setup]
-; Same AppId & DefaultDirName as ASTAT v5.x/v6.x so this installer cleanly replaces previous versions in-place
+; Keep exact same AppId as v5.x/v6.x so upgrades replace previous versions cleanly in-place
 AppId={{8D6B4A31-9C2F-4E7A-A142-F921A0E4C102}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
@@ -16,7 +19,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}/releases
-DefaultDirName={autopf}\Remontyash Relay
+DefaultDirName={autopf}\ASTAT
 UsePreviousAppDir=no
 DisableDirPage=yes
 DefaultGroupName={#MyAppName}
@@ -30,7 +33,8 @@ OutputBaseFilename=ASTAT-{#MyAppVersion}-Setup-windows-x64
 SetupIconFile=..\assets\app_icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max
-SolidCompression=yes
+; Non-solid compression lowers AV false positives (same approach as Hiddify)
+SolidCompression=no
 WizardStyle=modern
 CloseApplications=force
 RestartApplications=no
@@ -48,7 +52,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "startmenuicon"; Description: "Создать ярлык в меню «Пуск»"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "autostart"; Description: "Запускать {#MyAppName} автоматически при входе в систему"; GroupDescription: "Автозапуск:"; Flags: unchecked
 
-; Completely remove old v5.x/v6.x binaries, scripts & folders from {app} (user configs in %APPDATA% are preserved)
+; Remove stale binaries/folders from {app} (user data in %APPDATA% is preserved!)
 [InstallDelete]
 Type: files; Name: "{app}\{#OldAppExeName}"
 Type: files; Name: "{app}\{#OldHelperExeName}"
@@ -71,18 +75,31 @@ Type: files; Name: "{group}\ASTAT-Liquid-PoC.lnk"
 Source: "..\build\compose\binaries\main\app\ASTAT\*"; DestDir: "{app}"; Excludes: "zapret\service.bat,zapret\utils\check_updates.enabled,zapret\utils\test zapret.ps1"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Registry]
-; Fallback compatibility flag so direct double-clicks on ASTAT.exe always request elevation
-Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"; ValueType: string; ValueName: "{app}\{#MyAppExeName}"; ValueData: "~ RUNASADMIN"; Flags: uninsdeletevalue
+; Remove any legacy elevation compatibility layers so ASTAT.exe launches normally as standard user
+Root: HKLM64; Subkey: "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"; ValueName: "{app}\{#MyAppExeName}"; Flags: deletevalue
+Root: HKLM32; Subkey: "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"; ValueName: "{app}\{#MyAppExeName}"; Flags: deletevalue
+Root: HKCU; Subkey: "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"; ValueName: "{app}\{#MyAppExeName}"; Flags: deletevalue
+Root: HKLM64; Subkey: "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"; ValueName: "{autopf}\{#LegacyDirName}\{#MyAppExeName}"; Flags: deletevalue
+Root: HKLM32; Subkey: "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"; ValueName: "{autopf}\{#LegacyDirName}\{#MyAppExeName}"; Flags: deletevalue
+Root: HKCU; Subkey: "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"; ValueName: "{autopf}\{#LegacyDirName}\{#MyAppExeName}"; Flags: deletevalue
+; Standard per-user autostart via HKCU Run (no Admin / no scheduled task required)
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
 
 [Icons]
-; Use Microsoft signed GUI-subsystem conhost.exe --headless to launch schtasks without flashing a cmd window
-Name: "{group}\{#MyAppName}"; Filename: "{sys}\conhost.exe"; Parameters: "--headless {sys}\schtasks.exe /Run /TN ""ASTATElevated"""; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: startmenuicon
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{sys}\conhost.exe"; Parameters: "--headless {sys}\schtasks.exe /Run /TN ""ASTATElevated"""; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+; Direct shortcuts to {app}\ASTAT.exe (unprivileged UI talks to ASTATService via Named Pipe)
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: startmenuicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall shellexec
 
 [UninstallRun]
+; Disengage WFP Kill Switch FIRST before stopping and deleting ASTATService
+Filename: "{app}\core\{#ServiceExeName}"; Parameters: "--disengage-ks"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "DisengageKillSwitchSvc"
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--disengage-ks"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "DisengageKillSwitchApp"
+Filename: "{sys}\sc.exe"; Parameters: "stop {#ServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "StopASTATService"
+Filename: "{sys}\sc.exe"; Parameters: "delete {#ServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteASTATService"
+; Clean up any leftover legacy scheduled tasks from v6.x
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""ASTATElevated"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveElevated"
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""ASTATAutostart"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAutostart"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden waituntilterminated; RunOnceId: "KillApp"
@@ -120,6 +137,12 @@ const
   PROCESS_QUERY_LIMITED_INFORMATION = $1000;
   TOKEN_QUERY = $0008;
   TokenUserInfoClass = 1;
+  WRITE_DAC = $00040000;
+  KEY_WOW64_64KEY = $0100;
+  DACL_SECURITY_INFORMATION = $00000004;
+  PROTECTED_DACL_SECURITY_INFORMATION = $80000000;
+  SDDL_REVISION_1 = 1;
+  HKEY_LOCAL_MACHINE_VAL = $80000002;
 
 function OpenSCManagerW(lpMachineName: DWORD; lpDatabaseName: String; dwDesiredAccess: DWORD): THandle;
   external 'OpenSCManagerW@advapi32.dll stdcall';
@@ -150,6 +173,14 @@ function lstrcpynW(lpString1: String; lpString2: DWORD; iMaxLength: Integer): DW
   external 'lstrcpynW@kernel32.dll stdcall';
 function LocalFree(hMem: DWORD): DWORD;
   external 'LocalFree@kernel32.dll stdcall';
+function ConvertStringSecurityDescriptorToSecurityDescriptorW(StringSecurityDescriptor: String; StringSDRevision: DWORD; var SecurityDescriptor: DWORD; SecurityDescriptorSize: DWORD): BOOL;
+  external 'ConvertStringSecurityDescriptorToSecurityDescriptorW@advapi32.dll stdcall';
+function RegOpenKeyExW(hKey: DWORD; lpSubKey: String; ulOptions: DWORD; samDesired: DWORD; var phkResult: THandle): Longint;
+  external 'RegOpenKeyExW@advapi32.dll stdcall';
+function RegSetKeySecurity(hKey: THandle; SecurityInformation: DWORD; pSecurityDescriptor: DWORD): Longint;
+  external 'RegSetKeySecurity@advapi32.dll stdcall';
+function RegCloseKey(hKey: THandle): Longint;
+  external 'RegCloseKey@advapi32.dll stdcall';
 
 function ResolveTokenUserSid(hToken: THandle): String;
 var
@@ -188,14 +219,13 @@ begin
   end;
 end;
 
-function ResolveInteractiveUserId(): String;
+function ResolveInteractiveUserSid(): String;
 var
   ShellWnd, hProc, hToken: THandle;
   ShellPid: DWORD;
-  UserDomain, UserName: String;
 begin
   Result := '';
-  // Prefer the interactive shell (explorer.exe) token SID: handles UAC over-the-shoulder & MSA (WIN-M8)
+  // Prefer interactive shell (explorer.exe) token SID so UAC over-the-shoulder grants the right user
   ShellWnd := GetShellWindow();
   if ShellWnd <> 0 then
   begin
@@ -223,7 +253,7 @@ begin
     end;
   end;
 
-  // Fallback 1: current process token SID (works for MSA/EntraID in silent or session-0 installs)
+  // Fallback: current installer process token SID
   if Result = '' then
   begin
     hToken := 0;
@@ -236,17 +266,11 @@ begin
       end;
     end;
   end;
+end;
 
-  // Fallback 2: DOMAIN\User environment variables
-  if Result = '' then
-  begin
-    UserDomain := GetEnv('USERDOMAIN');
-    UserName := GetEnv('USERNAME');
-    if UserDomain <> '' then
-      Result := UserDomain + '\' + UserName
-    else
-      Result := UserName;
-  end;
+function IsValidAccountSid(const Sid: String): Boolean;
+begin
+  Result := (Copy(Sid, 1, 9) = 'S-1-5-21-') or (Copy(Sid, 1, 9) = 'S-1-12-1-');
 end;
 
 function IsServiceStoppedOrMissing(const SvcName: String): Boolean;
@@ -261,7 +285,7 @@ begin
   try
     hSvc := OpenServiceW(hScm, SvcName, SERVICE_QUERY_STATUS);
     if hSvc = 0 then
-      Exit; // Missing service (ERROR_SERVICE_DOES_NOT_EXIST) counts as stopped
+      Exit;
     try
       if QueryServiceStatus(hSvc, Status) then
         Result := (Status.dwCurrentState = SERVICE_STOPPED);
@@ -283,16 +307,6 @@ begin
     Sleep(150);
     Elapsed := Elapsed + 150;
   end;
-end;
-
-function XmlEscape(const S: String): String;
-begin
-  Result := S;
-  StringChangeEx(Result, '&', '&amp;', True);
-  StringChangeEx(Result, '<', '&lt;', True);
-  StringChangeEx(Result, '>', '&gt;', True);
-  StringChangeEx(Result, '"', '&quot;', True);
-  StringChangeEx(Result, '''', '&apos;', True);
 end;
 
 function StartsWithCI(const S, Prefix: String): Boolean;
@@ -326,115 +340,17 @@ begin
     Exit;
   PfAuto := AddBackslash(ExpandConstant('{autopf}'));
   Pf64 := AddBackslash(ExpandConstant('{commonpf64}'));
-  // Require a dedicated subdirectory strictly under Program Files (blocks /DIR=C:\ASTAT or /DIR=%LOCALAPPDATA%\...)
   if (StartsWithCI(NormDir, PfAuto) and (Length(NormDir) > Length(PfAuto))) or
      (StartsWithCI(NormDir, Pf64) and (Length(NormDir) > Length(Pf64))) then
     Result := True;
 end;
 
-function BuildTaskXml(const UserId, ExePath, WorkDir: String; const AtLogOn: Boolean): String;
-var
-  EscUser, EscExe, EscDir, TriggersXml, ArgsXml: String;
-begin
-  EscUser := XmlEscape(UserId);
-  EscExe := XmlEscape(ExePath);
-  EscDir := XmlEscape(WorkDir);
-  if AtLogOn then
-  begin
-    TriggersXml :=
-      '  <Triggers>'#13#10 +
-      '    <LogonTrigger>'#13#10 +
-      '      <Enabled>true</Enabled>'#13#10 +
-      '      <UserId>' + EscUser + '</UserId>'#13#10 +
-      '    </LogonTrigger>'#13#10 +
-      '  </Triggers>'#13#10;
-    ArgsXml := '      <Arguments>--minimized</Arguments>'#13#10;
-  end
-  else
-  begin
-    TriggersXml := '  <Triggers />'#13#10;
-    ArgsXml := '';
-  end;
-
-  Result :=
-    '<?xml version="1.0" encoding="UTF-16"?>'#13#10 +
-    '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'#13#10 +
-    '  <RegistrationInfo>'#13#10 +
-    '    <Author>{#MyAppPublisher}</Author>'#13#10 +
-    '    <Description>{#MyAppName} {#MyAppVersion}</Description>'#13#10 +
-    '  </RegistrationInfo>'#13#10 +
-    TriggersXml +
-    '  <Principals>'#13#10 +
-    '    <Principal id="Author">'#13#10 +
-    '      <UserId>' + EscUser + '</UserId>'#13#10 +
-    '      <LogonType>InteractiveToken</LogonType>'#13#10 +
-    '      <RunLevel>HighestAvailable</RunLevel>'#13#10 +
-    '    </Principal>'#13#10 +
-    '  </Principals>'#13#10 +
-    '  <Settings>'#13#10 +
-    '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>'#13#10 +
-    '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>'#13#10 +
-    '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>'#13#10 +
-    '    <AllowHardTerminate>true</AllowHardTerminate>'#13#10 +
-    '    <StartWhenAvailable>false</StartWhenAvailable>'#13#10 +
-    '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>'#13#10 +
-    '    <AllowStartOnDemand>true</AllowStartOnDemand>'#13#10 +
-    '    <Enabled>true</Enabled>'#13#10 +
-    '    <Hidden>false</Hidden>'#13#10 +
-    '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>'#13#10 +
-    '  </Settings>'#13#10 +
-    '  <Actions Context="Author">'#13#10 +
-    '    <Exec>'#13#10 +
-    '      <Command>' + EscExe + '</Command>'#13#10 +
-    ArgsXml +
-    '      <WorkingDirectory>' + EscDir + '</WorkingDirectory>'#13#10 +
-    '    </Exec>'#13#10 +
-    '  </Actions>'#13#10 +
-    '</Task>'#13#10;
-end;
-
-function ToUtf16LeWithBom(const S: String): AnsiString;
-var
-  I, Len, Code: Integer;
-begin
-  Len := Length(S);
-  SetLength(Result, 2 + Len * 2);
-  Result[1] := Chr($FF);
-  Result[2] := Chr($FE);
-  for I := 1 to Len do
-  begin
-    Code := Ord(S[I]);
-    Result[2 + I * 2 - 1] := Chr(Code and $FF);
-    Result[2 + I * 2] := Chr((Code shr 8) and $FF);
-  end;
-end;
-
-function RegisterTaskFromXml(const TaskName, UserId, ExePath, WorkDir: String; const AtLogOn: Boolean; out ExitCode: Integer): Boolean;
-var
-  XmlPath, XmlText: String;
-begin
-  Result := False;
-  ExitCode := -1;
-  XmlPath := ExpandConstant('{tmp}\') + TaskName + '.xml';
-  XmlText := BuildTaskXml(UserId, ExePath, WorkDir, AtLogOn);
-  if not SaveStringToFile(XmlPath, ToUtf16LeWithBom(XmlText), False) then
-    Exit;
-  try
-    if Exec(ExpandConstant('{sys}\schtasks.exe'),
-      '/Create /TN "' + TaskName + '" /XML "' + XmlPath + '" /F',
-      '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
-      Result := (ExitCode = 0);
-  finally
-    DeleteFile(XmlPath);
-  end;
-end;
-
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
-  AppDir: String;
+  AppDir, LegacyDir: String;
 begin
-  AppDir := ExpandConstant('{app}');
+  AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
   if not IsSafeProgramFilesDir(AppDir) then
   begin
     Result := 'В целях безопасности {#MyAppName} должен устанавливаться только в подкаталог Program Files (' +
@@ -442,29 +358,43 @@ begin
     Exit;
   end;
 
-  // Stop previous helper service, processes, and remove stale v5.x autostart/elevated tasks before replacing files.
-  // Never execute legacy {app}\astat-helper.exe during upgrade (H-03).
+  // Stop existing ASTATService and legacy helper service before replacing files
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  WaitForServiceStopped('{#ServiceName}', 5000);
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#OldHelperServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#OldHelperServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\ASTAT\Helper');
+  RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE_64, 'SOFTWARE\ASTAT\Helper');
 
+  // Stop v6.3.1 / v7.0.0 processes
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#OldAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM ASTAT-Liquid-PoC.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#ServiceExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM citrus.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM vkturn-client.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM winws2.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM winws.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  // Stop & remove WinDivert drivers cleanly before file replacement
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop WinDivert', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\sc.exe'), 'delete WinDivert', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop WinDivert14', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\sc.exe'), 'delete WinDivert14', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
+  // Remove legacy v6.3.1 scheduled tasks
   Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "ASTATElevated" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "ASTATAutostart" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  // WIN-M8: poll WinDivert / WinDivert14 until stopped (up to 3s each) before [InstallDelete] removes WinDivert64.sys
+
   WaitForServiceStopped('WinDivert', 3000);
   WaitForServiceStopped('WinDivert14', 3000);
+
+  // Safely remove old Program Files\Remontyash Relay directory (user %APPDATA% is untouched)
+  LegacyDir := RemoveBackslashUnlessRoot(ExpandConstant('{autopf}\{#LegacyDirName}'));
+  if DirExists(LegacyDir) and (CompareText(LegacyDir, AppDir) <> 0) and IsSafeProgramFilesDir(LegacyDir) then
+  begin
+    DelTree(LegacyDir, True, True, True);
+  end;
+
   Result := '';
 end;
 
@@ -474,7 +404,7 @@ var
   IcaclsExe: String;
 begin
   IcaclsExe := ExpandConstant('{sys}\icacls.exe');
-  // SYSTEM (F), Administrators (F), Users (RX) — zero write access for non-admin accounts/processes (C-01)
+  // SYSTEM (F), Administrators (F), Users (RX) — zero write access for non-admin accounts
   if Exec(IcaclsExe,
       '"' + AppDir + '" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" "*S-1-5-32-545:(OI)(CI)(RX)" /Q',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
@@ -488,27 +418,105 @@ begin
   end;
 end;
 
+procedure StoreAllowedSidAndHardenRegKey();
+var
+  UserSid: String;
+  hKey: THandle;
+  pSD: DWORD;
+  rc: Longint;
+begin
+  UserSid := ResolveInteractiveUserSid();
+  if IsValidAccountSid(UserSid) then
+  begin
+    RegWriteStringValue(HKEY_LOCAL_MACHINE_64, 'SOFTWARE\ASTAT', 'AllowedSid', UserSid);
+  end
+  else
+  begin
+    // Fail-closed: delete any stale value so ASTATService accepts SYSTEM + Admins only
+    RegDeleteValue(HKEY_LOCAL_MACHINE_64, 'SOFTWARE\ASTAT', 'AllowedSid');
+  end;
+
+  // Harden HKLM64\SOFTWARE\ASTAT DACL directly via SDDL:
+  // SYSTEM (GA), Administrators (GA), BUILTIN\Users (GR) — zero write for non-admins!
+  hKey := 0;
+  rc := RegOpenKeyExW(HKEY_LOCAL_MACHINE_VAL, 'SOFTWARE\ASTAT', 0, WRITE_DAC or KEY_WOW64_64KEY, hKey);
+  if rc = 0 then
+  begin
+    try
+      pSD := 0;
+      if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        'D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GR;;;BU)',
+        SDDL_REVISION_1, pSD, 0) then
+      begin
+        try
+          rc := RegSetKeySecurity(hKey, DACL_SECURITY_INFORMATION or PROTECTED_DACL_SECURITY_INFORMATION, pSD);
+          if rc <> 0 then
+            MsgBox('Предупреждение: не удалось задать защищённый ACL на HKLM\SOFTWARE\ASTAT (код ' + IntToStr(rc) + ').', mbError, MB_OK);
+        finally
+          LocalFree(pSD);
+        end;
+      end;
+    finally
+      RegCloseKey(hKey);
+    end;
+  end;
+end;
+
+procedure InstallAndStartService(const AppDir: String);
+var
+  ScExe, SvcExe, BinPath: String;
+  ResultCode: Integer;
+begin
+  ScExe := ExpandConstant('{sys}\sc.exe');
+  SvcExe := AppDir + '\core\{#ServiceExeName}';
+  if not FileExists(SvcExe) then
+  begin
+    MsgBox('Предупреждение: служба {#ServiceName} не найдена (' + SvcExe + '). Работа в режиме без прав администратора будет недоступна.', mbError, MB_OK);
+    Exit;
+  end;
+
+  // Recreate cleanly so upgrades always update binPath & account config
+  Exec(ScExe, 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  WaitForServiceStopped('{#ServiceName}', 5000);
+  Exec(ScExe, 'delete {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(250);
+
+  BinPath := '\"' + SvcExe + '\"';
+  if not Exec(ScExe,
+    'create {#ServiceName} binPath= "' + BinPath + '" start= auto obj= LocalSystem DisplayName= "ASTAT Service"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+  begin
+    MsgBox('Предупреждение: не удалось зарегистрировать службу {#ServiceName} (код ' + IntToStr(ResultCode) + ').', mbError, MB_OK);
+    Exit;
+  end;
+
+  Exec(ScExe, 'description {#ServiceName} "ASTAT v{#MyAppVersion} privileged VPN and Kill Switch helper service"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ScExe, 'failure {#ServiceName} reset= 86400 actions= restart/5000/restart/10000/restart/30000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  if not Exec(ScExe, 'start {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+  begin
+    MsgBox('Предупреждение: служба {#ServiceName} зарегистрирована, но не запустилась (код ' + IntToStr(ResultCode) + '). Попробуйте перезагрузить ПК.', mbError, MB_OK);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  AppDir, ExePath, UserId: String;
-  TaskExitCode: Integer;
+  AppDir: String;
 begin
   if CurStep = ssPostInstall then
   begin
     AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
-    ExePath := AppDir + '\{#MyAppExeName}';
     HardenInstallAcl(AppDir);
+    StoreAllowedSidAndHardenRegKey();
+    InstallAndStartService(AppDir);
+  end;
+end;
 
-    UserId := ResolveInteractiveUserId();
-
-    // Register tasks via schtasks.exe /Create /XML (UTF-16LE with BOM) with strict XML escaping — zero PowerShell (H-01)
-    if not RegisterTaskFromXml('ASTATElevated', UserId, ExePath, AppDir, False, TaskExitCode) then
-      MsgBox('Предупреждение: не удалось создать задачу ASTATElevated (код ' + IntToStr(TaskExitCode) + ').', mbError, MB_OK);
-
-    if WizardIsTaskSelected('autostart') then
-    begin
-      if not RegisterTaskFromXml('ASTATAutostart', UserId, ExePath, AppDir, True, TaskExitCode) then
-        MsgBox('Предупреждение: не удалось создать задачу ASTATAutostart (код ' + IntToStr(TaskExitCode) + ').', mbError, MB_OK);
-    end;
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    RegDeleteValue(HKEY_LOCAL_MACHINE_64, 'SOFTWARE\ASTAT', 'AllowedSid');
+    RegDeleteKeyIfEmpty(HKEY_LOCAL_MACHINE_64, 'SOFTWARE\ASTAT');
   end;
 end;

@@ -803,27 +803,18 @@ winws2.exe --lua-init="zero256=string.rep(string.char(0),256)" --wf-tcp-out=443"
     }
 
     @Test
-    fun autostartTaskXmlEscapesSpecialCharsAndUsesUtf16LeBom() {
-        val xml = WindowsSystemBridge.buildAutostartTaskXml(
-            userId = "S-1-5-21-123-456-789-1001",
-            exePath = """C:\Program Files\A&B <Test> "App"\ASTAT.exe""",
-            workDir = """C:\Program Files\A&B's Dir""",
-        )
-        assertTrue(xml.contains("""encoding="UTF-16""""))
-        assertTrue(xml.contains("<Arguments>--minimized</Arguments>"))
-        assertTrue(xml.contains("A&amp;B &lt;Test&gt; &quot;App&quot;"))
-        assertTrue(xml.contains("A&amp;B&apos;s Dir"))
-        assertTrue(xml.contains("<RunLevel>HighestAvailable</RunLevel>"))
-
-        val bytes = WindowsSystemBridge.encodeUtf16LeWithBom(xml)
-        assertEquals(0xFF.toByte(), bytes[0])
-        assertEquals(0xFE.toByte(), bytes[1])
+    fun autostartRunValueQuotesPathAndRejectsTraversalOrControlChars() {
+        val value = WindowsSystemBridge.buildAutostartRunValue("""C:\Program Files\ASTAT\ASTAT.exe""")
+        assertEquals(""""C:\Program Files\ASTAT\ASTAT.exe" --minimized""", value)
 
         assertFailsWith<IllegalArgumentException> {
-            WindowsSystemBridge.buildAutostartTaskXml("S-1-5-18", """C:\a\..\ASTAT.exe""", """C:\a""")
+            WindowsSystemBridge.buildAutostartRunValue("""C:\a\..\ASTAT.exe""")
         }
         assertFailsWith<IllegalArgumentException> {
-            WindowsSystemBridge.buildAutostartTaskXml("bad\nuser", """C:\a\ASTAT.exe""", """C:\a""")
+            WindowsSystemBridge.buildAutostartRunValue("C:\\a\\ASTAT.exe\" --evil")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            WindowsSystemBridge.buildAutostartRunValue("C:\\a\\ASTAT.exe\n")
         }
     }
 
@@ -860,18 +851,14 @@ winws2.exe --lua-init="zero256=string.rep(string.char(0),256)" --wf-tcp-out=443"
     }
 
     @Test
-    fun staleAstatProxyDetectionHandlesLegacyMigrationAndPreservesExternalProxy() {
-        val markers = setOf("127.0.0.1:64048", "127.0.0.1:17890")
-        // Matches current or legacy marker
-        assertTrue(WindowsSystemBridge.isStaleAstatProxy(1, "127.0.0.1:64048", markers, legacyPortListening = true))
-        assertTrue(WindowsSystemBridge.isStaleAstatProxy(1, "127.0.0.1:17890", markers, legacyPortListening = true))
-        // Dead legacy v6.2.0 port even if marker file was already removed
-        assertTrue(WindowsSystemBridge.isStaleAstatProxy(1, "127.0.0.1:17890", emptySet(), legacyPortListening = false))
-        // Live listener on 17890 without any ASTAT marker is preserved (may belong to another tool)
-        assertFalse(WindowsSystemBridge.isStaleAstatProxy(1, "127.0.0.1:17890", emptySet(), legacyPortListening = true))
-        // Unrelated user proxy is preserved
-        assertFalse(WindowsSystemBridge.isStaleAstatProxy(1, "127.0.0.1:8080", markers, legacyPortListening = false))
+    fun staleAstatProxyDetectionMatchesRecordedMarkersAndPreservesExternalProxy() {
+        val markers = setOf("127.0.0.1:64048", "127.0.0.1:52010")
+        assertTrue(WindowsSystemBridge.isStaleAstatProxy(1, "127.0.0.1:64048", markers))
+        assertTrue(WindowsSystemBridge.isStaleAstatProxy(1, "127.0.0.1:52010", markers))
+        // Without a matching marker, external proxy is preserved
+        assertFalse(WindowsSystemBridge.isStaleAstatProxy(1, "127.0.0.1:17890", emptySet()))
+        assertFalse(WindowsSystemBridge.isStaleAstatProxy(1, "127.0.0.1:8080", markers))
         // Disabled proxy needs no reset
-        assertFalse(WindowsSystemBridge.isStaleAstatProxy(0, "127.0.0.1:17890", markers, legacyPortListening = false))
+        assertFalse(WindowsSystemBridge.isStaleAstatProxy(0, "127.0.0.1:64048", markers))
     }
 }

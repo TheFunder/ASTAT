@@ -1,5 +1,6 @@
 package app.astat.liquid.core
 
+import app.astat.liquid.model.AutoGoal
 import app.astat.liquid.model.ClientFingerprint
 import app.astat.liquid.model.ConnectionMode
 import app.astat.liquid.model.CustomRule
@@ -13,17 +14,21 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.SecureRandom
 import java.util.Locale
 
 data class BuiltCitrusConfig(
     val jsonText: String,
     val idToProxyName: Map<String, String>,
+    val autoGroupEmitted: Boolean = false,
 )
 
 /**
@@ -48,6 +53,47 @@ object CitrusConfigBuilder {
         "proxy", "auto", "direct", "reject", "reject-drop", "pass", "compatible", "global",
     )
 
+    const val MIN_LAN_PASSWORD_LEN = 12
+    const val LAN_AUTH_USERNAME = "astat"
+    private val csprng = SecureRandom()
+    private val passwordAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+
+    fun generateLanPassword(length: Int = 24): String {
+        val len = length.coerceIn(16, 64)
+        return buildString(len) {
+            repeat(len) { append(passwordAlphabet[csprng.nextInt(passwordAlphabet.length)]) }
+        }
+    }
+
+    /**
+     * Security invariant: REFUSE `allow-lan: true` without a strong CSPRNG password.
+     */
+    fun validateAllowLan(allowLanEnabled: Boolean, lanPassword: String) {
+        if (!allowLanEnabled) return
+        val pw = lanPassword.trim()
+        require(pw.length >= MIN_LAN_PASSWORD_LEN) {
+            "Allow LAN требует пароль длиной не менее $MIN_LAN_PASSWORD_LEN символов"
+        }
+        require(pw.none { it.code < 0x20 || it.code == 0x7F || it == ':' || it.isWhitespace() }) {
+            "Пароль Allow LAN содержит недопустимые символы"
+        }
+    }
+
+    private data class AutoGoalSpec(
+        val type: String,
+        val intervalSec: Int,
+        val toleranceMs: Int,
+        val toleranceRatio: Double,
+    )
+
+    private fun autoGoalSpec(goal: AutoGoal): AutoGoalSpec = when (goal) {
+        AutoGoal.Fastest -> AutoGoalSpec("url-test", 120, 50, 0.10)
+        AutoGoal.Stable -> AutoGoalSpec("fallback", 180, 500, 0.25)
+        AutoGoal.Gaming -> AutoGoalSpec("url-test", 60, 30, 0.10)
+        AutoGoal.Streaming -> AutoGoalSpec("url-test", 180, 100, 0.15)
+        AutoGoal.Balance -> AutoGoalSpec("load-balance", 120, 80, 0.15)
+    }
+
     private val allowedRawKeys = setOf(
         "type", "server", "port", "udp", "uuid", "password", "cipher", "flow", "network",
         "tls", "servername", "sni", "alpn", "client-fingerprint", "skip-cert-verify",
@@ -64,6 +110,7 @@ object CitrusConfigBuilder {
         "peers", "remote-dns-resolve", "dns", "username", "idle-session-check-interval",
         "idle-session-timeout", "min-idle-session", "udp-over-tcp", "udp-over-tcp-version",
         "encryption", "header", "headers", "path", "host", "mode",
+        "amnezia-wg-option", "smux", "fragment-opts",
     )
 
     fun build(
@@ -80,6 +127,8 @@ object CitrusConfigBuilder {
         require(controllerPort in 1..65535) { "Недопустимый controllerPort" }
         require(dnsPort in 1..65535) { "Недопустимый dnsPort" }
         require(controllerSecret.isNotEmpty() && controllerSecret.none { it.code < 0x20 }) { "Недопустимый secret" }
+        // Fail-closed: refuse Allow LAN without a strong CSPRNG password
+        validateAllowLan(state.allowLanEnabled, state.lanPassword)
         val rejectInsecure = state.rejectInsecureTls
         val ordered = buildList {
             add(selected)
@@ -89,6 +138,7 @@ object CitrusConfigBuilder {
         val usedNames = reservedNames.toMutableSet()
         val idToName = linkedMapOf<String, String>()
         val proxyNames = mutableListOf<String>()
+        val autoProxyNames = mutableListOf<String>()
         val proxiesArray = mutableListOf<JsonObject>()
 
         val defaultFp = when (state.fingerprint) {
@@ -116,8 +166,20 @@ object CitrusConfigBuilder {
                 candidate = "$base #$suffix"
                 suffix++
             }
-            proxiesArray += nodeToProxyObject(node, candidate, rejectInsecure, defaultFp, vkTurnLocalPort)
+            proxiesArray += nodeToProxyObject(
+                node = node,
+                uniqueName = candidate,
+                rejectInsecure = rejectInsecure,
+                defaultFp = defaultFp,
+                vkTurnLocalPort = vkTurnLocalPort,
+                fragmentEnabled = state.fragmentEnabled,
+                singMuxEnabled = state.singMuxEnabled,
+            )
             proxyNames += candidate
+            // Exclude vkturn from AUTO due to singleton sidecar limitation
+            if (node.protocolKind != "vkturn") {
+                autoProxyNames += candidate
+            }
             idToName[node.id] = candidate
         }
 
@@ -216,11 +278,19 @@ object CitrusConfigBuilder {
             }
         }
 
-        val dnsServers = when (state.dnsPreset) {
+        val baseDnsServers = when (state.dnsPreset) {
             DnsPreset.Cloudflare -> listOf("https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query")
             DnsPreset.Quad9 -> listOf("https://dns.quad9.net/dns-query", "https://9.9.9.9/dns-query")
             DnsPreset.AdGuard -> listOf("https://dns.adguard-dns.com/dns-query", "https://94.140.14.14/dns-query")
             DnsPreset.YandexDoh -> listOf(YANDEX_DOH, "https://1.1.1.1/dns-query")
+        }
+        val validatedCustomDoh = state.customDohUrl.trim().takeIf { it.isNotEmpty() }?.let { raw ->
+            runCatching { SubscriptionParser.validateCustomDohUrl(raw, skipDnsLookup = true).toString() }.getOrNull()
+        }
+        val dnsServers = if (validatedCustomDoh != null) {
+            listOf(validatedCustomDoh) + baseDnsServers
+        } else {
+            baseDnsServers
         }
 
         val isAetheria = selected.protocolKind == "hysteria2" && selected.obfsKind.equals("webrtc", ignoreCase = true)
@@ -232,15 +302,37 @@ object CitrusConfigBuilder {
         }
 
         val selectList = proxyNames.toMutableList()
+        val autoGroupEmitted = state.autoFastestEnabled && autoProxyNames.size > 1
+        val goalSpec = autoGoalSpec(state.autoGoal)
         val proxyGroups = buildJsonArray {
-            if (state.autoFastestEnabled && proxyNames.size > 1) {
+            if (autoGroupEmitted) {
                 add(buildJsonObject {
                     put("name", JsonPrimitive("AUTO"))
-                    put("type", JsonPrimitive("url-test"))
+                    put("type", JsonPrimitive(goalSpec.type))
+                    put("goal", JsonPrimitive(state.autoGoal.wireValue))
+                    if (state.autoGoal == AutoGoal.Balance) {
+                        put("strategy", JsonPrimitive("consistent-hashing"))
+                    }
                     put("url", JsonPrimitive("https://cp.cloudflare.com/generate_204"))
-                    put("interval", JsonPrimitive(300))
-                    put("tolerance", JsonPrimitive(50))
-                    put("proxies", JsonArray(proxyNames.map(::JsonPrimitive)))
+                    put("urls", buildJsonArray {
+                        add(JsonPrimitive("https://www.gstatic.com/generate_204"))
+                        add(JsonPrimitive("https://cp.cloudflare.com/generate_204"))
+                        add(JsonPrimitive("https://captive.apple.com/hotspot-detect.html"))
+                    })
+                    put("interval", JsonPrimitive(goalSpec.intervalSec))
+                    put("tolerance", JsonPrimitive(goalSpec.toleranceMs))
+                    put("tolerance_ratio", JsonPrimitive(goalSpec.toleranceRatio))
+                    put("delay_acceptable_ratio", JsonPrimitive(2.0))
+                    // >= 9s so Aetheria Hy2/WebRTC 8s TOTP backup-port hopping fires before failover race
+                    put("failover_delay", JsonPrimitive(9))
+                    put("failover_members", JsonPrimitive(3))
+                    put("failover_invalid_after", JsonPrimitive(5))
+                    put("site_failures", JsonPrimitive(2))
+                    put("lazy", JsonPrimitive(false))
+                    if (state.transferCheckEnabled) {
+                        put("transfer_check", JsonPrimitive(true))
+                    }
+                    put("proxies", JsonArray(autoProxyNames.map(::JsonPrimitive)))
                 })
                 selectList.add(0, "AUTO")
             }
@@ -253,7 +345,16 @@ object CitrusConfigBuilder {
 
         val cfg = buildJsonObject {
             put("mixed-port", JsonPrimitive(mixedPort))
-            put("allow-lan", JsonPrimitive(false))
+            put("allow-lan", JsonPrimitive(state.allowLanEnabled))
+            put("bind-address", JsonPrimitive(if (state.allowLanEnabled) "*" else "127.0.0.1"))
+            if (state.allowLanEnabled) {
+                put("authentication", buildJsonArray {
+                    add(JsonPrimitive("$LAN_AUTH_USERNAME:${state.lanPassword.trim()}"))
+                })
+                put("skip-auth-prefixes", buildJsonArray {
+                    add(JsonPrimitive("127.0.0.1/32"))
+                })
+            }
             put("mode", JsonPrimitive("rule"))
             put("log-level", JsonPrimitive("info"))
             put("ipv6", JsonPrimitive(false))
@@ -356,6 +457,102 @@ object CitrusConfigBuilder {
         return BuiltCitrusConfig(
             jsonText = SubscriptionParser.json.encodeToString(JsonObject.serializer(), cfg),
             idToProxyName = idToName,
+            autoGroupEmitted = autoGroupEmitted,
+        )
+    }
+
+    /**
+     * Builds a passive, loopback-only headless probe config (no TUN, no mixed-port,
+     * no system proxy, no DNS hijack) so disconnected health checks test REAL end-to-end
+     * protocol handshakes (VLESS REALITY, XHTTP, gRPC, Hysteria2, WebRTC, WG/AWG).
+     */
+    fun buildProbeConfig(
+        state: VpnUiState,
+        controllerPort: Int,
+        controllerSecret: String,
+    ): BuiltCitrusConfig {
+        require(controllerPort in 1..65535) { "Недопустимый controllerPort" }
+        require(controllerSecret.isNotEmpty() && controllerSecret.none { it.code < 0x20 }) { "Недопустимый secret" }
+        val rejectInsecure = state.rejectInsecureTls
+        val usedNames = reservedNames.toMutableSet()
+        val idToName = linkedMapOf<String, String>()
+        val proxiesArray = mutableListOf<JsonObject>()
+        val defaultFp = when (state.fingerprint) {
+            ClientFingerprint.Chrome -> "chrome"
+            ClientFingerprint.Firefox -> "firefox"
+            ClientFingerprint.Safari -> "safari"
+            ClientFingerprint.Random -> "random"
+        }
+
+        for (node in state.nodes) {
+            if (node.id in idToName || node.server.isBlank()) continue
+            if (!SubscriptionParser.isValidServerHost(node.server)) continue
+            if (node.protocolKind == "vmess" || node.protocolKind == "direct" || node.protocolKind == "reject") continue
+            if (node.protocolKind == "vkturn") continue
+            if (node.protocolKind == "hysteria2" && node.credential.isBlank() &&
+                !(node.rawProxyJson?.contains("\"password\"") == true)
+            ) {
+                continue
+            }
+            val base = node.city.trim().ifEmpty { "${node.server}:${node.port}" }
+            var candidate = base
+            var suffix = 2
+            while (!usedNames.add(candidate.lowercase(Locale.ROOT))) {
+                candidate = "$base #$suffix"
+                suffix++
+            }
+            proxiesArray += nodeToProxyObject(
+                node = node,
+                uniqueName = candidate,
+                rejectInsecure = rejectInsecure,
+                defaultFp = defaultFp,
+                vkTurnLocalPort = null,
+                fragmentEnabled = state.fragmentEnabled,
+                singMuxEnabled = state.singMuxEnabled,
+            )
+            idToName[node.id] = candidate
+        }
+
+        val cfg = buildJsonObject {
+            put("mode", JsonPrimitive("rule"))
+            put("log-level", JsonPrimitive("error"))
+            put("ipv6", JsonPrimitive(false))
+            put("unified-delay", JsonPrimitive(true))
+            put("tcp-concurrent", JsonPrimitive(true))
+            put("keep-alive-interval", JsonPrimitive(30))
+            put("external-controller", JsonPrimitive("127.0.0.1:$controllerPort"))
+            put("secret", JsonPrimitive(controllerSecret))
+            put("geo-auto-update", JsonPrimitive(false))
+            put("find-process-mode", JsonPrimitive("off"))
+            put("profile", buildJsonObject {
+                put("store-selected", JsonPrimitive(false))
+                put("store-fake-ip", JsonPrimitive(false))
+            })
+            put("dns", buildJsonObject {
+                put("enable", JsonPrimitive(false))
+                put("proxy-server-nameserver", buildJsonArray {
+                    add(JsonPrimitive("https://1.1.1.1/dns-query"))
+                    add(JsonPrimitive("https://9.9.9.9/dns-query"))
+                    add(JsonPrimitive("1.1.1.1"))
+                    add(JsonPrimitive("9.9.9.9"))
+                })
+                put("default-nameserver", buildJsonArray {
+                    add(JsonPrimitive("1.1.1.1"))
+                    add(JsonPrimitive("9.9.9.9"))
+                })
+            })
+            put("tun", buildJsonObject {
+                put("enable", JsonPrimitive(false))
+            })
+            put("proxies", JsonArray(proxiesArray))
+            put("proxy-groups", buildJsonArray {})
+            put("rules", buildJsonArray { add(JsonPrimitive("MATCH,DIRECT")) })
+        }
+
+        return BuiltCitrusConfig(
+            jsonText = SubscriptionParser.json.encodeToString(JsonObject.serializer(), cfg),
+            idToProxyName = idToName,
+            autoGroupEmitted = false,
         )
     }
 
@@ -396,7 +593,7 @@ object CitrusConfigBuilder {
 
     private val objectKeys = setOf(
         "reality-opts", "ws-opts", "grpc-opts", "h2-opts", "http-opts", "xhttp-opts",
-        "reuse-settings", "headers",
+        "reuse-settings", "headers", "amnezia-wg-option", "smux", "fragment-opts",
     )
     private val arrayKeys = setOf("alpn", "reserved", "peers", "dns")
 
@@ -525,7 +722,55 @@ object CitrusConfigBuilder {
         return JsonObject(out)
     }
 
-    private fun nodeToProxyObject(node: ServerNode, uniqueName: String, rejectInsecure: Boolean, defaultFp: String, vkTurnLocalPort: Int? = null): JsonObject {
+    private fun applyTcpDesyncAndMux(
+        map: MutableMap<String, JsonElement>,
+        protocolKind: String,
+        obfsKind: String?,
+        tlsEnabled: Boolean,
+        fragmentEnabled: Boolean,
+        singMuxEnabled: Boolean,
+    ) {
+        // Strictly skip fragment-opts/smux on UDP/QUIC protocols (Hysteria2, WebRTC, TUIC, WireGuard, vkturn)
+        val isUdpOrQuic = protocolKind in setOf("hysteria2", "tuic", "wireguard", "vkturn") ||
+            obfsKind.equals("webrtc", ignoreCase = true)
+        if (isUdpOrQuic) return
+        // Exclude plugin wrappers incompatible with fragment-opts
+        val hasUnsupportedPlugin = map.containsKey("shadow-tls-opts") ||
+            map.containsKey("restls-opts") ||
+            map.containsKey("jls-opts")
+        // fragment-opts in Citrus Go requires TLS (always true for trojan/anytls; explicit check for vless!)
+        val fragmentEligible = when (protocolKind) {
+            "vless" -> tlsEnabled
+            "trojan", "anytls" -> true
+            else -> false
+        }
+        if (fragmentEnabled && fragmentEligible && !hasUnsupportedPlugin && "fragment-opts" !in map) {
+            map["fragment-opts"] = buildJsonObject {
+                put("packets", JsonPrimitive("tlshello"))
+                put("length", JsonPrimitive("100-200"))
+                put("delay", JsonPrimitive("10-20"))
+            }
+        }
+        // smux (SingMuxOption) is supported on TCP vless/trojan/ss
+        if (singMuxEnabled && protocolKind in setOf("vless", "trojan", "ss") && "smux" !in map) {
+            map["smux"] = buildJsonObject {
+                put("enabled", JsonPrimitive(true))
+                put("protocol", JsonPrimitive("h2mux"))
+                put("max-connections", JsonPrimitive(4))
+                put("min-streams", JsonPrimitive(4))
+            }
+        }
+    }
+
+    private fun nodeToProxyObject(
+        node: ServerNode,
+        uniqueName: String,
+        rejectInsecure: Boolean,
+        defaultFp: String,
+        vkTurnLocalPort: Int? = null,
+        fragmentEnabled: Boolean = false,
+        singMuxEnabled: Boolean = false,
+    ): JsonObject {
         node.rawProxyJson?.let { raw ->
             val parsed = runCatching { SubscriptionParser.json.parseToJsonElement(raw).jsonObject }.getOrNull()
             if (parsed != null) {
@@ -568,6 +813,13 @@ object CitrusConfigBuilder {
                         map["skip-cert-verify"] = JsonPrimitive(false)
                     }
                 }
+                val rawObfs = (map["obfs"] as? JsonPrimitive)?.contentOrNull
+                val rawTls = (map["tls"] as? JsonPrimitive)?.booleanOrNull ?: (pType in setOf("trojan", "anytls"))
+                val hasRawPlugin = parsed.keys.any { k ->
+                    val lk = k.lowercase(Locale.ROOT)
+                    lk == "shadow-tls-opts" || lk == "restls-opts" || lk == "jls-opts"
+                }
+                applyTcpDesyncAndMux(map, pType, rawObfs, rawTls, fragmentEnabled && !hasRawPlugin, singMuxEnabled)
                 return JsonObject(map)
             }
         }
@@ -737,6 +989,8 @@ object CitrusConfigBuilder {
                 m["skip-cert-verify"] = JsonPrimitive(false)
             }
         }
+        val nodeTls = node.tls || node.protocolKind in setOf("trojan", "anytls") || !node.realityPublicKey.isNullOrBlank()
+        applyTcpDesyncAndMux(m, node.protocolKind, node.obfsKind, nodeTls, fragmentEnabled, singMuxEnabled)
         return JsonObject(m)
     }
 
@@ -771,14 +1025,15 @@ object CitrusConfigBuilder {
         return "$kindStr,$v,${rule.action.label}$extra"
     }
 
-    private val uriRegex = Regex("""(vless|vmess|hysteria2|hysteria|hy2|aetheria|vkturn|turn|trojan|ssr|ss|ssconf|tuic|wireguard|wg|anytls|socks5|socks4|socks|warp)://\S+""", RegexOption.IGNORE_CASE)
+    private val uriRegex = Regex("""(vless|vmess|hysteria2|hysteria|hy2|aetheria|vkturn|turn|trojan|ssr|ss|ssconf|tuic|wireguard|wg|awg|anytls|socks5|socks4|socks|warp)://\S+""", RegexOption.IGNORE_CASE)
     private val httpUrlWithPathOrCredsRegex = Regex("""(https?)://(?:[^\s/@]+@)?([A-Za-z0-9.\-:\[\]]+)(/[^\s"'<>&#)]*|\?[^\s"'<>&#)]+)""", RegexOption.IGNORE_CASE)
+    private val httpUserInfoRegex = Regex("""(https?)://[^\s/@]+@([A-Za-z0-9.\-:\[\]]+)""", RegexOption.IGNORE_CASE)
     private val vkCallRegex = Regex("""https?://(?:www\.|m\.)?vk\.(?:com|ru)/call/join/[^\s"'<>&#)]+""", RegexOption.IGNORE_CASE)
     private val brokerUrlKvRegex = Regex("""(?i)\b(broker(?:[-_]?url)?)(?:\\?"?\s*[:=]\s*\\?"?)(?:https?%3A%2F%2F|https?://)[^\s&,;"')\\]+""")
     private val uuidRegex = Regex("""\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b""")
     private val hyphenlessUuidRegex = Regex("""(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])""")
-    private val secretKeyAlt = """password|obfs[-_]?password|public[-_]?key|private[-_]?key|pre[-_]?shared[-_]?key|short[-_]?id|auth[-_]?str|psk|pinsha256|client[-_]?secret|authorization|secret|token|bearer|uuid|vk[-_]?link|wg[-_]?pub|wg[-_]?key|broker[-_]?key|broker[-_]?token|refresh[-_]?token"""
-    private val secretYamlKeyAlt = """password|obfs[-_]?password|public[-_]?key|private[-_]?key|pre[-_]?shared[-_]?key|short[-_]?id|auth[-_]?str|psk|pinsha256|client[-_]?secret|secret|token|bearer|uuid|vk[-_]?link|wg[-_]?pub|wg[-_]?key|broker[-_]?key|broker[-_]?token|refresh[-_]?token"""
+    private val secretKeyAlt = """password|obfs[-_]?password|public[-_]?key|private[-_]?key|privatekey|pre[-_]?shared[-_]?key|presharedkey|short[-_]?id|auth[-_]?str|psk|pinsha256|client[-_]?secret|authorization|secret|token|bearer|uuid|vk[-_]?link|wg[-_]?pub|wg[-_]?key|broker[-_]?key|broker[-_]?token|refresh[-_]?token|lan[-_]?password|authentication"""
+    private val secretYamlKeyAlt = """password|obfs[-_]?password|public[-_]?key|private[-_]?key|privatekey|pre[-_]?shared[-_]?key|presharedkey|short[-_]?id|auth[-_]?str|psk|pinsha256|client[-_]?secret|secret|token|bearer|uuid|vk[-_]?link|wg[-_]?pub|wg[-_]?key|broker[-_]?key|broker[-_]?token|refresh[-_]?token|lan[-_]?password|authentication"""
     private val bearerRegex = Regex("""Bearer\s+[A-Za-z0-9._\-+/=]+""", RegexOption.IGNORE_CASE)
     private val authHeaderValueRegex = Regex("""(?i)\b(authorization|proxy-authorization|set-cookie|cookie)\s*:(?!\s*(?:Bearer\s+)?\[REDACTED\])\s*[^,;\r\n}]+""")
     private val secretKvRegex = Regex("""(?i)\b($secretKeyAlt)=(?!\[(?:UUID|REDACTED)\])[^\s&,;"')\\]+""")
@@ -791,6 +1046,7 @@ object CitrusConfigBuilder {
             .replace(vkCallRegex, "https://vk.com/call/join/[REDACTED]")
             .replace(brokerUrlKvRegex) { "${it.groupValues[1]}=[REDACTED]" }
             .replace(httpUrlWithPathOrCredsRegex) { "${it.groupValues[1]}://${it.groupValues[2]}/[REDACTED]" }
+            .replace(httpUserInfoRegex) { "${it.groupValues[1]}://[REDACTED]@${it.groupValues[2]}" }
             .replace(uuidRegex, "[UUID]")
             .replace(bearerRegex, "Bearer [REDACTED]")
             .replace(authHeaderValueRegex) { "${it.groupValues[1]}: [REDACTED]" }

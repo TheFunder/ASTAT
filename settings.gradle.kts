@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "astat-liquid-poc"
+rootProject.name = "ASTAT-Windows"

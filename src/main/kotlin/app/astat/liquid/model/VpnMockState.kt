@@ -55,6 +55,44 @@ enum class NodeSort(val label: String) {
     Protocol("Протокол"),
 }
 
+enum class AutoGoal(val wireValue: String, val label: String, val hint: String) {
+    Fastest("fastest", "Быстрый", "Мин. задержка"),
+    Stable("stable", "Стабильный", "Без скачков"),
+    Gaming("gaming", "Игры", "Низкий джиттер"),
+    Streaming("streaming", "Стриминг", "Скорость"),
+    Balance("balance", "Баланс", "Распределение"),
+}
+
+enum class NodeHealthFilter(val label: String) {
+    All("Все"),
+    Alive("Живые"),
+    HideDead("Скрыть мёртвые"),
+}
+
+enum class LogFilter(val label: String) {
+    All("Все"),
+    Info("INFO"),
+    Warn("WARN"),
+}
+
+sealed interface NodeHealth {
+    data object Untested : NodeHealth
+    data object Testing : NodeHealth
+    data class Alive(val ms: Int, val jitterMs: Int = 0) : NodeHealth
+    data class Cached(val ms: Int, val jitterMs: Int = 0) : NodeHealth
+    data class Dead(val reason: String) : NodeHealth
+
+    val pingMsOrNull: Int?
+        get() = when (this) {
+            is Alive -> ms
+            is Cached -> ms
+            else -> null
+        }
+
+    val isAlive: Boolean
+        get() = this is Alive || this is Cached
+}
+
 enum class RuleKind(val label: String) {
     DomainSuffix("SUFFIX"),
     Domain("DOMAIN"),
@@ -360,6 +398,18 @@ data class VpnUiState(
     val sessionUpMb: Float = 0f,
     val history: List<TrafficSample> = List(36) { TrafficSample(0f, 0f) },
     val isNodePickerOpen: Boolean = false,
+    val homeDrawerSearch: String = "",
+    // Prism v7 Balancer-first AUTO state
+    val autoGoal: AutoGoal = AutoGoal.Fastest,
+    val manualNodePinned: Boolean = false,
+    val autoActiveNodeId: String? = null,
+    val inUseNodeIds: Set<String> = emptySet(),
+    val nodeHealthMap: Map<String, NodeHealth> = emptyMap(),
+    val pinnedNodeOrder: List<String> = emptyList(),
+    val nodeHealthFilter: NodeHealthFilter = NodeHealthFilter.All,
+    val pingTestedCount: Int = 0,
+    val pingTotalCount: Int = 0,
+    val pingNotice: String? = null,
     // Servers tab controls
     val nodeSearch: String = "",
     val nodeFilterSubId: String? = null,
@@ -372,14 +422,16 @@ data class VpnUiState(
     val uriCopiedId: String? = null,
     // Bypass / Zapret 2.0 / Rules / Live connections
     val zapretEnabled: Boolean = true,
-    val telegramDpiEnabled: Boolean = true,
-    val gameFilterEnabled: Boolean = false,
     val selectedZapretPreset: String = "zapret-auto (circular)",
     val zapretPresets: List<ZapretPreset> = MockZapretPresets,
     val bypassRightTab: BypassRightTab = BypassRightTab.Rules,
     val rules: List<CustomRule> = MockRules,
     val newRuleValue: String = "",
     val newRuleAction: RuleAction = RuleAction.Proxy,
+    val showAppPicker: Boolean = false,
+    val runningApps: List<app.astat.liquid.core.RunningAppEntry> = emptyList(),
+    val runningAppsLoading: Boolean = false,
+    val appPickerSearch: String = "",
     val connections: List<ActiveConnection> = MockConnections,
     // Settings & Live Backdrop Palette Customization
     val advancedSettings: Boolean = false,
@@ -391,9 +443,26 @@ data class VpnUiState(
     val graphicsMode: GraphicsMode = GraphicsMode.Auto,
     val bootStage: String = "Проверка окружения…",
     val dnsPreset: DnsPreset = DnsPreset.Cloudflare,
+    val customDohUrl: String = "",
     val fakeIpEnabled: Boolean = true,
     val tunStack: TunStack = TunStack.Mixed,
-    val killSwitchEnabled: Boolean = true,
+    val killSwitchEnabled: Boolean = false,
+    val allowLanInKillSwitch: Boolean = true,
+    val killSwitchEngaged: Boolean = false,
+    val killSwitchAvailable: Boolean = false,
+    val fixedMixedPort: Int = 0,
+    val allowLanEnabled: Boolean = false,
+    val lanPort: Int = 0,
+    val lanPassword: String = "",
+    val showLanPassword: Boolean = false,
+    val fragmentEnabled: Boolean = false,
+    val singMuxEnabled: Boolean = false,
+    val transferCheckEnabled: Boolean = false,
+    val exitIpInfo: app.astat.liquid.core.ExitIpInfo? = null,
+    val exitIpLoading: Boolean = false,
+    val exitIpRevealed: Boolean = false,
+    val pulseUiState: app.astat.liquid.core.PulseUiState = app.astat.liquid.core.PulseUiState(),
+    val showPulseDrawer: Boolean = false,
     val adblockEnabled: Boolean = true,
     val allowInsecureHttpSubscriptions: Boolean = false,
     val autoUpdateSubscriptions: Boolean = true,
@@ -403,12 +472,15 @@ data class VpnUiState(
     val autoStartWindows: Boolean = false,
     val autoFastestEnabled: Boolean = true,
     val diagCopied: Boolean = false,
+    val logsCopied: Boolean = false,
+    val logFilter: LogFilter = LogFilter.All,
+    val logSearch: String = "",
     val showLogsDrawer: Boolean = false,
     val logs: List<EngineLogLine> = MockLogs,
     val isElevated: Boolean = false,
     val coreAvailable: Boolean = false,
     val updateChecking: Boolean = false,
-    val updateStatus: String = "v6.3.1",
+    val updateStatus: String = "v7.0.0 · Prism",
     val latestReleaseUrl: String? = null,
     val updateAvailableTag: String? = null,
 ) {
@@ -417,6 +489,28 @@ data class VpnUiState(
 
     val inspectedNode: ServerNode
         get() = nodes.firstOrNull { it.id == inspectedNodeId } ?: selectedNode
+
+    val effectiveAutoNode: ServerNode?
+        get() = autoActiveNodeId?.let { id -> nodes.firstOrNull { it.id == id } }
+            ?: nodes.filter { it.protocolKind != "vkturn" && it.basePingMs > 0 }
+                .minByOrNull { it.basePingMs }
+            ?: nodes.firstOrNull { it.protocolKind != "vkturn" }
+
+    fun healthOf(node: ServerNode): NodeHealth =
+        nodeHealthMap[node.id] ?: when {
+            node.basePingMs > 0 -> NodeHealth.Alive(node.basePingMs)
+            node.basePingMs < 0 -> NodeHealth.Dead("тайм-аут")
+            else -> NodeHealth.Untested
+        }
+
+    val shouldShowAutoRescuePill: Boolean
+        get() {
+            if (!manualNodePinned || !autoFastestEnabled) return false
+            val manualHealth = healthOf(selectedNode)
+            val manualDead = manualHealth is NodeHealth.Dead || selectedNode.basePingMs < 0
+            if (!manualDead) return false
+            return nodes.any { it.id != selectedNode.id && it.protocolKind != "vkturn" && healthOf(it).isAlive }
+        }
 }
 
 val EmptyServerNode = ServerNode(

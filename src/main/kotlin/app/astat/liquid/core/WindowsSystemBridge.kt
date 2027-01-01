@@ -28,25 +28,41 @@ import kotlin.io.path.isRegularFile
 import kotlin.io.path.name
 import kotlin.io.path.nameWithoutExtension
 
+data class RunningAppEntry(
+    val exeName: String,
+    val isProtectedCore: Boolean = false,
+)
+
 /**
  * Windows OS integration bridge:
  * - Locates bundled `core/citrus.exe`, `core/wininet-refresh.exe`, and `zapret/bin/winws2.exe`.
  * - Safely manages HKCU System Proxy with save/restore & stale cleanup (zero PowerShell/Add-Type).
  * - Handles graceful Citrus TUN teardown (`PATCH /configs` + `DELETE /connections`).
  * - Tracks Zapret (`winws.pid`) and VK TURN (`vkturn.pid`) PIDs with exact real-path orphan cleanup.
- * - Manages real `ASTATAutostart` scheduled task via UTF-16LE XML and `schtasks.exe`.
+ * - Manages standard `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` autostart (no Admin needed).
+ * - Performs one-time atomic migration from `%APPDATA%\ASTAT-Liquid` to `%APPDATA%\ASTAT`.
  * - Hashes clipboard secrets (SHA-256) so plaintext never lingers in JVM heap.
  */
 object WindowsSystemBridge {
     private const val REG_INET_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+    private const val REG_RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+    private const val AUTOSTART_REG_NAME = "ASTAT"
     private const val PROXY_BYPASS = "localhost;127.*;10.*;172.16.*;192.168.*;*.local;<local>"
-    private const val LEGACY_PROXY_PORT = 17890
     private val allowedProxyRegNames = setOf("ProxyEnable", "ProxyServer", "ProxyOverride")
     private const val MAX_BAT_BYTES = 256L * 1024L
     private const val MAX_WINWS_ARGS = 256
     private const val MAX_ARG_LENGTH = 4096
     private const val CLIPBOARD_CLEAR_DELAY_MS = 45_000L
-    private const val AUTOSTART_TASK_NAME = "ASTATAutostart"
+    internal const val MIGRATED_V7_MARKER = ".migrated_v7"
+    internal const val REMONTYASH_IMPORTED_MARKER = ".imported_remontyash_v7"
+
+    data class LegacyMigrationResult(
+        val migratedState: Boolean = false,
+        val markerCreated: Boolean = false,
+        val cleanedLegacyRuntime: Int = 0,
+        val staleLegacyProxyServer: String? = null,
+        val error: String? = null,
+    )
 
     private const val SID_SYSTEM = "*S-1-5-18"
     private const val SID_ADMINS = "*S-1-5-32-544"
@@ -103,10 +119,6 @@ object WindowsSystemBridge {
 
     private fun proxyMarkerFile(): Path = runtimeDir().resolve("proxy.marker")
 
-    private fun legacyProxyMarkerFile(): Path = appDataDir().resolve("runtime").resolve("proxy.marker")
-
-    private fun legacyRuntimeConfigFile(): Path = appDataDir().resolve("runtime").resolve("citrus.json")
-
     private fun zapretPidFile(): Path = runtimeDir().resolve("winws.pid")
 
     private fun vkTurnPidFile(): Path = runtimeDir().resolve("vkturn.pid")
@@ -118,21 +130,38 @@ object WindowsSystemBridge {
     fun appDataDir(): Path {
         val base = System.getenv("APPDATA")?.takeIf { it.isNotBlank() }
             ?: System.getProperty("user.home")
+        return Paths.get(base, "ASTAT")
+    }
+
+    fun legacyAppDataDir(): Path {
+        val base = System.getenv("APPDATA")?.takeIf { it.isNotBlank() }
+            ?: System.getProperty("user.home")
         return Paths.get(base, "ASTAT-Liquid")
     }
+
+    fun localAppDataDir(): Path {
+        val base = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }
+            ?: return appDataDir()
+        return Paths.get(base, "ASTAT")
+    }
+
+    fun migratedV7MarkerFile(): Path = appDataDir().resolve(MIGRATED_V7_MARKER)
+
+    fun remontyashImportMarkerFile(): Path = appDataDir().resolve(REMONTYASH_IMPORTED_MARKER)
 
     /**
      * When elevated, isolate privileged runtime state (`citrus.json`, `proxy.marker`,
      * `winws.pid`, `vkturn.pid`, `instance.lock`) under `%ProgramData%\ASTAT\runtime` protected
      * by a SYSTEM+Admins-only DACL so medium-integrity processes of the same user cannot tamper
      * with or lock out the elevated instance (WIN-L3).
+     * For non-admin UI, store ephemeral runtime state under `%LOCALAPPDATA%\ASTAT\runtime`.
      */
     fun runtimeDir(): Path {
         if (isElevated()) {
             val programData = System.getenv("ProgramData")?.takeIf { it.isNotBlank() } ?: "C:\\ProgramData"
             return Paths.get(programData, "ASTAT", "runtime")
         }
-        return appDataDir().resolve("runtime")
+        return localAppDataDir().resolve("runtime")
     }
 
     fun prepareRuntimeDir(): Path {
@@ -143,6 +172,8 @@ object WindowsSystemBridge {
         rejectReparsePoint(dir)
         if (isElevated()) {
             applySidAclOrThrow(dir, isDirectory = true, adminOnlyWhenElevated = true)
+        } else {
+            runQuietly { applySidAclOrThrow(dir, isDirectory = true, adminOnlyWhenElevated = false) }
         }
         return dir
     }
@@ -157,6 +188,169 @@ object WindowsSystemBridge {
         val base = System.getenv("APPDATA")?.takeIf { it.isNotBlank() }
             ?: System.getProperty("user.home")
         return Paths.get(base, "RemontyashConnect", "config.json")
+    }
+
+    /**
+     * Performs a safe, idempotent, one-time atomic migration from `%APPDATA%\ASTAT-Liquid`
+     * to `%APPDATA%\ASTAT`, preserving DPAPI encryption bytes verbatim and never deleting
+     * the legacy `state.json` backup. Cleans up stale legacy runtime files (proxy.marker,
+     * citrus.json, probe.json, pid files) once.
+     */
+    fun migrateLegacyStateIfNeeded(
+        targetDir: Path = appDataDir(),
+        legacyDir: Path = legacyAppDataDir(),
+        onVerifyReadable: (Path) -> Boolean = ::isMigratedStateReadable,
+    ): LegacyMigrationResult {
+        val marker = targetDir.resolve(MIGRATED_V7_MARKER)
+        if (Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) {
+            return LegacyMigrationResult(migratedState = false, markerCreated = false)
+        }
+        return try {
+            if (!Files.exists(targetDir, LinkOption.NOFOLLOW_LINKS)) {
+                Files.createDirectories(targetDir)
+            }
+            rejectReparsePoint(targetDir)
+
+            val targetState = targetDir.resolve("state.json")
+            val legacyState = legacyDir.resolve("state.json")
+            var migrated = false
+
+            if (!Files.exists(targetState, LinkOption.NOFOLLOW_LINKS) &&
+                AssetIntegrity.isRegularNonReparseFile(legacyState)
+            ) {
+                val srcSize = Files.size(legacyState)
+                if (srcSize <= 0L) {
+                    return LegacyMigrationResult(error = "Исходный state.json пуст")
+                }
+                val tmp = Files.createTempFile(targetDir, "astat-mig-", ".tmp")
+                try {
+                    rejectReparsePoint(tmp)
+                    Files.copy(legacyState, tmp, StandardCopyOption.REPLACE_EXISTING)
+                    if (Files.size(tmp) != srcSize) {
+                        throw IllegalStateException("Размер скопированного state.json не совпадает")
+                    }
+                    if (!onVerifyReadable(tmp)) {
+                        throw IllegalStateException("Скопированный state.json не прошёл проверку чтения")
+                    }
+                    if (System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)) {
+                        runQuietly { applySidAclOrThrow(tmp, isDirectory = false, adminOnlyWhenElevated = false) }
+                    }
+                    rejectReparsePoint(targetState)
+                    runCatching {
+                        Files.move(tmp, targetState, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                    }.onFailure {
+                        Files.move(tmp, targetState, StandardCopyOption.REPLACE_EXISTING)
+                    }
+                    if (!onVerifyReadable(targetState)) {
+                        throw IllegalStateException("Мигрированный state.json не читается после перемещения")
+                    }
+                    migrated = true
+                } catch (t: Throwable) {
+                    runQuietly { Files.deleteIfExists(tmp) }
+                    return LegacyMigrationResult(error = t.message ?: "Ошибка миграции state.json")
+                }
+            }
+
+            // One-time cleanup of stale legacy runtime files (never touches legacy state.json backup!)
+            var staleProxyServer: String? = null
+            var cleaned = 0
+            val legacyRuntime = legacyDir.resolve("runtime")
+            if (Files.exists(legacyRuntime, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(legacyRuntime)) {
+                val oldMarker = legacyRuntime.resolve("proxy.marker")
+                if (AssetIntegrity.isRegularNonReparseFile(oldMarker)) {
+                    staleProxyServer = readMarkerServer(oldMarker)
+                }
+                for (name in listOf("proxy.marker", "citrus.json", "citrus.json.tmp", "probe.json", "winws.pid", "vkturn.pid")) {
+                    val f = legacyRuntime.resolve(name)
+                    if (AssetIntegrity.isRegularNonReparseFile(f)) {
+                        runQuietly {
+                            if (Files.deleteIfExists(f)) cleaned++
+                        }
+                    }
+                }
+            }
+            // Also clean stale v6 runtime files placed under %APPDATA%\ASTAT\runtime when non-elevated moved to %LOCALAPPDATA%
+            val appRuntime = targetDir.resolve("runtime")
+            if (appRuntime != runtimeDir() && Files.exists(appRuntime, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(appRuntime)) {
+                val oldMarker = appRuntime.resolve("proxy.marker")
+                if (staleProxyServer == null && AssetIntegrity.isRegularNonReparseFile(oldMarker)) {
+                    staleProxyServer = readMarkerServer(oldMarker)
+                }
+                for (name in listOf("proxy.marker", "citrus.json", "citrus.json.tmp", "probe.json")) {
+                    val f = appRuntime.resolve(name)
+                    if (AssetIntegrity.isRegularNonReparseFile(f)) {
+                        runQuietly {
+                            if (Files.deleteIfExists(f)) cleaned++
+                        }
+                    }
+                }
+            }
+
+            // Mark migration complete atomically ONLY after state.json copy+verify succeeded
+            writeFileAtomicSimple(marker, "v7\n".toByteArray(StandardCharsets.UTF_8))
+            LegacyMigrationResult(
+                migratedState = migrated,
+                markerCreated = true,
+                cleanedLegacyRuntime = cleaned,
+                staleLegacyProxyServer = staleProxyServer,
+            )
+        } catch (t: Throwable) {
+            LegacyMigrationResult(error = t.message ?: "Ошибка миграции данных")
+        }
+    }
+
+    private fun isMigratedStateReadable(path: Path): Boolean = runCatching {
+        if (!AssetIntegrity.isRegularNonReparseFile(path)) return@runCatching false
+        val size = Files.size(path)
+        if (size <= 0L) return@runCatching false
+        val raw = Files.readString(path, StandardCharsets.UTF_8)
+        if (raw.isBlank()) return@runCatching false
+        if (WindowsDpapiStorage.isEncrypted(raw)) {
+            WindowsDpapiStorage.unprotectUtf8(raw) != null
+        } else {
+            SubscriptionParser.json.decodeFromString<PersistedAppData>(raw)
+            true
+        }
+    }.getOrDefault(false)
+
+    private fun writeFileAtomicSimple(path: Path, bytes: ByteArray) {
+        val parent = path.toAbsolutePath().parent ?: return
+        if (!Files.exists(parent, LinkOption.NOFOLLOW_LINKS)) {
+            Files.createDirectories(parent)
+        }
+        rejectReparsePoint(parent)
+        rejectReparsePoint(path)
+        val tmp = Files.createTempFile(parent, "astat-", ".tmp")
+        try {
+            rejectReparsePoint(tmp)
+            Files.write(tmp, bytes, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)
+            runCatching {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            }.onFailure {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (t: Throwable) {
+            runQuietly { Files.deleteIfExists(tmp) }
+            throw t
+        }
+    }
+
+    fun shouldImportRemontyashOnce(
+        existingSubscriptionCount: Int,
+        markerFile: Path = remontyashImportMarkerFile(),
+        legacyConfigFile: Path = legacyRemontyashConfigFile(),
+        persistedFlag: Boolean = false,
+    ): Boolean {
+        if (persistedFlag) return false
+        if (existingSubscriptionCount > 0) return false
+        if (Files.exists(markerFile, LinkOption.NOFOLLOW_LINKS)) return false
+        return AssetIntegrity.isRegularNonReparseFile(legacyConfigFile)
+    }
+
+    fun markRemontyashImportCompleted(markerFile: Path = remontyashImportMarkerFile()) {
+        runQuietly {
+            writeFileAtomicSimple(markerFile, "imported\n".toByteArray(StandardCharsets.UTF_8))
+        }
     }
 
     private fun searchRoots(): List<Path> {
@@ -543,6 +737,69 @@ object WindowsSystemBridge {
      * digest (WIN-L2) and schedules a daemon auto-clear after 45s if the clipboard contents
      * still hash-match the copied secret.
      */
+    private val processNoiseNames = setOf(
+        "idle", "system", "registry", "memory compression",
+        "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe",
+        "lsass.exe", "svchost.exe", "dwm.exe", "fontdrvhost.exe", "conhost.exe",
+        "sihost.exe", "taskhostw.exe", "ctfmon.exe", "dllhost.exe", "audiodg.exe",
+        "spoolsv.exe", "wlanext.exe", "searchindexer.exe", "securityhealthservice.exe",
+        "msmpeng.exe", "werfault.exe", "unsecapp.exe", "wmiprvse.exe", "tiworker.exe",
+        "trustedinstaller.exe", "runtimebroker.exe", "applicationframehost.exe",
+        "shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe",
+        "textinputhost.exe", "lockapp.exe",
+    )
+
+    private val protectedCoreExeNames = setOf(
+        "astat.exe", "citrus.exe", "vkturn-client.exe", "winws2.exe", "winws.exe", "wininet-refresh.exe",
+    )
+
+    private val safeExeBasenameRegex = Regex("""^[A-Za-z0-9._()\-]{1,128}$""")
+
+    /**
+     * Pure testable sanitizer/deduplicator for visual per-app Split-Tunneling (`PROCESS-NAME`) picker.
+     * Extracts `.exe` basenames, drops system noise & malformed names, deduplicates case-insensitively,
+     * and flags ASTAT/Citrus/Zapret binaries as protected so users cannot accidentally break the tunnel.
+     */
+    fun sanitizeRunningProcessEntries(rawExecutables: Sequence<String>): List<RunningAppEntry> {
+        val dedup = linkedMapOf<String, RunningAppEntry>()
+        for (raw in rawExecutables) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.contains("..")) continue
+            val base = trimmed.substringAfterLast('\\').substringAfterLast('/').trim()
+            if (base.isEmpty() || !base.endsWith(".exe", ignoreCase = true)) continue
+            if (!safeExeBasenameRegex.matches(base)) continue
+            val lower = base.lowercase(Locale.ROOT)
+            if (lower in processNoiseNames) continue
+            dedup.putIfAbsent(
+                lower,
+                RunningAppEntry(
+                    exeName = base,
+                    isProtectedCore = lower in protectedCoreExeNames,
+                ),
+            )
+        }
+        return dedup.values.sortedWith(
+            compareBy<RunningAppEntry> { it.isProtectedCore }
+                .thenBy { it.exeName.lowercase(Locale.ROOT) },
+        )
+    }
+
+    fun enumerateRunningDesktopApps(): List<RunningAppEntry> = runCatching {
+        ProcessHandle.allProcesses().use { stream ->
+            val rawNames = stream
+                .map { ph -> ph.info().command().orElse("") }
+                .filter { it.isNotBlank() }
+                .toList()
+            sanitizeRunningProcessEntries(rawNames.asSequence())
+        }
+    }.getOrDefault(emptyList())
+
+    fun readFromClipboard(): String? = runCatching {
+        val cb = Toolkit.getDefaultToolkit().systemClipboard
+        if (!cb.isDataFlavorAvailable(DataFlavor.stringFlavor)) return@runCatching null
+        (cb.getData(DataFlavor.stringFlavor) as? String)?.take(1024 * 1024)
+    }.getOrNull()
+
     fun copyToClipboard(text: String, sensitive: Boolean = false): Boolean = runCatching {
         val sel = StringSelection(text)
         Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, sel)
@@ -568,108 +825,34 @@ object WindowsSystemBridge {
     }.getOrDefault(false)
 
     // -------------------------------------------------------------------------
-    // Real ASTATAutostart Task Scheduler integration (WIN-M9, zero PowerShell)
+    // Standard HKCU Run autostart management (works without Admin rights)
     // -------------------------------------------------------------------------
 
-    internal fun xmlEscape(raw: String): String = buildString(raw.length) {
-        for (ch in raw) {
-            when (ch) {
-                '&' -> append("&amp;")
-                '<' -> append("&lt;")
-                '>' -> append("&gt;")
-                '"' -> append("&quot;")
-                '\'' -> append("&apos;")
-                else -> append(ch)
-            }
+    internal fun buildAutostartRunValue(exePath: String): String {
+        require(exePath.isNotBlank() && !exePath.contains("..") && exePath.none { it.code < 0x20 || it.code == 0x7F || it == '"' }) {
+            "Недопустимый путь исполняемого файла для автозапуска"
         }
+        return "\"$exePath\" --minimized"
     }
 
-    internal fun buildAutostartTaskXml(userId: String, exePath: String, workDir: String): String {
-        require(userId.isNotBlank() && userId.none { it.code < 0x20 || it.code == 0x7F }) {
-            "Недопустимый идентификатор пользователя для задачи автозапуска"
-        }
-        require(exePath.isNotBlank() && !exePath.contains("..") && exePath.none { it.code < 0x20 || it.code == 0x7F }) {
-            "Недопустимый путь исполняемого файла для задачи автозапуска"
-        }
-        require(workDir.isNotBlank() && !workDir.contains("..") && workDir.none { it.code < 0x20 || it.code == 0x7F }) {
-            "Недопустимый рабочий каталог для задачи автозапуска"
-        }
-        val escUser = xmlEscape(userId)
-        val escExe = xmlEscape(exePath)
-        val escDir = xmlEscape(workDir)
-        return buildString {
-            append("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n")
-            append("<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n")
-            append("  <RegistrationInfo>\r\n")
-            append("    <Author>TheFunder</Author>\r\n")
-            append("    <Description>ASTAT ${CitrusCoreEngine.APP_VERSION}</Description>\r\n")
-            append("  </RegistrationInfo>\r\n")
-            append("  <Triggers>\r\n")
-            append("    <LogonTrigger>\r\n")
-            append("      <Enabled>true</Enabled>\r\n")
-            append("      <UserId>$escUser</UserId>\r\n")
-            append("    </LogonTrigger>\r\n")
-            append("  </Triggers>\r\n")
-            append("  <Principals>\r\n")
-            append("    <Principal id=\"Author\">\r\n")
-            append("      <UserId>$escUser</UserId>\r\n")
-            append("      <LogonType>InteractiveToken</LogonType>\r\n")
-            append("      <RunLevel>HighestAvailable</RunLevel>\r\n")
-            append("    </Principal>\r\n")
-            append("  </Principals>\r\n")
-            append("  <Settings>\r\n")
-            append("    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n")
-            append("    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n")
-            append("    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n")
-            append("    <AllowHardTerminate>true</AllowHardTerminate>\r\n")
-            append("    <StartWhenAvailable>false</StartWhenAvailable>\r\n")
-            append("    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n")
-            append("    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n")
-            append("    <Enabled>true</Enabled>\r\n")
-            append("    <Hidden>false</Hidden>\r\n")
-            append("    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n")
-            append("  </Settings>\r\n")
-            append("  <Actions Context=\"Author\">\r\n")
-            append("    <Exec>\r\n")
-            append("      <Command>$escExe</Command>\r\n")
-            append("      <Arguments>--minimized</Arguments>\r\n")
-            append("      <WorkingDirectory>$escDir</WorkingDirectory>\r\n")
-            append("    </Exec>\r\n")
-            append("  </Actions>\r\n")
-            append("</Task>\r\n")
-        }
-    }
-
-    internal fun encodeUtf16LeWithBom(text: String): ByteArray {
-        val body = text.toByteArray(StandardCharsets.UTF_16LE)
-        val out = ByteArray(2 + body.size)
-        out[0] = 0xFF.toByte()
-        out[1] = 0xFE.toByte()
-        System.arraycopy(body, 0, out, 2, body.size)
-        return out
-    }
-
-    fun isAutostartTaskEnabled(): Boolean = runCatching {
-        val p = ProcessBuilder(system32Exe("schtasks.exe"), "/Query", "/TN", AUTOSTART_TASK_NAME)
-            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-            .redirectError(ProcessBuilder.Redirect.DISCARD)
+    fun isAutostartEnabled(): Boolean = runCatching {
+        val p = ProcessBuilder(system32Exe("reg.exe"), "query", REG_RUN_KEY, "/v", AUTOSTART_REG_NAME)
+            .redirectErrorStream(true)
             .start()
-        if (!p.waitFor(3, TimeUnit.SECONDS)) {
-            p.destroyForcibly()
-            return@runCatching false
-        }
-        p.exitValue() == 0
+        val (exit, out) = ExternalConflictGuard.readProcessOutputBounded(p, timeoutMs = 3000L, maxChars = 16 * 1024)
+            ?: return@runCatching false
+        exit == 0 && out.contains(AUTOSTART_REG_NAME, ignoreCase = true) && out.contains("ASTAT.exe", ignoreCase = true)
     }.getOrDefault(false)
 
-    fun setAutostartTaskEnabled(enabled: Boolean): Result<Unit> = runCatching {
+    fun setAutostartEnabled(enabled: Boolean): Result<Unit> = runCatching {
         if (!enabled) {
-            val p = ProcessBuilder(system32Exe("schtasks.exe"), "/Delete", "/TN", AUTOSTART_TASK_NAME, "/F")
+            val p = ProcessBuilder(system32Exe("reg.exe"), "delete", REG_RUN_KEY, "/v", AUTOSTART_REG_NAME, "/f")
                 .redirectErrorStream(true)
                 .start()
-            val (exit, out) = ExternalConflictGuard.readProcessOutputBounded(p, timeoutMs = 5000L, maxChars = 64 * 1024)
-                ?: error("Таймаут удаления задачи $AUTOSTART_TASK_NAME")
-            if (exit != 0 && !out.contains("cannot find", true) && !out.contains("не удается найти", true) && isAutostartTaskEnabled()) {
-                error("Не удалось удалить задачу $AUTOSTART_TASK_NAME (код $exit)")
+            val (exit, out) = ExternalConflictGuard.readProcessOutputBounded(p, timeoutMs = 3000L, maxChars = 16 * 1024)
+                ?: error("Таймаут удаления записи автозапуска")
+            if (exit != 0 && !out.contains("unable to find", true) && !out.contains("не удается найти", true) && isAutostartEnabled()) {
+                error("Не удалось удалить запись автозапуска (код $exit)")
             }
             return@runCatching
         }
@@ -682,37 +865,24 @@ object WindowsSystemBridge {
         }
         rejectReparsePoint(exePath)
         val realExe = exePath.toRealPath(LinkOption.NOFOLLOW_LINKS)
-        val workDir = realExe.parent ?: error("Не удалось определить каталог ASTAT.exe")
-        val userSid = currentUserSid() ?: error("Не удалось определить SID пользователя")
-        val xmlBytes = encodeUtf16LeWithBom(
-            buildAutostartTaskXml(
-                userId = userSid,
-                exePath = realExe.toString(),
-                workDir = workDir.toString(),
-            ),
+        val runValue = buildAutostartRunValue(realExe.toString())
+        val p = ProcessBuilder(
+            system32Exe("reg.exe"),
+            "add", REG_RUN_KEY,
+            "/v", AUTOSTART_REG_NAME,
+            "/t", "REG_SZ",
+            "/d", runValue,
+            "/f",
         )
-        val xmlFile = runtimeDir().resolve("autostart-task.xml")
-        try {
-            writeProtectedFile(xmlFile, xmlBytes, adminOnlyWhenElevated = true)
-            val p = ProcessBuilder(
-                system32Exe("schtasks.exe"),
-                "/Create",
-                "/TN", AUTOSTART_TASK_NAME,
-                "/XML", xmlFile.toString(),
-                "/F",
-            )
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                .redirectError(ProcessBuilder.Redirect.DISCARD)
-                .start()
-            if (!p.waitFor(5, TimeUnit.SECONDS)) {
-                p.destroyForcibly()
-                error("Таймаут создания задачи $AUTOSTART_TASK_NAME")
-            }
-            if (p.exitValue() != 0) {
-                error("schtasks вернул код ${p.exitValue()} (нужны права администратора)")
-            }
-        } finally {
-            runQuietly { Files.deleteIfExists(xmlFile) }
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+        if (!p.waitFor(4, TimeUnit.SECONDS)) {
+            p.destroyForcibly()
+            error("Таймаут записи автозапуска в реестр")
+        }
+        if (p.exitValue() != 0) {
+            error("reg.exe вернул код ${p.exitValue()}")
         }
     }
 
@@ -739,30 +909,21 @@ object WindowsSystemBridge {
             null
         }
 
-    private fun collectKnownProxyMarkers(): Set<String> = buildSet {
+    private fun collectKnownProxyMarkers(extraMarker: String? = null): Set<String> = buildSet {
         appliedProxyServer?.takeIf { it.isNotBlank() }?.let(this::add)
         readMarkerServer(proxyMarkerFile())?.let(this::add)
-        readMarkerServer(legacyProxyMarkerFile())?.let(this::add)
+        extraMarker?.takeIf { it.isNotBlank() }?.let(this::add)
     }
-
-    private fun isLoopbackPortListening(port: Int): Boolean = runCatching {
-        Socket().use { s ->
-            s.connect(InetSocketAddress("127.0.0.1", port), 80)
-            true
-        }
-    }.getOrDefault(false)
 
     internal fun isStaleAstatProxy(
         enabled: Int,
         server: String?,
         knownMarkers: Set<String>,
-        legacyPortListening: Boolean,
     ): Boolean {
         if (enabled != 1) return false
         val srv = server?.trim().orEmpty()
         if (srv.isEmpty()) return false
-        if (srv in knownMarkers) return true
-        return srv == "127.0.0.1:$LEGACY_PROXY_PORT" && !legacyPortListening
+        return srv in knownMarkers
     }
 
     /**
@@ -787,33 +948,16 @@ object WindowsSystemBridge {
         return killed
     }
 
-    fun cleanupStaleProxyIfOurs() {
+    fun cleanupStaleProxyIfOurs(extraLegacyMarkerServer: String? = null) {
         val marker = proxyMarkerFile()
-        val legacyMarker = legacyProxyMarkerFile()
-        val markers = collectKnownProxyMarkers()
+        val markers = collectKnownProxyMarkers(extraLegacyMarkerServer)
         val cur = readCurrentProxy()
-        if (cur != null) {
-            val legacyListening = if (cur.server?.trim() == "127.0.0.1:$LEGACY_PROXY_PORT") {
-                isLoopbackPortListening(LEGACY_PROXY_PORT)
-            } else {
-                true
-            }
-            if (isStaleAstatProxy(cur.enabled, cur.server, markers, legacyListening)) {
-                regAddDword("ProxyEnable", 0)
-                regDelete("ProxyServer")
-                refreshWinInet()
-            }
+        if (cur != null && isStaleAstatProxy(cur.enabled, cur.server, markers)) {
+            regAddDword("ProxyEnable", 0)
+            regDelete("ProxyServer")
+            refreshWinInet()
         }
         runQuietly { Files.deleteIfExists(marker) }
-        if (legacyMarker != marker) {
-            runQuietly { Files.deleteIfExists(legacyMarker) }
-        }
-        if (isElevated()) {
-            val legacyCfg = legacyRuntimeConfigFile()
-            if (legacyCfg != runtimeConfigFile()) {
-                runQuietly { Files.deleteIfExists(legacyCfg) }
-            }
-        }
     }
 
     fun enableSystemProxy(port: Int) {
@@ -822,12 +966,7 @@ object WindowsSystemBridge {
         if (!proxyAppliedByUs) {
             val cur = readCurrentProxy()
             val markers = collectKnownProxyMarkers()
-            val legacyListening = if (cur?.server?.trim() == "127.0.0.1:$LEGACY_PROXY_PORT") {
-                isLoopbackPortListening(LEGACY_PROXY_PORT)
-            } else {
-                true
-            }
-            savedProxy = if (cur != null && isStaleAstatProxy(cur.enabled, cur.server, markers, legacyListening)) {
+            savedProxy = if (cur != null && isStaleAstatProxy(cur.enabled, cur.server, markers)) {
                 SavedProxy(0, null, null)
             } else {
                 cur
@@ -858,16 +997,7 @@ object WindowsSystemBridge {
         appliedProxyServer = null
         val cur = readCurrentProxy()
         if (cur == null || applied == null || cur.server.orEmpty() == applied) {
-            val prevIsStale = prev != null && isStaleAstatProxy(
-                prev.enabled,
-                prev.server,
-                markers,
-                legacyPortListening = if (prev.server?.trim() == "127.0.0.1:$LEGACY_PROXY_PORT") {
-                    isLoopbackPortListening(LEGACY_PROXY_PORT)
-                } else {
-                    true
-                },
-            )
+            val prevIsStale = prev != null && isStaleAstatProxy(prev.enabled, prev.server, markers)
             if (prev != null && !prevIsStale) {
                 regAddDword("ProxyEnable", prev.enabled)
                 if (!prev.server.isNullOrBlank()) regAddString("ProxyServer", prev.server)
@@ -881,10 +1011,6 @@ object WindowsSystemBridge {
             refreshWinInet()
         }
         runQuietly { Files.deleteIfExists(proxyMarkerFile()) }
-        val legacyMarker = legacyProxyMarkerFile()
-        if (legacyMarker != proxyMarkerFile()) {
-            runQuietly { Files.deleteIfExists(legacyMarker) }
-        }
     }
 
     private fun readCurrentProxy(): SavedProxy? = runCatching {

@@ -253,7 +253,7 @@ class StartupSplash(
                 g2.drawString("core", wordStartX + mainW + wordGap, wordBaselineY - 14f)
 
                 // Compact version pill beneath wordmark
-                val verText = "v${CitrusCoreEngine.APP_VERSION}"
+                val verText = "v${CitrusCoreEngine.APP_VERSION} · ${CitrusCoreEngine.APP_CODENAME}"
                 g2.font = versionFont
                 val fmVer = g2.fontMetrics
                 val pillW = fmVer.stringWidth(verText) + 18.0

@@ -11,7 +11,7 @@ plugins {
 }
 
 group = "app.astat.liquid"
-version = "6.3.1"
+version = "7.0.0"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_17
@@ -31,6 +31,7 @@ dependencies {
     implementation(compose.ui)
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
+    implementation("com.google.zxing:core:3.5.3")
     testImplementation(kotlin("test"))
 }
 
@@ -63,10 +64,14 @@ val generateAssetSha256 = tasks.register("generateAssetSha256") {
     val coreDir = project.file("core")
     val zapretDir = project.file("zapret")
     val manifestFile = project.file("src/main/resources/integrity/asset-sha256.txt")
+    inputs.dir(coreDir)
+    inputs.dir(zapretDir)
     outputs.file(manifestFile)
     doLast {
         val entries = sortedSetOf<String>()
         listOf(
+            "core/astat_ks.dll",
+            "core/astat_service.exe",
             "core/astat_win.dll",
             "core/citrus.exe",
             "core/vkturn-client.exe",
@@ -118,6 +123,9 @@ val stageBundledAssets = tasks.register("stageBundledAssets") {
         }
         if (!File(coreDir, "citrus.exe").isFile) {
             throw GradleException("Missing core/citrus.exe in $coreDir")
+        }
+        if (!File(coreDir, "astat_service.exe").isFile) {
+            throw GradleException("Missing core/astat_service.exe in $coreDir")
         }
         if (!File(zapretDir, "bin/winws2.exe").isFile) {
             throw GradleException("Missing zapret/bin/winws2.exe in $zapretDir")
@@ -188,9 +196,9 @@ compose.desktop {
             targetFormats(TargetFormat.Exe, TargetFormat.Msi)
             modules("java.net.http", "jdk.crypto.ec", "java.logging")
             packageName = "ASTAT"
-            packageVersion = "6.3.1"
+            packageVersion = "7.0.0"
             vendor = "TheFunder"
-            description = "ASTAT v6.3.1 — Liquid Glass Optical VPN Client"
+            description = "ASTAT v7.0.0 Prism — Liquid Glass Optical VPN Client"
             windows {
                 upgradeUuid = "8D6B4A31-9C2F-4E7A-A142-F921A0E4C102"
                 iconFile.set(project.file("assets/app_icon.ico"))

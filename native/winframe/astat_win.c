@@ -90,6 +90,23 @@ static LRESULT CALLBACK astat_frameless_wndproc(HWND hwnd, UINT msg, WPARAM wPar
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
+    if (msg == WM_ERASEBKGND) {
+        return 1;
+    }
+
+    if (msg == WM_GETMINMAXINFO) {
+        LRESULT base = orig ? CallWindowProcW(orig, hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+        MINMAXINFO *mmi = (MINMAXINFO *)lParam;
+        if (mmi) {
+            UINT dpi = get_window_dpi(hwnd);
+            int minW = (int)((1140 * dpi + 48) / 96);
+            int minH = (int)((720 * dpi + 48) / 96);
+            if (mmi->ptMinTrackSize.x < minW) mmi->ptMinTrackSize.x = minW;
+            if (mmi->ptMinTrackSize.y < minH) mmi->ptMinTrackSize.y = minH;
+        }
+        return base;
+    }
+
     if (msg == WM_NCCALCSIZE && wParam == TRUE) {
         NCCALCSIZE_PARAMS *ncp = (NCCALCSIZE_PARAMS *)lParam;
         if (ncp && IsZoomed(hwnd)) {
@@ -169,12 +186,11 @@ static HWND get_hwnd_from_window(JNIEnv *env, jobject window) {
 static jboolean apply_rounded_frame(HWND hwnd, jint radiusPx) {
     if (!hwnd || !IsWindow(hwnd)) return JNI_FALSE;
 
-    /* Always clear any legacy 1-bit GDI SetWindowRgn mask (never use CreateRoundRectRgn). */
-    SetWindowRgn(hwnd, NULL, TRUE);
-
     int frameDirty = 0;
 
     if (hwnd != g_subclassed_hwnd) {
+        /* Clear any legacy 1-bit GDI SetWindowRgn mask ONCE per HWND (never during live resize). */
+        SetWindowRgn(hwnd, NULL, TRUE);
         if (g_subclassed_hwnd && IsWindow(g_subclassed_hwnd) && g_orig_wndproc) {
             SetWindowLongPtrW(g_subclassed_hwnd, GWLP_WNDPROC, (LONG_PTR)g_orig_wndproc);
         }
