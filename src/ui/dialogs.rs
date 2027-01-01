@@ -705,8 +705,14 @@ fn render_file_path_modal(
                     UiAction::NoOp
                 }
             }
-            FileDialogPurpose::ExportBackup => UiAction::OpenExportBackupDialog,
-            FileDialogPurpose::ImportBackup => UiAction::OpenImportBackupDialog,
+            FileDialogPurpose::ExportBackup => UiAction::ProceedToBackupPassphrase {
+                exporting: true,
+                path: PathBuf::from(&cur_path),
+            },
+            FileDialogPurpose::ImportBackup => UiAction::ProceedToBackupPassphrase {
+                exporting: false,
+                path: PathBuf::from(&cur_path),
+            },
         }
     };
 

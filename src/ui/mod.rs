@@ -236,6 +236,7 @@ pub enum UiAction {
     FocusInput(InputId),
     CloseAllModals,
     OpenFileDialog { purpose: FileDialogPurpose },
+    ProceedToBackupPassphrase { exporting: bool, path: PathBuf },
     CopyText(String),
 }
 

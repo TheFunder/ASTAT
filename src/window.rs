@@ -44,8 +44,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWL_STYLE, GWLP_WNDPROC, GetWindowLongPtrW, GetWindowRect,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, IsWindow, IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER,
-    SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MINIMIZE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_STYLE,
+    SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WINDOW_STYLE,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WNDPROC,
     WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -161,6 +162,30 @@ pub fn minimize_animated_for_window(window: &Window) -> bool {
         return false;
     };
     minimize_animated(hwnd)
+}
+
+/// Restores (if hidden or minimized) and brings a `winit` window to the foreground.
+pub fn restore_and_focus_for_window(window: &Window) -> bool {
+    window.set_visible(true);
+    window.set_minimized(false);
+    let Some(hwnd) = hwnd_from_window(window) else {
+        window.focus_window();
+        return false;
+    };
+    let ok = restore_and_focus(hwnd);
+    window.focus_window();
+    ok
+}
+
+/// Hides a `winit` window to the system tray cleanly.
+pub fn hide_for_window(window: &Window) -> bool {
+    let Some(hwnd) = hwnd_from_window(window) else {
+        window.set_visible(false);
+        return false;
+    };
+    let ok = hide_window(hwnd);
+    window.set_visible(false);
+    ok
 }
 
 #[cfg(windows)]
@@ -471,6 +496,31 @@ mod win32_impl {
         unsafe { ShowWindow(hwnd, SW_MINIMIZE) }.as_bool()
     }
 
+    pub fn restore_and_focus(hwnd_raw: isize) -> bool {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            return false;
+        }
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd).as_bool()
+        }
+    }
+
+    pub fn hide_window(hwnd_raw: isize) -> bool {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            return false;
+        }
+        unsafe { ShowWindow(hwnd, SW_HIDE) }.as_bool()
+    }
+
     pub fn get_gpu_adapter_name() -> Option<String> {
         let mut fallback = None;
         for idx in 0..32u32 {
@@ -520,6 +570,32 @@ pub fn minimize_animated(hwnd_raw: isize) -> bool {
     #[cfg(windows)]
     {
         win32_impl::minimize_animated(hwnd_raw)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+        false
+    }
+}
+
+/// Restores (if hidden or minimized) and focuses a raw `HWND`.
+pub fn restore_and_focus(hwnd_raw: isize) -> bool {
+    #[cfg(windows)]
+    {
+        win32_impl::restore_and_focus(hwnd_raw)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+        false
+    }
+}
+
+/// Hides a raw `HWND` without closing or destroying it.
+pub fn hide_window(hwnd_raw: isize) -> bool {
+    #[cfg(windows)]
+    {
+        win32_impl::hide_window(hwnd_raw)
     }
     #[cfg(not(windows))]
     {

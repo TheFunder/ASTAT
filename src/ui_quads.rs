@@ -773,7 +773,7 @@ mod tests {
         dl.push_round_rect(100.0, 100.0, 10.0, 10.0, 2.0, UiColor::WHITE);
         dl.pop_clip();
         dl.pop_clip();
-        dl.push_arc(50.0, 50.0, 16.0, 2.0, 0.0, 3.14, true, UiColor::WHITE);
+        dl.push_arc(50.0, 50.0, 16.0, 2.0, 0.0, std::f32::consts::PI, true, UiColor::WHITE);
 
         assert_eq!(dl.len(), 4);
         assert_eq!(dl.batches().len(), 3);

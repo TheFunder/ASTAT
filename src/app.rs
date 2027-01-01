@@ -16,11 +16,12 @@ use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::engine::CitrusCoreEngine;
+use crate::file_dialog::{self, FileDialogResult};
 use crate::model::{
     AstatTab, BackdropShape, ConnectionMode, GraphicsMode, RoutingMode, VpnStatus, VpnUiState,
 };
@@ -28,6 +29,7 @@ use crate::renderer::{LiquidGlassRenderer, RenderOutcome};
 use crate::scene::{GlassFrame, Spring1D, Spring2D, evaluate_shape_transition};
 use crate::storage;
 use crate::text::FontRole;
+use crate::tray::{SystemTrayHandle, TrayCommand};
 use crate::ui::theme::{TabCards, UiTheme, compute_tab_cards, palette};
 use crate::ui::widgets::{draw_close_glyph, draw_nav_glyph};
 use crate::ui::{
@@ -37,13 +39,72 @@ use crate::ui::{
 use crate::ui_quads::{DrawList, UiColor};
 use crate::window::{
     GpuBackendKind, configure_rounded_frame_for_window, default_window_attributes,
-    minimize_animated_for_window,
+    hide_for_window, minimize_animated_for_window, restore_and_focus_for_window,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icons/app_icon.png");
 const APP_ICON_ATLAS_KEY: u64 = 0xA57A_7001_0000_0001;
 const IDLE_ENTER_SEC: f32 = 2.5;
 const CONNECTED_GREEN_DURATION_SEC: f32 = 5.0;
+const SPARKLINE_ANIM_WINDOW_MS: u64 = 600;
+
+/// Custom events posted to the `winit` event loop by tray and native COM file dialog threads.
+#[derive(Debug)]
+enum AppEvent {
+    RestoreFromTray,
+    ToggleConnectFromTray,
+    ExitFromTray,
+    FileDialogFinished {
+        purpose: FileDialogPurpose,
+        result: FileDialogResult,
+    },
+}
+
+/// Lightweight fingerprint of visual properties used to avoid waking the loop to `Poll`
+/// on non-animated background telemetry updates while disconnected/idle.
+#[derive(Debug, Clone, PartialEq)]
+struct VisualStateDigest {
+    status: VpnStatus,
+    active_tab: AstatTab,
+    is_node_picker_open: bool,
+    backdrop_preset: crate::model::BackdropPreset,
+    backdrop_shape: BackdropShape,
+    backdrop_hue_bits: u32,
+    backdrop_intensity_bits: u32,
+    flute_strength_bits: u32,
+    selected_node_id: String,
+    status_notice: Option<String>,
+    last_traffic_key: (usize, u32, u32),
+}
+
+impl VisualStateDigest {
+    fn from_state(vpn: &VpnUiState) -> Self {
+        let last_traffic_key = vpn
+            .history
+            .last()
+            .map(|s| {
+                (
+                    vpn.history.len(),
+                    s.down_mbps.to_bits(),
+                    s.up_mbps.to_bits(),
+                )
+            })
+            .unwrap_or((0, 0, 0));
+        Self {
+            status: vpn.status,
+            active_tab: vpn.active_tab,
+            is_node_picker_open: vpn.is_node_picker_open,
+            backdrop_preset: vpn.backdrop_preset,
+            backdrop_shape: vpn.backdrop_shape,
+            backdrop_hue_bits: vpn.backdrop_hue_shift_deg.to_bits(),
+            backdrop_intensity_bits: vpn.backdrop_intensity.to_bits(),
+            flute_strength_bits: vpn.flute_strength.to_bits(),
+            selected_node_id: vpn.selected_node_id.clone(),
+            status_notice: vpn.status_notice.clone(),
+            last_traffic_key,
+        }
+    }
+}
 
 #[inline]
 fn fast_out_slow_in(t: f32) -> f32 {
@@ -130,6 +191,13 @@ struct AstatApp {
     rt: Runtime,
     engine: CitrusCoreEngine,
     state_rx: watch::Receiver<Arc<VpnUiState>>,
+    proxy: EventLoopProxy<AppEvent>,
+    tray: Option<Arc<SystemTrayHandle>>,
+    start_minimized: bool,
+    is_hidden_to_tray: bool,
+    exiting_app: bool,
+    last_visual_digest: VisualStateDigest,
+    sparkline_anim_until: Option<Instant>,
     window: Option<Arc<Window>>,
     renderer: Option<LiquidGlassRenderer>,
     app_icon_uv: Option<[f32; 4]>,
@@ -195,15 +263,57 @@ struct AstatApp {
 }
 
 impl AstatApp {
-    fn new(rt: Runtime) -> Self {
+    fn new(rt: Runtime, proxy: EventLoopProxy<AppEvent>, start_minimized: bool) -> Self {
         let engine = CitrusCoreEngine::start(rt.handle().clone());
         let state_rx = engine.subscribe_state();
         let now = Instant::now();
         let snap = engine.snapshot();
+        let last_visual_digest = VisualStateDigest::from_state(&snap);
+
+        let tray_proxy = proxy.clone();
+        let tray = SystemTrayHandle::spawn(snap.status, move |cmd| {
+            let ev = match cmd {
+                TrayCommand::Open => AppEvent::RestoreFromTray,
+                TrayCommand::ToggleConnect => AppEvent::ToggleConnectFromTray,
+                TrayCommand::Exit => AppEvent::ExitFromTray,
+            };
+            let _ = tray_proxy.send_event(ev);
+        })
+        .map(Arc::new);
+
+        // Push tray tooltip/menu updates immediately even when window is hidden (0 Hz UI loop).
+        if let Some(ref tray_arc) = tray {
+            let tray_sync = Arc::clone(tray_arc);
+            let mut tray_rx = engine.subscribe_state();
+            rt.spawn(async move {
+                let mut prev = tray_rx.borrow().status;
+                tray_sync.set_status(prev);
+                while tray_rx.changed().await.is_ok() {
+                    let cur = tray_rx.borrow_and_update().status;
+                    if cur != prev {
+                        prev = cur;
+                        tray_sync.set_status(cur);
+                    }
+                }
+            });
+        }
+
+        let start_hidden = start_minimized && tray.is_some();
+        if start_hidden {
+            engine.set_window_minimized(true);
+        }
+
         Self {
             rt,
             engine,
             state_rx,
+            proxy,
+            tray,
+            start_minimized: start_hidden,
+            is_hidden_to_tray: start_hidden,
+            exiting_app: false,
+            last_visual_digest,
+            sparkline_anim_until: None,
             window: None,
             renderer: None,
             app_icon_uv: None,
@@ -266,9 +376,11 @@ impl AstatApp {
             .last_resize_instant
             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(250));
         let green_active = self.connected_green_until.is_some_and(|u| now < u);
+        let sparkline_active = self.sparkline_anim_until.is_some_and(|u| now < u);
         since_input < IDLE_ENTER_SEC
             || resizing_recent
             || green_active
+            || sparkline_active
             || vpn.status == VpnStatus::Connecting
             || vpn.is_node_picker_open
             || self.ui.orb_hovered
@@ -391,6 +503,178 @@ impl AstatApp {
         }
     }
 
+    fn hide_to_tray(&mut self) {
+        if let Some(ref w) = self.window {
+            hide_for_window(w);
+        }
+        self.is_hidden_to_tray = true;
+        self.is_minimized = true;
+        self.engine.set_window_minimized(true);
+    }
+
+    fn ensure_renderer(&mut self) -> bool {
+        if self.renderer.is_some() {
+            return true;
+        }
+        let Some(window) = self.window.clone() else {
+            return false;
+        };
+        match LiquidGlassRenderer::new(window) {
+            Ok(r) => {
+                if r.auto_lite_mode() {
+                    tracing::info!(
+                        "Weak/software adapter detected; enabling Lite mode automatically"
+                    );
+                }
+                self.renderer = Some(r);
+                true
+            }
+            Err(err) => {
+                tracing::error!("Failed to initialize GPU renderer: {err}");
+                false
+            }
+        }
+    }
+
+    fn restore_from_tray(&mut self, event_loop: &ActiveEventLoop) {
+        self.is_hidden_to_tray = false;
+        self.is_minimized = false;
+        self.engine.set_window_minimized(false);
+        if !self.ensure_renderer() {
+            self.shutdown_and_exit(event_loop);
+            return;
+        }
+        if let Some(ref w) = self.window {
+            restore_and_focus_for_window(w);
+            let sz = w.inner_size();
+            if sz.width > 0
+                && sz.height > 0
+                && let Some(ref mut r) = self.renderer
+            {
+                r.resize(sz.width, sz.height);
+            }
+            w.request_redraw();
+        }
+        self.touch_interaction();
+    }
+
+    fn request_hide_or_exit(&mut self, event_loop: &ActiveEventLoop) {
+        if self.tray.is_some() && !self.exiting_app {
+            self.hide_to_tray();
+        } else {
+            self.shutdown_and_exit(event_loop);
+        }
+    }
+
+    fn shutdown_and_exit(&mut self, event_loop: &ActiveEventLoop) {
+        self.exiting_app = true;
+        if let Some(tray) = self.tray.take() {
+            tray.shutdown();
+        }
+        self.engine.shutdown();
+        event_loop.exit();
+    }
+
+    fn open_file_dialog_fallback(&mut self, purpose: FileDialogPurpose) {
+        match purpose {
+            FileDialogPurpose::ExportBackup => {
+                self.ui.backup_passphrase.clear();
+                self.ui.input_mut(InputId::BackupPassphrase).clear();
+                self.ui.modal = ActiveModal::BackupPassphrase {
+                    exporting: true,
+                    path: None,
+                };
+                self.ui.focused_input = Some(InputId::BackupPassphrase);
+            }
+            FileDialogPurpose::ImportBackup => {
+                self.ui.backup_passphrase.clear();
+                self.ui.input_mut(InputId::BackupPassphrase).clear();
+                self.ui.modal = ActiveModal::BackupPassphrase {
+                    exporting: false,
+                    path: None,
+                };
+                self.ui.focused_input = Some(InputId::BackupPassphrase);
+            }
+            FileDialogPurpose::ImportQrImage | FileDialogPurpose::ExportQrPng => {
+                let default_name = match purpose {
+                    FileDialogPurpose::ImportQrImage => String::new(),
+                    FileDialogPurpose::ExportQrPng => "astat-node-qr.png".into(),
+                    _ => String::new(),
+                };
+                self.ui.file_path_input = default_name.clone();
+                self.ui
+                    .input_mut(InputId::FilePathPrompt)
+                    .sync_external(&default_name);
+                self.ui.modal = ActiveModal::FilePathPrompt {
+                    purpose,
+                    default_name,
+                };
+                self.ui.focused_input = Some(InputId::FilePathPrompt);
+            }
+        }
+    }
+
+    fn launch_native_file_dialog(&mut self, purpose: FileDialogPurpose) {
+        let proxy = self.proxy.clone();
+        let started = file_dialog::open_async(purpose, move |p, result| {
+            let _ = proxy.send_event(AppEvent::FileDialogFinished { purpose: p, result });
+        });
+        if !started {
+            tracing::warn!("Could not launch native file dialog for {purpose:?}; opening fallback");
+            self.open_file_dialog_fallback(purpose);
+        }
+    }
+
+    fn handle_file_dialog_result(&mut self, purpose: FileDialogPurpose, result: FileDialogResult) {
+        self.touch_interaction();
+        match result {
+            FileDialogResult::Cancelled => {}
+            FileDialogResult::Unavailable(reason) => {
+                tracing::warn!("Native file dialog unavailable ({reason}); using fallback modal");
+                self.open_file_dialog_fallback(purpose);
+            }
+            FileDialogResult::Selected(path) => match purpose {
+                FileDialogPurpose::ImportQrImage => {
+                    self.engine.import_qr_from_file(path);
+                    self.ui.modal = ActiveModal::None;
+                    self.ui.focused_input = None;
+                }
+                FileDialogPurpose::ExportQrPng => {
+                    let uri = self.ui.qr_export_uri.clone().unwrap_or_default();
+                    if !uri.is_empty() {
+                        self.engine.export_qr_png(uri, path);
+                    }
+                    self.ui.modal = ActiveModal::None;
+                    self.ui.focused_input = None;
+                }
+                FileDialogPurpose::ExportBackup => {
+                    let pstr = path.display().to_string();
+                    self.ui.file_path_input = pstr.clone();
+                    self.ui.input_mut(InputId::FilePathPrompt).sync_external(&pstr);
+                    self.ui.backup_passphrase.clear();
+                    self.ui.input_mut(InputId::BackupPassphrase).clear();
+                    self.ui.modal = ActiveModal::BackupPassphrase {
+                        exporting: true,
+                        path: Some(path),
+                    };
+                    self.ui.focused_input = Some(InputId::BackupPassphrase);
+                }
+                FileDialogPurpose::ImportBackup => {
+                    let pstr = path.display().to_string();
+                    self.ui.file_path_input = pstr.clone();
+                    self.ui.input_mut(InputId::FilePathPrompt).sync_external(&pstr);
+                    self.ui.backup_passphrase.clear();
+                    self.ui.input_mut(InputId::BackupPassphrase).clear();
+                    self.ui.modal = ActiveModal::BackupPassphrase {
+                        exporting: false,
+                        path: Some(path),
+                    };
+                    self.ui.focused_input = Some(InputId::BackupPassphrase);
+                }
+            },
+        }
+    }
+
     fn dispatch_action(&mut self, action: UiAction, event_loop: &ActiveEventLoop) {
         self.touch_interaction();
         match action {
@@ -401,8 +685,7 @@ impl AstatApp {
                 }
             }
             UiAction::CloseWindow => {
-                self.engine.shutdown();
-                event_loop.exit();
+                self.request_hide_or_exit(event_loop);
             }
             UiAction::ToggleDiagnostics => {
                 self.show_diagnostics = !self.show_diagnostics;
@@ -503,13 +786,7 @@ impl AstatApp {
             UiAction::SubmitImport => self.engine.submit_import(),
             UiAction::ImportFromClipboard => self.engine.import_from_clipboard(),
             UiAction::OpenImportQrDialog => {
-                self.ui.file_path_input.clear();
-                self.ui.input_mut(InputId::FilePathPrompt).clear();
-                self.ui.modal = ActiveModal::FilePathPrompt {
-                    purpose: FileDialogPurpose::ImportQrImage,
-                    default_name: String::new(),
-                };
-                self.ui.focused_input = Some(InputId::FilePathPrompt);
+                self.launch_native_file_dialog(FileDialogPurpose::ImportQrImage);
             }
             UiAction::ImportQrFile(path) => {
                 self.engine.import_qr_from_file(path);
@@ -688,22 +965,10 @@ impl AstatApp {
                 );
             }
             UiAction::OpenExportBackupDialog => {
-                self.ui.backup_passphrase.clear();
-                self.ui.input_mut(InputId::BackupPassphrase).clear();
-                self.ui.modal = ActiveModal::BackupPassphrase {
-                    exporting: true,
-                    path: None,
-                };
-                self.ui.focused_input = Some(InputId::BackupPassphrase);
+                self.launch_native_file_dialog(FileDialogPurpose::ExportBackup);
             }
             UiAction::OpenImportBackupDialog => {
-                self.ui.backup_passphrase.clear();
-                self.ui.input_mut(InputId::BackupPassphrase).clear();
-                self.ui.modal = ActiveModal::BackupPassphrase {
-                    exporting: false,
-                    path: None,
-                };
-                self.ui.focused_input = Some(InputId::BackupPassphrase);
+                self.launch_native_file_dialog(FileDialogPurpose::ImportBackup);
             }
             UiAction::ExportEncryptedBackup { dest, passphrase } => {
                 self.engine.export_encrypted_backup(dest, passphrase);
@@ -795,21 +1060,19 @@ impl AstatApp {
                 });
             }
             UiAction::OpenFileDialog { purpose } => {
-                let default_name = match purpose {
-                    FileDialogPurpose::ImportQrImage => String::new(),
-                    FileDialogPurpose::ExportQrPng => "astat-node-qr.png".into(),
-                    FileDialogPurpose::ExportBackup => "astat-backup.astatbackup".into(),
-                    FileDialogPurpose::ImportBackup => String::new(),
+                self.launch_native_file_dialog(purpose);
+            }
+            UiAction::ProceedToBackupPassphrase { exporting, path } => {
+                let pstr = path.display().to_string();
+                self.ui.file_path_input = pstr.clone();
+                self.ui.input_mut(InputId::FilePathPrompt).sync_external(&pstr);
+                self.ui.backup_passphrase.clear();
+                self.ui.input_mut(InputId::BackupPassphrase).clear();
+                self.ui.modal = ActiveModal::BackupPassphrase {
+                    exporting,
+                    path: Some(path),
                 };
-                self.ui.file_path_input = default_name.clone();
-                self.ui
-                    .input_mut(InputId::FilePathPrompt)
-                    .sync_external(&default_name);
-                self.ui.modal = ActiveModal::FilePathPrompt {
-                    purpose,
-                    default_name,
-                };
-                self.ui.focused_input = Some(InputId::FilePathPrompt);
+                self.ui.focused_input = Some(InputId::BackupPassphrase);
             }
             UiAction::CopyText(txt) => {
                 if storage::copy_to_clipboard(&txt, false) {
@@ -1623,12 +1886,12 @@ impl AstatApp {
     }
 }
 
-impl ApplicationHandler for AstatApp {
+impl ApplicationHandler<AppEvent> for AstatApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
         }
-        let attrs = default_window_attributes();
+        let attrs = default_window_attributes().with_visible(!self.start_minimized);
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
@@ -1638,21 +1901,38 @@ impl ApplicationHandler for AstatApp {
             }
         };
         configure_rounded_frame_for_window(&window, true);
-        let renderer = match LiquidGlassRenderer::new(Arc::clone(&window)) {
-            Ok(r) => r,
-            Err(err) => {
-                tracing::error!("Failed to initialize GPU renderer: {err}");
-                event_loop.exit();
-                return;
-            }
-        };
-        if renderer.auto_lite_mode() {
-            tracing::info!("Weak/software adapter detected; enabling Lite mode automatically");
+        self.window = Some(Arc::clone(&window));
+
+        if self.start_minimized {
+            self.is_hidden_to_tray = true;
+            self.is_minimized = true;
+            self.engine.set_window_minimized(true);
+            self.engine.set_boot_stage("Готов к работе");
+            return;
+        }
+
+        if !self.ensure_renderer() {
+            self.shutdown_and_exit(event_loop);
+            return;
         }
         self.engine.set_boot_stage("Готов к работе");
-        self.window = Some(Arc::clone(&window));
-        self.renderer = Some(renderer);
         window.request_redraw();
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
+        match event {
+            AppEvent::RestoreFromTray => self.restore_from_tray(event_loop),
+            AppEvent::ToggleConnectFromTray => self.engine.toggle_connect(),
+            AppEvent::ExitFromTray => self.shutdown_and_exit(event_loop),
+            AppEvent::FileDialogFinished { purpose, result } => {
+                self.handle_file_dialog_result(purpose, result);
+                if !self.is_hidden_to_tray
+                    && let Some(ref w) = self.window
+                {
+                    w.request_redraw();
+                }
+            }
+        }
     }
 
     fn window_event(
@@ -1663,8 +1943,7 @@ impl ApplicationHandler for AstatApp {
     ) {
         match event {
             WindowEvent::CloseRequested => {
-                self.engine.shutdown();
-                event_loop.exit();
+                self.request_hide_or_exit(event_loop);
             }
             WindowEvent::Resized(size) => {
                 let min_now = size.width == 0 || size.height == 0;
@@ -1802,21 +2081,46 @@ impl ApplicationHandler for AstatApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.is_minimized || self.is_occluded {
+        if self.is_hidden_to_tray || self.is_minimized || self.is_occluded {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
         let Some(window) = self.window.clone() else {
             return;
         };
-        let vpn = self.state_rx.borrow().clone();
-        let active = self.is_actively_animating(&vpn);
+        let mut vpn = self.state_rx.borrow().clone();
+        let mut visual_transition_changed = false;
         let state_changed = self.state_rx.has_changed().unwrap_or(false);
         if state_changed {
-            let _ = self.state_rx.borrow_and_update();
-            self.touch_interaction();
+            vpn = self.state_rx.borrow_and_update().clone();
+            let digest = VisualStateDigest::from_state(&vpn);
+            if digest != self.last_visual_digest {
+                let traffic_only = digest.status == self.last_visual_digest.status
+                    && digest.active_tab == self.last_visual_digest.active_tab
+                    && digest.is_node_picker_open == self.last_visual_digest.is_node_picker_open
+                    && digest.backdrop_preset == self.last_visual_digest.backdrop_preset
+                    && digest.backdrop_shape == self.last_visual_digest.backdrop_shape
+                    && digest.backdrop_hue_bits == self.last_visual_digest.backdrop_hue_bits
+                    && digest.backdrop_intensity_bits
+                        == self.last_visual_digest.backdrop_intensity_bits
+                    && digest.flute_strength_bits == self.last_visual_digest.flute_strength_bits
+                    && digest.selected_node_id == self.last_visual_digest.selected_node_id
+                    && digest.status_notice == self.last_visual_digest.status_notice
+                    && digest.last_traffic_key != self.last_visual_digest.last_traffic_key;
+
+                if traffic_only && vpn.status == VpnStatus::Connected {
+                    // Brief smooth sparkline animation on 1s traffic tick without permanent Poll.
+                    self.sparkline_anim_until =
+                        Some(Instant::now() + Duration::from_millis(SPARKLINE_ANIM_WINDOW_MS));
+                } else if !traffic_only {
+                    visual_transition_changed = true;
+                    self.touch_interaction();
+                }
+                self.last_visual_digest = digest;
+            }
         }
-        if active || state_changed {
+        let active = self.is_actively_animating(&vpn);
+        if active || visual_transition_changed {
             self.next_idle_redraw = Instant::now();
             window.request_redraw();
             event_loop.set_control_flow(ControlFlow::Poll);
@@ -1827,7 +2131,7 @@ impl ApplicationHandler for AstatApp {
             } else {
                 Duration::from_millis(66) // ~15 Hz when unfocused
             };
-            if now >= self.next_idle_redraw {
+            if state_changed || now >= self.next_idle_redraw {
                 self.next_idle_redraw = now + interval;
                 window.request_redraw();
             }
@@ -1836,6 +2140,9 @@ impl ApplicationHandler for AstatApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(tray) = self.tray.take() {
+            tray.shutdown();
+        }
         self.engine.shutdown();
     }
 }
@@ -1887,7 +2194,7 @@ fn query_working_set_mb() -> u64 {
 }
 
 /// Launches the native ASTAT Windows client.
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(start_minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
@@ -1900,8 +2207,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .thread_name("astat-tokio")
         .build()?;
 
-    let event_loop = EventLoop::new()?;
-    let mut app = AstatApp::new(rt);
+    let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    let mut app = AstatApp::new(rt, proxy, start_minimized);
     event_loop.run_app(&mut app)?;
     Ok(())
 }
