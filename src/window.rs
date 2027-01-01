@@ -135,6 +135,29 @@ pub fn is_weak_adapter_name(name: &str) -> bool {
         "intel hd graphics 510",
         "intel hd graphics 515",
         "intel hd graphics 520",
+        "intel(r) hd graphics 610",
+        "intel(r) hd graphics 620",
+        "intel(r) hd graphics 630",
+        "intel hd graphics 610",
+        "intel hd graphics 620",
+        "intel hd graphics 630",
+        "uhd graphics 600",
+        "uhd graphics 605",
+        "uhd graphics 610",
+        "uhd graphics 615",
+        "uhd graphics 617",
+        "uhd graphics 620",
+        "uhd graphics 630",
+        "uhd graphics 710",
+        "uhd graphics 730",
+        "vega 3",
+        "radeon r2",
+        "radeon r3",
+        "radeon r4",
+        "radeon r5",
+        "gt 710",
+        "gt 730",
+        "mx110",
     ];
     WEAK_SUBSTRINGS.iter().any(|needle| lower.contains(needle))
 }
@@ -223,6 +246,21 @@ mod win32_impl {
     }
 
     unsafe extern "system" fn astat_frameless_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            astat_frameless_wndproc_inner(hwnd, msg, wparam, lparam)
+        }));
+        match res {
+            Ok(v) => v,
+            Err(_) => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    unsafe fn astat_frameless_wndproc_inner(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,

@@ -349,6 +349,8 @@ fn render_logs_modal(
     }
 }
 
+const PULSE_IDLE_HINT: &str = "Нажмите «Запуск», чтобы проверить скорость, пинг, джиттер, доступность сервисов РФ/Global и STUN UDP утечки.";
+
 fn render_pulse_modal(
     dl: &mut DrawList,
     text: &mut TextEngine,
@@ -367,7 +369,41 @@ fn render_pulse_modal(
     let scroll_h = (body_h - footer_h - theme.dp(8.0)).max(60.0);
 
     let services_len = p.sample.as_ref().map(|s| s.services.len()).unwrap_or(0);
-    let est_h = theme.dp(170.0) + services_len as f32 * theme.dp(26.0);
+    // Measure wrapped headline/summary/step text so the scroll extent is exact and long
+    // verdicts never overlap the chips below. Measured at the narrower (scrollbar) width.
+    let measure_w = (iw - theme.dp(8.0)).max(80.0);
+    let mut est_h = theme.dp(28.0) + theme.dp(8.0);
+    match p.stage {
+        PulseStage::Idle => {
+            let mpx = theme.sp(12.0);
+            est_h += text.measure_text(PULSE_IDLE_HINT, FontRole::InterRegular, mpx, mpx * 1.38, Some(measure_w)).1;
+        }
+        PulseStage::RunningSample => {
+            let spx = theme.sp(12.0);
+            let (_, h) = text.measure_text(&p.current_step, FontRole::InterMedium, spx, spx * 1.3, Some(measure_w));
+            est_h += (h + theme.dp(6.0)).max(theme.dp(24.0)) + theme.dp(5.0);
+        }
+        PulseStage::Error => {
+            let epx = theme.sp(12.0);
+            let err = p.error_message.as_deref().unwrap_or("Ошибка диагностики Pulse");
+            est_h += text.measure_text(err, FontRole::InterMedium, epx, epx * 1.35, Some(measure_w)).1;
+        }
+        PulseStage::Completed => {
+            if let Some(verdict) = &p.verdict {
+                let hpx = theme.sp(14.5);
+                let mpx = theme.sp(10.2);
+                let (_, hh) = text.measure_text(&verdict.headline, FontRole::InterSemiBold, hpx, hpx * 1.25, Some((measure_w - theme.dp(110.0)).max(60.0)));
+                let (_, sh) = text.measure_text(&verdict.summary, FontRole::JetBrainsMonoMedium, mpx, mpx * 1.3, Some(measure_w));
+                est_h += (hh + theme.dp(6.0)).max(theme.dp(24.0))
+                    + (sh + theme.dp(6.0)).max(theme.dp(24.0))
+                    + theme.dp(28.0)
+                    + if verdict.leak_audit.is_some() { theme.dp(24.0) } else { 0.0 }
+                    + theme.dp(28.0)
+                    + theme.dp(10.0)
+                    + services_len as f32 * theme.dp(24.0);
+            }
+        }
+    }
     let need_bar = est_h > scroll_h + 1.0;
     let bw = if need_bar { iw - theme.dp(8.0) } else { iw };
 
@@ -396,7 +432,7 @@ fn render_pulse_modal(
                 let mpx = theme.sp(12.0);
                 text.draw_text(
                     dl,
-                    "Нажмите «Запуск», чтобы проверить скорость, пинг, джиттер, доступность сервисов РФ/Global и STUN UDP утечки.",
+                    PULSE_IDLE_HINT,
                     ix,
                     cy,
                     FontRole::InterRegular,
@@ -409,8 +445,8 @@ fn render_pulse_modal(
             }
             PulseStage::RunningSample => {
                 let spx = theme.sp(12.0);
-                text.draw_text(dl, &p.current_step, ix, cy, FontRole::InterMedium, spx, spx * 1.3, theme.text_primary, Some(bw), None);
-                cy += theme.dp(24.0);
+                let (_, step_h) = text.draw_text(dl, &p.current_step, ix, cy, FontRole::InterMedium, spx, spx * 1.3, theme.text_primary, Some(bw), None);
+                cy += (step_h + theme.dp(6.0)).max(theme.dp(24.0));
                 let bh = theme.dp(5.0);
                 dl.push_round_rect(ix, cy, bw, bh, bh * 0.5, UiColor::WHITE.with_alpha(0.12));
                 let frac = (p.progress_pct as f32 / 100.0).clamp(0.04, 1.0);
@@ -424,16 +460,16 @@ fn render_pulse_modal(
             PulseStage::Completed => {
                 if let (Some(sample), Some(verdict)) = (&p.sample, &p.verdict) {
                     let hpx = theme.sp(14.5);
-                    text.draw_text(dl, &verdict.headline, ix, cy, FontRole::InterSemiBold, hpx, hpx * 1.25, theme.text_primary, Some(bw - theme.dp(110.0)), None);
+                    let (_, head_h) = text.draw_text(dl, &verdict.headline, ix, cy, FontRole::InterSemiBold, hpx, hpx * 1.25, theme.text_primary, Some(bw - theme.dp(110.0)), None);
                     let score_lbl = format!("{:.1}/10 · {}", verdict.score, verdict.grade);
                     let tpx = theme.sp(theme.font_tag_sp);
                     let (stw, _) = text.measure_text(&score_lbl, FontRole::JetBrainsMonoMedium, tpx, tpx * 1.2, None);
                     draw_mini_tag(dl, text, &score_lbl, ix + bw - (stw + theme.dp(12.0)), cy, if verdict.score >= 7.0 { theme.accent_connected } else { theme.accent_warn }, 0.16, theme, 1.0);
-                    cy += theme.dp(24.0);
+                    cy += (head_h + theme.dp(6.0)).max(theme.dp(24.0));
 
                     let mpx = theme.sp(10.2);
-                    text.draw_text(dl, &verdict.summary, ix, cy, FontRole::JetBrainsMonoMedium, mpx, mpx * 1.3, theme.text_secondary, Some(bw), None);
-                    cy += theme.dp(24.0);
+                    let (_, sum_h) = text.draw_text(dl, &verdict.summary, ix, cy, FontRole::JetBrainsMonoMedium, mpx, mpx * 1.3, theme.text_secondary, Some(bw), None);
+                    cy += (sum_h + theme.dp(6.0)).max(theme.dp(24.0));
 
                     // Exit IP masked / reveal row
                     let raw_ip = vpn
@@ -512,8 +548,10 @@ fn render_pulse_modal(
                             svc.detail.clone()
                         };
                         let rcol = if svc.reachable { theme.accent_connected } else { theme.accent_danger };
-                        text.draw_text(dl, &left, ix, cy, FontRole::InterRegular, spx, spx * 1.2, theme.text_primary, Some(bw * 0.62), None);
                         let (rw, _) = text.measure_text(&right, FontRole::JetBrainsMonoMedium, mpx, mpx * 1.2, None);
+                        // Single line per row (truncate, never wrap into the next row).
+                        let left_fit = truncate_to_width(text, &left, FontRole::InterRegular, spx, (bw - rw - theme.dp(12.0)).max(60.0));
+                        text.draw_text(dl, &left_fit, ix, cy, FontRole::InterRegular, spx, spx * 1.2, theme.text_primary, None, None);
                         text.draw_text(dl, &right, ix + bw - rw, cy + theme.dp(1.0), FontRole::JetBrainsMonoMedium, mpx, mpx * 1.2, rcol, None, None);
                         cy += theme.dp(24.0);
                     }

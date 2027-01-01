@@ -21,14 +21,94 @@ use crate::ui_quads::{DrawList, UiColor};
 pub const PRESET_GRID_COLS: usize = 3;
 pub const SHAPE_GRID_COLS: usize = 4;
 
+/// `Интенсивность` slider range (matches `apply_slider_drag` + `SetBackdropIntensity` clamp).
+pub const INTENSITY_MIN: f32 = 0.45;
+pub const INTENSITY_MAX: f32 = 1.35;
+
+// Right appearance card vertical rhythm (dp). Tuned so all 12 palettes + 3 sliders +
+// Graphics + all 8 shapes fit without scrolling at the 1140×720 minimum window.
+const RC_CAP_H: f32 = 18.0;
+const RC_PRESET_H: f32 = 30.0;
+const RC_PRESET_GAP: f32 = 5.0;
+const RC_AFTER_PRESETS: f32 = 8.0;
+const RC_SLIDER_LABEL_H: f32 = 17.0;
+const RC_SLIDER_H: f32 = 22.0;
+const RC_SUBCAP_H: f32 = 16.0;
+const RC_GFX_SW_H: f32 = 28.0;
+const RC_AFTER_GFX: f32 = 10.0;
+const RC_SHAPE_H: f32 = 28.0;
+const RC_SHAPE_GAP: f32 = 5.0;
+const RC_BOTTOM_PAD: f32 = 6.0;
+const RC_ABOUT_H: f32 = 50.0;
+const RC_ABOUT_GAP: f32 = 10.0;
+
+/// Exact scrollable content height of the right appearance card (matches the draw code).
+fn right_card_content_h(theme: &UiTheme) -> f32 {
+    let preset_rows = BackdropPreset::ALL.len().div_ceil(PRESET_GRID_COLS) as f32;
+    let shape_rows = BackdropShape::ALL.len().div_ceil(SHAPE_GRID_COLS) as f32;
+    theme.dp(RC_CAP_H)
+        + preset_rows * (theme.dp(RC_PRESET_H) + theme.dp(RC_PRESET_GAP))
+        + theme.dp(RC_AFTER_PRESETS)
+        + 3.0 * (theme.dp(RC_SLIDER_LABEL_H) + theme.dp(RC_SLIDER_H))
+        + theme.dp(RC_SUBCAP_H)
+        + theme.dp(RC_GFX_SW_H)
+        + theme.dp(RC_AFTER_GFX)
+        + theme.dp(RC_SUBCAP_H)
+        + shape_rows * theme.dp(RC_SHAPE_H)
+        + (shape_rows - 1.0).max(0.0) * theme.dp(RC_SHAPE_GAP)
+        + theme.dp(RC_BOTTOM_PAD)
+}
+
 /// Returns the preserved draft buffer for a deferred-commit input (`CustomDohUrl`, ports).
-/// Seeds from `external` only on first visit so clicking `Применить` / `OK` never drops edits.
+///
+/// Unsaved edits survive re-renders (clicking `Применить` / `OK` never drops them), but when
+/// the *external* value changes (backup import, engine rejected/normalised a value) the draft
+/// is re-seeded from it.
 fn draft_input_value(ui: &mut UiWidgetState, id: InputId, external: &str) -> String {
-    ui.inputs
+    thread_local! {
+        static DRAFT_SEEDS: std::cell::RefCell<std::collections::HashMap<InputId, String>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let external_changed = DRAFT_SEEDS.with(|m| {
+        let mut m = m.borrow_mut();
+        match m.get(&id) {
+            Some(prev) if prev == external => false,
+            _ => {
+                let had_seed = m.contains_key(&id);
+                m.insert(id, external.to_owned());
+                had_seed
+            }
+        }
+    });
+    let st = ui
+        .inputs
         .entry(id)
-        .or_insert_with(|| crate::ui::TextInputState::new(external, false))
-        .text
-        .clone()
+        .or_insert_with(|| crate::ui::TextInputState::new(external, false));
+    if external_changed {
+        st.sync_external(external);
+        st.caret = st.text.len();
+        st.sel_anchor = None;
+    }
+    st.text.clone()
+}
+
+/// Strips non-digits from a port draft (max 5 chars) and writes the cleaned text back.
+fn port_draft_value(ui: &mut UiWidgetState, id: InputId, external: &str) -> String {
+    let draft = draft_input_value(ui, id, external);
+    let cleaned: String = draft.chars().filter(|c| c.is_ascii_digit()).take(5).collect();
+    if cleaned != draft {
+        ui.input_mut(id).sync_external(&cleaned);
+    }
+    cleaned
+}
+
+/// Parses a port draft: empty = `0` (auto), `1..=65535` valid, anything else `None`.
+fn parse_port_draft(draft: &str) -> Option<u16> {
+    let t = draft.trim();
+    if t.is_empty() {
+        return Some(0);
+    }
+    t.parse::<u16>().ok()
 }
 
 /// Renders the complete Settings tab (`card0`, `card1`, `card2`).
@@ -179,7 +259,7 @@ fn render_left_settings_card(
             (ConnectionMode::SystemProxy, "Proxy", UiAction::SetConnectionMode(ConnectionMode::SystemProxy)),
             (ConnectionMode::Local, "Local", UiAction::SetConnectionMode(ConnectionMode::Local)),
         ];
-        draw_slim_switch(dl, text, ui, "set_conn_mode", x, cy, theme.dp(256.0).min(cw), theme.dp(30.0), &cm_opts, vpn.connection_mode, 10.6, true, theme);
+        draw_slim_switch(dl, text, ui, "set_conn_mode", x, cy, cw, theme.dp(30.0), &cm_opts, vpn.connection_mode, 10.6, true, theme);
         cy += theme.dp(40.0);
 
         // DNS Preset + Custom DoH URL
@@ -295,7 +375,7 @@ fn render_left_settings_card(
                 (TunStack::System, "system", UiAction::SetTunStack(TunStack::System)),
                 (TunStack::Gvisor, "gvisor", UiAction::SetTunStack(TunStack::Gvisor)),
             ];
-            draw_slim_switch(dl, text, ui, "set_tun_stack", x, cy, theme.dp(248.0).min(cw), theme.dp(30.0), &ts_opts, vpn.tun_stack, 10.4, true, theme);
+            draw_slim_switch(dl, text, ui, "set_tun_stack", x, cy, cw, theme.dp(30.0), &ts_opts, vpn.tun_stack, 10.4, true, theme);
             cy += theme.dp(40.0);
 
             // Client Fingerprint
@@ -323,19 +403,19 @@ fn render_left_settings_card(
             let ok_w = theme.dp(48.0);
             let mp_w = (kw - ok_w - theme.dp(6.0)).max(80.0);
             let mp_default = if vpn.fixed_mixed_port > 0 { vpn.fixed_mixed_port.to_string() } else { String::new() };
-            let mp_draft = draft_input_value(ui, InputId::FixedMixedPort, &mp_default);
+            let mp_draft = port_draft_value(ui, InputId::FixedMixedPort, &mp_default);
             draw_input_field(dl, text, ui, InputId::FixedMixedPort, x + kp, ly, mp_w, theme.dp(28.0), &mp_draft, "Fixed mixed-port (0 = авто)", theme);
-            let mp_parsed = mp_draft.trim().parse::<u16>().unwrap_or(0);
-            draw_action_button(dl, text, ui, "OK", x + kp + mp_w + theme.dp(6.0), ly, Some(theme.dp(28.0)), theme.accent_connected, false, UiAction::SetFixedMixedPort(mp_parsed), theme);
+            let mp_action = parse_port_draft(&mp_draft).map_or(UiAction::NoOp, UiAction::SetFixedMixedPort);
+            draw_action_button(dl, text, ui, "OK", x + kp + mp_w + theme.dp(6.0), ly, Some(theme.dp(28.0)), if matches!(mp_action, UiAction::NoOp) { theme.accent_danger } else { theme.accent_connected }, false, mp_action, theme);
             ly += theme.dp(34.0);
 
             ly += draw_setting_toggle_row(dl, text, ui, "set_allow_lan", "Allow LAN", "Обязателен CSPRNG-пароль", vpn.allow_lan_enabled, theme.accent_connected, UiAction::ToggleAllowLan, x + kp, ly, kw, theme);
             if vpn.allow_lan_enabled {
                 let lp_default = if vpn.lan_port > 0 { vpn.lan_port.to_string() } else { String::new() };
-                let lp_draft = draft_input_value(ui, InputId::LanPort, &lp_default);
+                let lp_draft = port_draft_value(ui, InputId::LanPort, &lp_default);
                 draw_input_field(dl, text, ui, InputId::LanPort, x + kp, ly, mp_w, theme.dp(28.0), &lp_draft, "LAN порт (0 = авто)", theme);
-                let lp_parsed = lp_draft.trim().parse::<u16>().unwrap_or(0);
-                draw_action_button(dl, text, ui, "OK", x + kp + mp_w + theme.dp(6.0), ly, Some(theme.dp(28.0)), theme.accent_connected, false, UiAction::SetLanPort(lp_parsed), theme);
+                let lp_action = parse_port_draft(&lp_draft).map_or(UiAction::NoOp, UiAction::SetLanPort);
+                draw_action_button(dl, text, ui, "OK", x + kp + mp_w + theme.dp(6.0), ly, Some(theme.dp(28.0)), if matches!(lp_action, UiAction::NoOp) { theme.accent_danger } else { theme.accent_connected }, false, lp_action, theme);
                 ly += theme.dp(34.0);
 
                 let masked = if vpn.show_lan_password {
@@ -405,20 +485,10 @@ fn render_right_appearance_card(
     let accent = UiColor::rgb_hex(vpn.backdrop_preset.accent_hex());
 
     // Reserve pinned bottom about card
-    let about_h = theme.dp(58.0);
-    let top_h = (inner_h - about_h - theme.dp(12.0)).max(100.0);
+    let about_h = theme.dp(RC_ABOUT_H);
+    let top_h = (inner_h - about_h - theme.dp(RC_ABOUT_GAP)).max(100.0);
     let preset_rows = BackdropPreset::ALL.len().div_ceil(PRESET_GRID_COLS);
-    let shape_rows = BackdropShape::ALL.len().div_ceil(SHAPE_GRID_COLS);
-    let est_h = theme.dp(22.0) // cap
-        + preset_rows as f32 * theme.dp(34.0)
-        + preset_rows.saturating_sub(1) as f32 * theme.dp(6.0)
-        + theme.dp(14.0)
-        + 3.0 * theme.dp(46.0) // 3 sliders
-        + theme.dp(60.0) // Graphics switch
-        + theme.dp(24.0) // 3D shape cap
-        + shape_rows as f32 * theme.dp(30.0)
-        + shape_rows.saturating_sub(1) as f32 * theme.dp(6.0)
-        + theme.dp(10.0);
+    let est_h = right_card_content_h(theme);
 
     let need_bar = est_h > top_h + 1.0;
     let cw = if need_bar { (inner_w - theme.dp(9.0)).max(150.0) } else { inner_w };
@@ -433,11 +503,11 @@ fn render_right_appearance_card(
     dl.with_clip(x, y, cw, top_h, |dl| {
         let mut cy = y - scroll_y;
         draw_section_cap(dl, text, "ЦВЕТ И РИФЛЁНОЕ СТЕКЛО", x, cy, theme, alpha);
-        cy += theme.dp(20.0);
+        cy += theme.dp(RC_CAP_H);
 
         // 12 palette presets grid (3 cols x 4 rows)
-        let pg = theme.dp(6.0);
-        let ph = theme.dp(34.0);
+        let pg = theme.dp(RC_PRESET_GAP);
+        let ph = theme.dp(RC_PRESET_H);
         let pw = ((cw - pg * (PRESET_GRID_COLS as f32 - 1.0)) / PRESET_GRID_COLS as f32).floor();
         let clip = dl.current_clip().map(|[cx, cy, cw, ch]| [cx as f32, cy as f32, cw as f32, ch as f32]);
         for (idx, preset) in BackdropPreset::ALL.iter().enumerate() {
@@ -506,7 +576,7 @@ fn render_right_appearance_card(
             );
             ui.push_hit_clipped(px, py, pw, ph, UiAction::SetBackdropPreset(*preset), CursorKind::Pointer, clip, None);
         }
-        cy += preset_rows as f32 * (ph + pg) + theme.dp(8.0);
+        cy += preset_rows as f32 * (ph + pg) + theme.dp(RC_AFTER_PRESETS);
 
         // 3 Sliders: Рифление стекла, Оттенок, Интенсивность
         cy += draw_slider_row(
@@ -550,8 +620,8 @@ fn render_right_appearance_card(
             "Интенсивность",
             &format!("{}%", (vpn.backdrop_intensity * 100.0).round() as i32),
             vpn.backdrop_intensity,
-            0.0,
-            1.0,
+            INTENSITY_MIN,
+            INTENSITY_MAX,
             accent,
             DragId::SliderBackdropIntensity,
             UiAction::SetBackdropIntensity(vpn.backdrop_intensity),
@@ -563,20 +633,20 @@ fn render_right_appearance_card(
 
         // Graphics switch
         draw_section_cap(dl, text, "ГРАФИКА", x, cy, theme, alpha);
-        cy += theme.dp(18.0);
+        cy += theme.dp(RC_SUBCAP_H);
         let gfx_opts = [
             (GraphicsMode::Auto, "Авто", UiAction::SetGraphicsMode(GraphicsMode::Auto)),
             (GraphicsMode::Optical, "Оптика", UiAction::SetGraphicsMode(GraphicsMode::Optical)),
             (GraphicsMode::Lite, "Лёгкий", UiAction::SetGraphicsMode(GraphicsMode::Lite)),
         ];
-        draw_slim_switch(dl, text, ui, "set_gfx_mode", x, cy, cw, theme.dp(30.0), &gfx_opts, vpn.graphics_mode, 10.6, true, theme);
-        cy += theme.dp(42.0);
+        draw_slim_switch(dl, text, ui, "set_gfx_mode", x, cy, cw, theme.dp(RC_GFX_SW_H), &gfx_opts, vpn.graphics_mode, 10.6, true, theme);
+        cy += theme.dp(RC_GFX_SW_H) + theme.dp(RC_AFTER_GFX);
 
         // 8-shape 3D backdrop grid (4 cols x 2 rows)
         draw_section_cap(dl, text, "3D-ФИГУРА ФОНА", x, cy, theme, alpha);
-        cy += theme.dp(18.0);
-        let sg = theme.dp(6.0);
-        let sh = theme.dp(30.0);
+        cy += theme.dp(RC_SUBCAP_H);
+        let sg = theme.dp(RC_SHAPE_GAP);
+        let sh = theme.dp(RC_SHAPE_H);
         let sw = ((cw - sg * (SHAPE_GRID_COLS as f32 - 1.0)) / SHAPE_GRID_COLS as f32).floor();
         for (idx, shape) in BackdropShape::ALL.iter().enumerate() {
             let col = idx % SHAPE_GRID_COLS;
@@ -680,12 +750,25 @@ fn render_right_appearance_card(
     let v_txt = format!("ASTAT v{APP_VERSION} · {APP_CODENAME}");
     let vpx = theme.sp(12.0);
     let v_fit = truncate_to_width(text, &v_txt, FontRole::InterSemiBold, vpx, info_w);
-    text.draw_text(dl, &v_fit, x + apad, ay + theme.dp(12.0), FontRole::InterSemiBold, vpx, vpx * 1.2, theme.text_primary.mul_alpha(alpha), None, None);
+    text.draw_text(dl, &v_fit, x + apad, ay + theme.dp(9.0), FontRole::InterSemiBold, vpx, vpx * 1.2, theme.text_primary.mul_alpha(alpha), None, None);
 
+    // The default `update_status` is just the version again; don't print it twice.
+    let status_line = footer_status_line(&vpn.update_status);
     let spx = theme.sp(10.2);
-    let s_fit = truncate_to_width(text, &vpn.update_status, FontRole::InterRegular, spx, info_w);
+    let s_fit = truncate_to_width(text, status_line, FontRole::InterRegular, spx, info_w);
     let s_col = if vpn.update_available_tag.is_some() { theme.accent_connected } else { theme.text_secondary };
-    text.draw_text(dl, &s_fit, x + apad, ay + theme.dp(31.0), FontRole::InterRegular, spx, spx * 1.2, s_col.mul_alpha(alpha), None, None);
+    text.draw_text(dl, &s_fit, x + apad, ay + theme.dp(27.0), FontRole::InterRegular, spx, spx * 1.2, s_col.mul_alpha(alpha), None, None);
+}
+
+/// Secondary footer line: hides the redundant default `v7.0.0 · Prism` status.
+fn footer_status_line(update_status: &str) -> &str {
+    let t = update_status.trim();
+    let default_status = format!("v{APP_VERSION} · {APP_CODENAME}");
+    if t.is_empty() || t == default_status {
+        "Нативный клиент Windows"
+    } else {
+        t
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -741,8 +824,8 @@ fn draw_slider_row(
     text.draw_text(dl, label, x, y, FontRole::InterMedium, lpx, lpx * 1.2, theme.text_primary.mul_alpha(alpha), None, None);
     let (vw, _) = text.measure_text(val_text, FontRole::JetBrainsMonoMedium, vpx, vpx * 1.2, None);
     text.draw_text(dl, val_text, x + w - vw, y + theme.dp(1.0), FontRole::JetBrainsMonoMedium, vpx, vpx * 1.2, theme.text_secondary.mul_alpha(alpha), None, None);
-    let sh = draw_slim_slider(dl, ui, x, y + theme.dp(19.0), w, value, min_v, max_v, accent, drag_id, on_click_action, theme);
-    theme.dp(24.0) + sh
+    let sh = draw_slim_slider(dl, ui, x, y + theme.dp(RC_SLIDER_LABEL_H), w, value, min_v, max_v, accent, drag_id, on_click_action, theme);
+    theme.dp(RC_SLIDER_LABEL_H) + sh
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -803,5 +886,41 @@ mod tests {
         ui.input_mut(InputId::CustomDohUrl).clear();
         ui.input_mut(InputId::CustomDohUrl).insert_str("https://custom.example/dns-query");
         assert_eq!(draft_input_value(&mut ui, InputId::CustomDohUrl, "https://a.example/dns-query"), "https://custom.example/dns-query");
+        // External change (e.g. backup import) re-seeds the draft.
+        assert_eq!(draft_input_value(&mut ui, InputId::CustomDohUrl, "https://b.example/dns-query"), "https://b.example/dns-query");
+    }
+
+    #[test]
+    fn port_drafts_filter_digits_and_reject_overflow() {
+        let mut ui = UiWidgetState::new();
+        assert_eq!(port_draft_value(&mut ui, InputId::LanPort, ""), "");
+        ui.input_mut(InputId::LanPort).insert_str("7a0-8");
+        assert_eq!(port_draft_value(&mut ui, InputId::LanPort, ""), "708");
+        assert_eq!(ui.input_mut(InputId::LanPort).text, "708");
+        assert_eq!(parse_port_draft(""), Some(0));
+        assert_eq!(parse_port_draft("7890"), Some(7890));
+        assert_eq!(parse_port_draft("70000"), None);
+    }
+
+    #[test]
+    fn right_card_fits_without_scrolling_at_min_window() {
+        use crate::model::AstatTab;
+        use crate::ui::theme::compute_tab_cards;
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let theme = UiTheme::new(scale);
+            let cards = compute_tab_cards(AstatTab::Settings, 1140.0 * scale, 720.0 * scale, scale);
+            let pad = theme.dp(20.0);
+            let inner_h = cards.c2.height() - pad * 2.0;
+            let top_h = inner_h - theme.dp(RC_ABOUT_H) - theme.dp(RC_ABOUT_GAP);
+            let est = right_card_content_h(&theme);
+            assert!(est <= top_h + 1.0, "scale {scale}: content {est} > viewport {top_h}");
+        }
+    }
+
+    #[test]
+    fn footer_does_not_duplicate_version() {
+        let dup = format!("v{APP_VERSION} · {APP_CODENAME}");
+        assert_ne!(footer_status_line(&dup), dup);
+        assert_eq!(footer_status_line("Доступна v7.1.0"), "Доступна v7.1.0");
     }
 }

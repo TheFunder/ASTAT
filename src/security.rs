@@ -1463,8 +1463,8 @@ impl ExternalConflictGuard {
         let mut current: Option<String> = None;
         for raw_line in output.lines() {
             let line = raw_line.trim();
-            if line.len() >= 13 && line[..13].eq_ignore_ascii_case("SERVICE_NAME:") {
-                let name = line[13..].trim();
+            if line.get(..13).is_some_and(|p| p.eq_ignore_ascii_case("SERVICE_NAME:")) {
+                let name = line.get(13..).unwrap_or("").trim();
                 current = if name.is_empty() {
                     None
                 } else {
@@ -1928,5 +1928,9 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "WinDivert");
         assert!(ExternalConflictGuard::is_active_service_state(&parsed[0].state));
+
+        // Localized Cyrillic output where byte 13 splits a UTF-8 char must not panic.
+        let ru_sc = "ИМЯ_СЛУЖБЫ: ТестСервис\n        СОСТОЯНИЕ : 4  RUNNING\n";
+        assert!(ExternalConflictGuard::parse_sc_query_output(ru_sc).is_empty());
     }
 }

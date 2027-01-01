@@ -923,16 +923,20 @@ impl LiquidGlassRenderer {
     }
 
     fn ensure_targets(&mut self, width: u32, height: u32) {
+        // Grow-only 64px-rounded buckets avoid destroying/recreating 7 textures + 9 bind groups
+        // on every pixel step during live resize.
+        let bw = width.max(1).div_ceil(64) * 64;
+        let bh = height.max(1).div_ceil(64) * 64;
         let needs_rebuild = match self.targets.as_ref() {
-            Some(t) => t.width != width || t.height != height,
+            Some(t) => t.width < width || t.height < height,
             None => true,
         };
         if needs_rebuild {
             self.targets = Some(DualKawaseTargets::create(
                 &self.device,
                 &self.queue,
-                width,
-                height,
+                bw,
+                bh,
                 &self.linear_sampler,
                 &self.blur_bgl,
                 &self.blur_ubos,
@@ -1267,7 +1271,7 @@ fn create_backend_stack(
             }
         };
         let adapter_opt = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
+            power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: force_fallback,
             compatible_surface: Some(&surface),
             apply_limit_buckets: false,
@@ -1430,13 +1434,16 @@ fn emit_fast_glass_cards(dl: &mut DrawList, frame: &GlassFrame) {
         if !rect.is_visible() || fill_a <= 0.01 {
             return;
         }
-        dl.push_round_rect(
+        // Vertical-gradient smoked glass matching Compose Lite mode so mid-resize has no flat pop.
+        dl.push_gradient_round_rect(
             rect.left(),
             rect.top(),
             rect.width(),
             rect.height(),
             rect.radius,
-            UiColor::rgb_hex_alpha(0x0B111C, fill_a),
+            UiColor::rgb_hex_alpha(0x162033, fill_a * 0.96),
+            UiColor::rgb_hex_alpha(0x070B13, fill_a),
+            std::f32::consts::FRAC_PI_2,
         );
         dl.push_stroke_rect(
             rect.left(),
@@ -1449,34 +1456,45 @@ fn emit_fast_glass_cards(dl: &mut DrawList, frame: &GlassFrame) {
         );
     };
 
-    emit_card(dl, frame.nav_rail, 0.58, 0.14);
-    emit_card(dl, frame.cards[0], 0.56, 0.15);
-    emit_card(dl, frame.cards[1], 0.58, 0.14);
-    emit_card(dl, frame.cards[2], 0.58, 0.14);
-    emit_card(dl, frame.cards[3], 0.58, 0.13);
-    emit_card(dl, frame.cards[4], 0.58, 0.13);
+    emit_card(dl, frame.nav_rail, 0.58, 0.16);
+    emit_card(dl, frame.cards[0], 0.56, 0.17);
+    emit_card(dl, frame.cards[1], 0.58, 0.16);
+    emit_card(dl, frame.cards[2], 0.58, 0.16);
+    emit_card(dl, frame.cards[3], 0.58, 0.15);
+    emit_card(dl, frame.cards[4], 0.58, 0.15);
 
     let ha = frame.home_alpha.clamp(0.0, 1.0);
     if ha > 0.02 {
-        emit_card(dl, frame.node_pill, 0.68 * ha, 0.16 * ha);
+        emit_card(dl, frame.node_pill, 0.68 * ha, 0.18 * ha);
         if frame.drawer_open > 0.04 {
             let da = (frame.drawer_open * ha).clamp(0.0, 1.0);
-            emit_card(dl, frame.drawer, 0.78 * da, 0.16 * da);
+            emit_card(dl, frame.drawer, 0.78 * da, 0.18 * da);
         }
         if frame.orb.is_visible() {
             let r = frame.orb.half_w.min(frame.orb.half_h);
+            // Soft ambient halo behind the orb.
             dl.push_circle(
                 frame.orb.cx,
                 frame.orb.cy,
+                r * 1.18,
+                UiColor::rgb_hex_alpha(0x3B82F6, 0.09 * ha),
+            );
+            dl.push_gradient_round_rect(
+                frame.orb.cx - r,
+                frame.orb.cy - r,
+                r * 2.0,
+                r * 2.0,
                 r,
-                UiColor::rgb_hex_alpha(0x111A29, 0.72 * ha),
+                UiColor::rgb_hex_alpha(0x1E2D45, 0.78 * ha),
+                UiColor::rgb_hex_alpha(0x0B1220, 0.82 * ha),
+                std::f32::consts::FRAC_PI_2,
             );
             dl.push_circle_stroke(
                 frame.orb.cx,
                 frame.orb.cy,
                 r,
                 (1.4 * s).max(1.0),
-                UiColor::WHITE.with_alpha(0.24 * ha),
+                UiColor::WHITE.with_alpha(0.28 * ha),
             );
         }
     }

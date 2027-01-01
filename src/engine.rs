@@ -1174,14 +1174,30 @@ impl CitrusCoreEngine {
     pub fn export_encrypted_backup(&self, dest: PathBuf, passphrase: String) {
         let inner = Arc::clone(&self.inner);
         self.inner.handle.spawn(async move {
+            struct ZeroizeString(String);
+            impl Drop for ZeroizeString {
+                fn drop(&mut self) {
+                    // SAFETY: overwriting UTF-8 bytes with ASCII zeros leaves valid UTF-8.
+                    unsafe { crate::dpapi::secure_zero(self.0.as_bytes_mut()) };
+                }
+            }
+            struct ZeroizeVec(Vec<u8>);
+            impl Drop for ZeroizeVec {
+                fn drop(&mut self) {
+                    crate::dpapi::secure_zero(&mut self.0);
+                }
+            }
+
             let data = inner
                 .state
                 .read()
                 .await
                 .to_persisted(inner.imported_from_remontyash.load(Ordering::Relaxed));
             let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-                let pt = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?;
-                let container = BackupCrypto::encrypt(&pt, &passphrase).map_err(|e| e.to_string())?;
+                let passphrase = ZeroizeString(passphrase);
+                let pt = ZeroizeVec(serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?);
+                let container =
+                    BackupCrypto::encrypt(&pt.0, &passphrase.0).map_err(|e| e.to_string())?;
                 storage::write_protected_file(&dest, &container, false).map_err(|e| e.to_string())
             })
             .await;
@@ -1211,14 +1227,33 @@ impl CitrusCoreEngine {
     pub fn import_encrypted_backup(&self, src: PathBuf, passphrase: String) {
         let inner = Arc::clone(&self.inner);
         self.inner.handle.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> Result<crate::model::PersistedAppData, String> {
-                if !AssetIntegrity::is_regular_non_reparse_file(&src) {
-                    return Err("Файл резервной копии недоступен".into());
+            struct ZeroizeString(String);
+            impl Drop for ZeroizeString {
+                fn drop(&mut self) {
+                    // SAFETY: overwriting UTF-8 bytes with ASCII zeros leaves valid UTF-8.
+                    unsafe { crate::dpapi::secure_zero(self.0.as_bytes_mut()) };
                 }
-                let bytes = fs::read(&src).map_err(|e| e.to_string())?;
-                let pt = BackupCrypto::decrypt(&bytes, &passphrase).map_err(|e| e.to_string())?;
-                serde_json::from_slice(&pt).map_err(|e| e.to_string())
-            })
+            }
+            struct ZeroizeVec(Vec<u8>);
+            impl Drop for ZeroizeVec {
+                fn drop(&mut self) {
+                    crate::dpapi::secure_zero(&mut self.0);
+                }
+            }
+
+            let res = tokio::task::spawn_blocking(
+                move || -> Result<crate::model::PersistedAppData, String> {
+                    let passphrase = ZeroizeString(passphrase);
+                    if !AssetIntegrity::is_regular_non_reparse_file(&src) {
+                        return Err("Файл резервной копии недоступен".into());
+                    }
+                    let bytes = fs::read(&src).map_err(|e| e.to_string())?;
+                    let pt = ZeroizeVec(
+                        BackupCrypto::decrypt(&bytes, &passphrase.0).map_err(|e| e.to_string())?,
+                    );
+                    serde_json::from_slice(&pt.0).map_err(|e| e.to_string())
+                },
+            )
             .await;
             match res {
                 Ok(Ok(data)) => {
@@ -1477,16 +1512,32 @@ impl CitrusCoreEngine {
     }
 
     pub fn add_quick_rule(&self, conn: &ActiveConnection, action: RuleAction) {
-        let host = conn.host.trim().to_owned();
+        let host = conn.host.trim();
         if host.is_empty() || host == "—" {
             return;
         }
-        let rule = CustomRule::new(
-            format!("qc-{}", now_epoch_ms()),
-            RuleKind::DomainSuffix,
-            host,
-            action,
-        );
+        let clean_ip = host.trim_matches(|c| c == '[' || c == ']');
+        let (kind, value) = if host.contains('/') {
+            (RuleKind::IpCidr, host.to_owned())
+        } else if let Ok(ip) = clean_ip.parse::<std::net::IpAddr>() {
+            let cidr = match ip {
+                std::net::IpAddr::V4(v4) => format!("{v4}/32"),
+                std::net::IpAddr::V6(v6) => format!("{v6}/128"),
+            };
+            (RuleKind::IpCidr, cidr)
+        } else if host.to_ascii_lowercase().ends_with(".exe") {
+            (RuleKind::ProcessName, host.to_owned())
+        } else {
+            (RuleKind::DomainSuffix, host.to_owned())
+        };
+        let rule = CustomRule::new(format!("qc-{}", now_epoch_ms()), kind, value, action);
+        if config_builder::format_valid_rule(&rule).is_none() {
+            self.update_ui(|st| {
+                st.status_notice =
+                    Some("Некорректное правило: проверьте домен, CIDR или имя .exe".into())
+            });
+            return;
+        }
         self.update_and_maybe_restart(
             move |st| {
                 st.rules.push(rule);
@@ -1553,7 +1604,7 @@ impl CitrusCoreEngine {
                 .as_mut()
                 .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
             if zapret_on || proc_alive || inner.using_service_zapret.load(Ordering::Relaxed) {
-                inner.stop_zapret_internal();
+                inner.stop_zapret_async().await;
                 inner.mutate_state(|s| s.zapret_enabled = false).await;
                 inner
                     .push_log("dpi", LogLevel::Info, "Zapret DPI и WinDivert остановлены")
@@ -1612,7 +1663,7 @@ impl CitrusCoreEngine {
                     inner.persist_current_state().await;
                     return;
                 }
-                inner.stop_zapret_internal();
+                inner.stop_zapret_async().await;
                 if op_gen == inner.operation_gen.load(Ordering::SeqCst) {
                     inner.start_zapret_internal(&preset_id, op_gen).await;
                 }
@@ -1652,15 +1703,35 @@ impl CitrusCoreEngine {
 
         let inner = Arc::clone(&self.inner);
         let handle = inner.handle.clone();
-        let _ = handle.block_on(async move {
-            if inner.pending_persist_dirty.load(Ordering::Relaxed) {
-                let _ = tokio::time::timeout(Duration::from_millis(1500), inner.persist_current_state()).await;
-            }
-            let ks_enabled = inner.state.read().await.kill_switch_enabled;
+        if tokio::runtime::Handle::try_current().is_err() {
+            handle.block_on(async move {
+                if inner.pending_persist_dirty.load(Ordering::Relaxed) {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        inner.persist_current_state(),
+                    )
+                    .await;
+                }
+                let ks_enabled = inner.state.read().await.kill_switch_enabled;
+                inner.stop_probe_core_blocking();
+                inner.stop_citrus_internal(!ks_enabled).await;
+                inner.stop_zapret_internal();
+            });
+        } else {
+            // Avoid panicking in `block_on` when dropped from a Tokio worker thread.
             inner.stop_probe_core_blocking();
-            inner.stop_citrus_internal(!ks_enabled).await;
             inner.stop_zapret_internal();
-        });
+            if let Ok(mut child) = inner.citrus_proc.lock()
+                && let Some(mut c) = child.take()
+            {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            storage::restore_system_proxy();
+            if !inner.using_service.swap(false, Ordering::Relaxed) {
+                storage::remove_runtime_config();
+            }
+        }
     }
 
     fn update_and_maybe_restart<F>(&self, f: F, restart: bool)
@@ -2253,7 +2324,7 @@ impl EngineInner {
 
         self.stop_citrus_internal(true).await;
         if own_zapret {
-            self.stop_zapret_internal();
+            self.stop_zapret_async().await;
             self.mutate_state(|s| {
                 s.zapret_enabled = false;
                 s.status_notice = Some("Zapret остановлен для запуска VPN".into());
@@ -2285,7 +2356,8 @@ impl EngineInner {
             return;
         }
 
-        self.stop_probe_core_blocking();
+        self.probe_gen.fetch_add(1, Ordering::SeqCst);
+        self.stop_probe_core_async().await;
         let preferred_port = if s_init.allow_lan_enabled && s_init.lan_port >= 1024 {
             s_init.lan_port
         } else if s_init.fixed_mixed_port >= 1024 {
@@ -2341,7 +2413,14 @@ impl EngineInner {
                 vk_link: selected.turn_link.clone().unwrap_or_default(),
                 broker_url,
                 broker_key: selected.turn_broker_key.clone().unwrap_or_default(),
-                peer: format!("{}:{}", selected.server, selected.port),
+                peer: {
+                    let h = selected.server.trim().trim_matches(|c| c == '[' || c == ']');
+                    if h.contains(':') {
+                        format!("[{h}]:{}", selected.port)
+                    } else {
+                        format!("{h}:{}", selected.port)
+                    }
+                },
                 listen: format!("127.0.0.1:{bp}"),
                 streams: selected.turn_streams.unwrap_or(4).clamp(1, 8),
                 udp: selected
@@ -2438,7 +2517,7 @@ impl EngineInner {
 
         let should_ks = latest.kill_switch_enabled && latest.connection_mode == ConnectionMode::VpnTun;
         let server_ips = if should_ks {
-            resolve_server_ips(&latest.nodes).await
+            resolve_server_ips(&latest.nodes, latest.allow_lan_in_kill_switch).await
         } else {
             Vec::new()
         };
@@ -2651,6 +2730,12 @@ impl EngineInner {
         if should_ks {
             let mut tun_ready = false;
             for _ in 0..25 {
+                if self.closed.load(Ordering::Relaxed)
+                    || op_gen != self.operation_gen.load(Ordering::SeqCst)
+                {
+                    self.stop_citrus_internal(true).await;
+                    return;
+                }
                 let ipc_t = Arc::clone(&self.ipc);
                 let attached = tokio::task::spawn_blocking(move || {
                     ipc_t.status().ok().is_some_and(|st| st.tun_attached)
@@ -3009,12 +3094,12 @@ impl EngineInner {
             if s.status != VpnStatus::Connected {
                 return;
             }
-            if auto_now_id.is_some() {
-                s.auto_active_node_id = auto_now_id;
+            s.auto_active_node_id = auto_now_id;
+            let mut fresh = in_use_ids;
+            if let Some(ref aid) = s.auto_active_node_id {
+                fresh.insert(aid.clone());
             }
-            if !in_use_ids.is_empty() {
-                s.in_use_node_ids.extend(in_use_ids);
-            }
+            s.in_use_node_ids = fresh;
         })
         .await;
     }
@@ -3107,7 +3192,15 @@ impl EngineInner {
             let p_secret = probe_secret.clone();
 
             handles.push(self.handle.spawn(async move {
+                let is_cancelled = || {
+                    inner.closed.load(Ordering::Relaxed)
+                        || (using_headless
+                            && inner.probe_gen.load(Ordering::SeqCst) != my_probe_gen)
+                };
                 let permit = sem_c.acquire_owned().await.ok();
+                if is_cancelled() {
+                    return;
+                }
                 let released_early = Arc::new(AtomicBool::new(false));
                 let rel_flag = Arc::clone(&released_early);
                 let any_timer = Arc::clone(&any_c);
@@ -3130,7 +3223,7 @@ impl EngineInner {
                         };
                         let probe_fut = async {
                             let mut probe = inner.measure_citrus_delay_rich(proxy_name, probe_port, &p_secret).await;
-                            if probe.is_none() {
+                            if probe.is_none() && !is_cancelled() {
                                 let prev_alive = inner
                                     .last_good_ping_ms
                                     .lock()
@@ -3141,7 +3234,9 @@ impl EngineInner {
                                     > 0;
                                 if prev_alive {
                                     tokio::time::sleep(Duration::from_millis(ACTIVE_RETRY_WAIT_MS)).await;
-                                    probe = inner.measure_citrus_delay_rich(proxy_name, probe_port, &p_secret).await;
+                                    if !is_cancelled() {
+                                        probe = inner.measure_citrus_delay_rich(proxy_name, probe_port, &p_secret).await;
+                                    }
                                 }
                             }
                             probe
@@ -3157,6 +3252,12 @@ impl EngineInner {
                                 probe_fut.await
                             }
                         };
+                        if is_cancelled() {
+                            if released_early.load(Ordering::Relaxed) {
+                                open_c.fetch_sub(1, Ordering::Relaxed);
+                            }
+                            return;
+                        }
                         if let Some(p) = res {
                             any_c.store(true, Ordering::Relaxed);
                             alive_c.fetch_add(1, Ordering::Relaxed);
@@ -3204,6 +3305,9 @@ impl EngineInner {
                         .await
                         .ok()
                         .flatten();
+                    if is_cancelled() {
+                        return;
+                    }
                     match tcp_ms {
                         Some(ms) => {
                             any_c.store(true, Ordering::Relaxed);
@@ -3222,6 +3326,9 @@ impl EngineInner {
                     open_c.fetch_sub(1, Ordering::Relaxed);
                 }
                 drop(permit_holder);
+                if is_cancelled() {
+                    return;
+                }
 
                 let done = tested_c.fetch_add(1, Ordering::Relaxed) + 1;
                 inner
@@ -3241,8 +3348,18 @@ impl EngineInner {
         for h in handles {
             let _ = h.await;
         }
+        let cancelled = self.closed.load(Ordering::Relaxed)
+            || (using_headless && self.probe_gen.load(Ordering::SeqCst) != my_probe_gen);
         if using_headless && self.probe_gen.load(Ordering::SeqCst) == my_probe_gen {
-            self.stop_probe_core_blocking();
+            self.stop_probe_core_async().await;
+        }
+        if cancelled {
+            self.mutate_state(|s| {
+                s.pinging_all = false;
+                s.pinned_node_order.clear();
+            })
+            .await;
+            return;
         }
         let alive = alive_count.load(Ordering::Relaxed);
         let total = to_probe.len();
@@ -3287,7 +3404,7 @@ impl EngineInner {
         if built.id_to_proxy_name.is_empty() {
             return None;
         }
-        self.stop_probe_core_blocking();
+        self.stop_probe_core_async().await;
         if self.closed.load(Ordering::Relaxed)
             || self.probe_gen.load(Ordering::SeqCst) != op_gen
             || self.state.read().await.status != VpnStatus::Disconnected
@@ -3318,7 +3435,7 @@ impl EngineInner {
                     || self.probe_gen.load(Ordering::SeqCst) != op_gen
                     || self.state.read().await.status != VpnStatus::Disconnected
                 {
-                    self.stop_probe_core_blocking();
+                    self.stop_probe_core_async().await;
                     return None;
                 }
                 if self
@@ -3330,7 +3447,7 @@ impl EngineInner {
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
-            self.stop_probe_core_blocking();
+            self.stop_probe_core_async().await;
             return None;
         }
 
@@ -3339,7 +3456,7 @@ impl EngineInner {
         let manifest = AssetIntegrity::load_bundled_manifest().ok()?;
         AssetIntegrity::verify_file("core/citrus.exe", &citrus_exe, &manifest).ok()?;
         let probe_cfg = storage::prepare_runtime_dir().ok()?.join("probe.json");
-        fs::write(&probe_cfg, &built.json_text).ok()?;
+        storage::write_protected_file(&probe_cfg, built.json_text.as_bytes(), true).ok()?;
 
         let mut cmd = Command::new(&citrus_exe);
         cmd.args([
@@ -3357,7 +3474,10 @@ impl EngineInner {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
-        let child = cmd.spawn().ok()?;
+        let Ok(child) = cmd.spawn() else {
+            let _ = fs::remove_file(&probe_cfg);
+            return None;
+        };
         let pid = child.id() as u64;
         self.using_service_probe.store(false, Ordering::Relaxed);
         *self.probe_proc.lock().unwrap() = Some(child);
@@ -3369,7 +3489,7 @@ impl EngineInner {
                 || self.probe_gen.load(Ordering::SeqCst) != op_gen
                 || self.state.read().await.status != VpnStatus::Disconnected
             {
-                self.stop_probe_core_blocking();
+                self.stop_probe_core_async().await;
                 return None;
             }
             if !pid_ok {
@@ -3385,8 +3505,26 @@ impl EngineInner {
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
-        self.stop_probe_core_blocking();
+        self.stop_probe_core_async().await;
         None
+    }
+
+    async fn stop_probe_core_async(&self) {
+        let was_svc = self.using_service_probe.swap(false, Ordering::Relaxed);
+        let child_opt = self.probe_proc.lock().unwrap().take();
+        *self.probe_creds.lock().unwrap() = (0, String::new());
+        let ipc_stop = Arc::clone(&self.ipc);
+        let _ = tokio::task::spawn_blocking(move || {
+            if was_svc {
+                let _ = ipc_stop.stop_probe();
+            }
+            if let Some(mut child) = child_opt {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = fs::remove_file(storage::runtime_dir().join("probe.json"));
+        })
+        .await;
     }
 
     fn stop_probe_core_blocking(&self) {
@@ -3776,7 +3914,7 @@ impl EngineInner {
                 .await;
             return;
         }
-        self.stop_zapret_internal();
+        self.stop_zapret_async().await;
 
         let ipc_chk = Arc::clone(&self.ipc);
         let svc_avail = tokio::task::spawn_blocking(move || ipc_chk.is_available(false))
@@ -3791,7 +3929,11 @@ impl EngineInner {
                     if self.closed.load(Ordering::Relaxed)
                         || op_gen != self.operation_gen.load(Ordering::SeqCst)
                     {
-                        let _ = self.ipc.stop_zapret();
+                        let ipc_stop = Arc::clone(&self.ipc);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = ipc_stop.stop_zapret();
+                        })
+                        .await;
                         return;
                     }
                     self.using_service_zapret.store(true, Ordering::Relaxed);
@@ -3937,6 +4079,25 @@ impl EngineInner {
                     .await;
             }
         }
+    }
+
+    async fn stop_zapret_async(&self) {
+        if let Some(t) = self.service_zapret_watch_task.lock().unwrap().take() {
+            t.abort();
+        }
+        let was_svc = self.using_service_zapret.swap(false, Ordering::Relaxed);
+        let child_opt = self.zapret_proc.lock().unwrap().take();
+        let ipc_stop = Arc::clone(&self.ipc);
+        let _ = tokio::task::spawn_blocking(move || {
+            if was_svc {
+                let _ = ipc_stop.stop_zapret();
+            }
+            if let Some(mut child) = child_opt {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        })
+        .await;
     }
 
     fn stop_zapret_internal(&self) {
@@ -4114,16 +4275,30 @@ impl EngineInner {
     }
 }
 
-async fn resolve_server_ips(nodes: &[ServerNode]) -> Vec<String> {
-    let hosts: Vec<String> = nodes
-        .iter()
-        .filter(|n| n.protocol_kind != "vkturn")
-        .map(|n| n.server.trim().trim_matches(|c| c == '[' || c == ']').to_owned())
-        .filter(|h| !h.is_empty())
-        .collect();
-    let raw = tokio::task::spawn_blocking(move || {
+async fn resolve_server_ips(nodes: &[ServerNode], allow_lan: bool) -> Vec<String> {
+    const MAX_RESOLVE_HOSTS: usize = 64;
+    let mut seen = BTreeSet::new();
+    let mut hosts = Vec::new();
+    for n in nodes.iter().filter(|n| n.protocol_kind != "vkturn") {
+        let h = n
+            .server
+            .trim()
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_ascii_lowercase();
+        if !h.is_empty() && seen.insert(h.clone()) {
+            hosts.push(h);
+            if hosts.len() >= MAX_RESOLVE_HOSTS {
+                break;
+            }
+        }
+    }
+    let resolve_fut = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(4);
         let mut ips = Vec::new();
         for host in hosts {
+            if Instant::now() >= deadline {
+                break;
+            }
             if let Ok(iter) = (host.as_str(), 443u16).to_socket_addrs() {
                 for sa in iter {
                     ips.push(sa.ip().to_string());
@@ -4131,10 +4306,13 @@ async fn resolve_server_ips(nodes: &[ServerNode]) -> Vec<String> {
             }
         }
         ips
-    })
-    .await
-    .unwrap_or_default();
-    normalize_server_ips(&raw)
+    });
+    let raw = tokio::time::timeout(Duration::from_secs(5), resolve_fut)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    normalize_server_ips(&raw, allow_lan)
 }
 
 fn measure_tcp_delay(host: &str, port: u16) -> Option<i32> {

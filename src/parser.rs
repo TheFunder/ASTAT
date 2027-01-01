@@ -55,7 +55,7 @@ static IPV4_CANON_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 static IPV4_NON_CANON_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:\d+|0x[0-9a-fA-F]+|0[0-7]+)(?:\.(?:\d+|0x[0-9a-fA-F]+|0[0-7]+)){0,3}$")
+    Regex::new(r"^(?:\d+|0[xX][0-9a-fA-F]+|0[0-7]+)(?:\.(?:\d+|0[xX][0-9a-fA-F]+|0[0-7]+)){0,3}$")
         .unwrap()
 });
 static COUNTRY_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -649,8 +649,8 @@ fn decode_profile_title(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("base64:") {
-        try_decode_base64(&trimmed[7..])
+    if trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("base64:")) {
+        try_decode_base64_plain(&trimmed[7..])
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
     } else {
@@ -672,7 +672,12 @@ fn parse_user_info_header(header: Option<&str>) -> (Option<i64>, Option<i64>, Op
         }
     }
     let used = if kv.contains_key("upload") || kv.contains_key("download") {
-        Some(kv.get("upload").copied().unwrap_or(0) + kv.get("download").copied().unwrap_or(0))
+        Some(
+            kv.get("upload")
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(kv.get("download").copied().unwrap_or(0)),
+        )
     } else {
         None
     };
@@ -3017,5 +3022,26 @@ proxies:
         let png = render_qr_png_bytes(payload, 320).expect("qr png render");
         let decoded = decode_qr_from_png_bytes(&png).expect("qr decode");
         assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn cyrillic_profile_title_and_header_overflow_and_uppercase_hex_ip() {
+        // Byte 7 splits the 4th Cyrillic character — must not panic.
+        assert_eq!(decode_profile_title("МойСервер"), Some("МойСервер".into()));
+        assert_eq!(
+            decode_profile_title(&format!("BASE64:{}", BASE64_STD.encode("МойСервер"))),
+            Some("МойСервер".into())
+        );
+
+        let (used, total, exp) = parse_user_info_header(Some(&format!(
+            "upload={}; download=10; total=100; expire=123",
+            i64::MAX
+        )));
+        assert_eq!(used, Some(i64::MAX));
+        assert_eq!(total, Some(100));
+        assert_eq!(exp, Some(123));
+
+        assert!(is_non_canonical_ipv4_literal("0X7f000001"));
+        assert!(validate_subscription_uri("https://0X7f000001/sub", false, true).is_err());
     }
 }

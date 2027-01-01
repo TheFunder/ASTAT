@@ -204,10 +204,19 @@ pub fn legacy_remontyash_config_file() -> PathBuf {
 }
 
 pub fn reject_reparse_point(path: &Path) -> Result<(), StorageError> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(StorageError::ReparsePoint(path.display().to_string()));
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StorageError::ReparsePoint(path.display().to_string()));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(StorageError::Io(format!(
+                "Не удалось проверить атрибуты пути {}: {err}",
+                path.display()
+            )));
+        }
     }
     if is_reparse_point_win32(path) {
         return Err(StorageError::ReparsePoint(path.display().to_string()));
@@ -295,13 +304,14 @@ pub fn current_user_sid() -> Option<String> {
                 }
                 return None;
             }
-            let mut buf = vec![0u8; needed as usize];
+            let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+            let buf_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
             let ok = unsafe {
                 GetTokenInformation(
                     token,
                     TokenUser,
                     Some(buf.as_mut_ptr().cast()),
-                    needed,
+                    buf_bytes,
                     &mut needed,
                 )
             };
@@ -309,6 +319,9 @@ pub fn current_user_sid() -> Option<String> {
                 let _ = CloseHandle(token);
             }
             ok.ok()?;
+            if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+                return None;
+            }
             let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
             let mut sid_pwstr = PWSTR::null();
             unsafe {
@@ -1428,19 +1441,25 @@ pub fn remove_runtime_config() {
     let _ = fs::remove_file(&cfg);
     if let Some(parent) = cfg.parent() {
         let _ = fs::remove_file(parent.join("citrus.json.tmp"));
+        let _ = fs::remove_file(parent.join("probe.json"));
     }
 }
 
 pub fn is_safe_zapret_preset_id(preset_id: &str) -> bool {
     !preset_id.trim().is_empty()
-        && !preset_id.contains('/')
-        && !preset_id.contains('\\')
+        && preset_id.len() <= 128
+        && !preset_id.ends_with('.')
+        && !preset_id.ends_with(' ')
         && !preset_id.contains("..")
-        && !preset_id.contains(':')
         && !preset_id.eq_ignore_ascii_case("service")
-        && preset_id
-            .chars()
-            .all(|c| (c as u32) >= 0x20 && c as u32 != 0x7F)
+        && preset_id.chars().all(|c| {
+            (c as u32) >= 0x20
+                && c as u32 != 0x7F
+                && !matches!(
+                    c,
+                    '/' | '\\' | ':' | '"' | '%' | '^' | '&' | '|' | '<' | '>' | '*' | '?'
+                )
+        })
 }
 
 pub fn discover_zapret_presets() -> Vec<ZapretPreset> {
@@ -1565,7 +1584,7 @@ pub fn extract_winws_args(bat_path: &Path, zapret_dir: &Path) -> Vec<String> {
     };
     let replace_ci = |input: &str, needle: &str, repl: &str| -> String {
         let rx = Regex::new(&format!("(?i){}", regex::escape(needle))).unwrap();
-        rx.replace_all(input, repl).into_owned()
+        rx.replace_all(input, regex::NoExpand(repl)).into_owned()
     };
     let mut expanded = after_exe.to_owned();
     expanded = replace_ci(&expanded, "%BIN%", &clean_base(&bin_dir));
@@ -1824,5 +1843,23 @@ mod tests {
         let h = sha256_hex_str("secret-1");
         assert!(should_clear_clipboard_by_hash(Some(&h), Some("secret-1")));
         assert!(!should_clear_clipboard_by_hash(Some(&h), Some("other")));
+    }
+
+    #[test]
+    fn zapret_preset_id_mirrors_service_allowlist() {
+        assert!(is_safe_zapret_preset_id("general (ALT)"));
+        assert!(is_safe_zapret_preset_id("general (FAKE TLS AUTO)"));
+        assert!(!is_safe_zapret_preset_id(""));
+        assert!(!is_safe_zapret_preset_id("service"));
+        assert!(!is_safe_zapret_preset_id("SERVICE"));
+        assert!(!is_safe_zapret_preset_id(&"a".repeat(129)));
+        assert!(!is_safe_zapret_preset_id("general."));
+        assert!(!is_safe_zapret_preset_id("general "));
+        for bad in [
+            "a/b", "a\\b", "a..b", "a:b", "a\"b", "a%b", "a^b", "a&b", "a|b", "a<b", "a>b",
+            "a*b", "a?b",
+        ] {
+            assert!(!is_safe_zapret_preset_id(bad), "expected reject for {bad}");
+        }
     }
 }

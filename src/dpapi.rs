@@ -162,6 +162,9 @@ pub fn unprotect_utf8(stored: &str) -> Result<String, DpapiError> {
     if b64.is_empty() {
         return Err(DpapiError::InvalidInput);
     }
+    if b64.len() > MAX_PAYLOAD_BYTES * 3 {
+        return Err(DpapiError::TooLarge);
+    }
     let compact: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     if compact.len() > MAX_PAYLOAD_BYTES * 2 {
         return Err(DpapiError::TooLarge);
@@ -169,10 +172,15 @@ pub fn unprotect_utf8(stored: &str) -> Result<String, DpapiError> {
     let enc = BASE64_STD
         .decode(compact.as_bytes())
         .map_err(|_| DpapiError::InvalidBase64)?;
-    let mut dec = unprotect_bytes(&enc)?;
-    let out = String::from_utf8(dec.clone()).map_err(|_| DpapiError::InvalidUtf8);
-    secure_zero(&mut dec);
-    out
+    let dec = unprotect_bytes(&enc)?;
+    match String::from_utf8(dec) {
+        Ok(s) => Ok(s),
+        Err(err) => {
+            let mut raw = err.into_bytes();
+            secure_zero(&mut raw);
+            Err(DpapiError::InvalidUtf8)
+        }
+    }
 }
 
 #[cfg(not(windows))]

@@ -311,6 +311,10 @@ pub struct TextEngine {
     atlas: ShelfAtlas,
     gpu: Option<GpuAtlas>,
     scratch_buffer: Buffer,
+    /// Reused per-call glyph list (avoids a fresh heap `Vec` for every `draw_text`).
+    glyph_scratch: Vec<(CacheKey, i32, i32)>,
+    /// Extra horizontal advance (px) inserted between glyphs by `emit_scratch_buffer`.
+    tracking_px: f32,
 }
 
 impl TextEngine {
@@ -334,6 +338,8 @@ impl TextEngine {
             atlas: ShelfAtlas::new(INITIAL_ATLAS_SIZE),
             gpu: None,
             scratch_buffer,
+            glyph_scratch: Vec::with_capacity(256),
+            tracking_px: 0.0,
         }
     }
 
@@ -554,6 +560,41 @@ impl TextEngine {
         self.emit_scratch_buffer(draw_list, x, y, color, false)
     }
 
+    /// Like [`Self::draw_text`] (single line, no wrap) but inserts `letter_spacing_px` between
+    /// glyphs, matching Compose `letterSpacing` on monospace section captions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_tracked(
+        &mut self,
+        draw_list: &mut DrawList,
+        text: &str,
+        x: f32,
+        y: f32,
+        role: FontRole,
+        font_size_px: f32,
+        line_height_px: f32,
+        color: UiColor,
+        letter_spacing_px: f32,
+    ) -> (f32, f32) {
+        self.tracking_px = letter_spacing_px.max(0.0);
+        let out = self.draw_text(draw_list, text, x, y, role, font_size_px, line_height_px, color, None, None);
+        self.tracking_px = 0.0;
+        out
+    }
+
+    /// Measures single-line text including `letter_spacing_px` between glyphs.
+    pub fn measure_text_tracked(
+        &mut self,
+        text: &str,
+        role: FontRole,
+        font_size_px: f32,
+        line_height_px: f32,
+        letter_spacing_px: f32,
+    ) -> (f32, f32) {
+        let (w, h) = self.measure_text(text, role, font_size_px, line_height_px, None);
+        let gaps = text.chars().count().saturating_sub(1) as f32;
+        (w + gaps * letter_spacing_px.max(0.0), h)
+    }
+
     /// Shapes and emits single-line text anchored at `(x, baseline_y)` to match Skia `drawString`.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text_baseline(
@@ -662,8 +703,10 @@ impl TextEngine {
         let mut first_baseline: Option<f32> = None;
 
         // Collect physical glyphs first so we don't hold an immutable borrow on `scratch_buffer`
-        // while mutably rasterizing missing glyphs into the atlas.
-        let mut glyphs_to_draw: Vec<(CacheKey, i32, i32)> = Vec::new();
+        // while mutably rasterizing missing glyphs into the atlas. The list is reused across calls.
+        let mut glyphs_to_draw = std::mem::take(&mut self.glyph_scratch);
+        glyphs_to_draw.clear();
+        let tracking = self.tracking_px;
         for run in self.scratch_buffer.layout_runs() {
             let bl = *first_baseline.get_or_insert(run.line_y);
             let y_shift = if anchor_baseline {
@@ -671,16 +714,18 @@ impl TextEngine {
             } else {
                 origin_y
             };
-            max_w = max_w.max(run.line_w);
+            let extra_w = tracking * run.glyphs.len().saturating_sub(1) as f32;
+            max_w = max_w.max(run.line_w + extra_w);
             total_h = total_h.max(run.line_top + run.line_height);
-            for glyph in run.glyphs {
-                let phys = glyph.physical((origin_x, y_shift + run.line_y), 1.0);
+            for (gi, glyph) in run.glyphs.iter().enumerate() {
+                let shift_x = origin_x + tracking * gi as f32;
+                let phys = glyph.physical((shift_x, y_shift + run.line_y), 1.0);
                 glyphs_to_draw.push((phys.cache_key, phys.x, phys.y));
             }
         }
 
         let frame_no = self.atlas.frame_counter;
-        for (cache_key, gx, gy) in glyphs_to_draw {
+        for &(cache_key, gx, gy) in &glyphs_to_draw {
             let entry_opt = if let Some(existing) = self.atlas.glyphs.get_mut(&cache_key) {
                 if let Some(entry) = existing.as_mut() {
                     entry.last_used_frame = frame_no;
@@ -704,6 +749,8 @@ impl TextEngine {
                 }
             }
         }
+        glyphs_to_draw.clear();
+        self.glyph_scratch = glyphs_to_draw;
 
         (max_w, total_h)
     }
@@ -769,7 +816,7 @@ fn load_bundled_font_system() -> FontSystem {
     ];
     let iter = sources
         .into_iter()
-        .map(|bytes| fontdb::Source::Binary(Arc::new(bytes.to_vec())));
+        .map(|bytes: &'static [u8]| fontdb::Source::Binary(Arc::new(bytes)));
     FontSystem::new_with_fonts(iter)
 }
 

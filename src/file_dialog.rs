@@ -33,11 +33,8 @@ pub fn dialog_spec(purpose: FileDialogPurpose) -> DialogSpec {
             is_save: false,
             title: "Открыть изображение с QR-кодом",
             default_name: "",
-            default_ext: None,
-            filters: &[
-                ("Изображения с QR-кодом", "*.png;*.jpg;*.jpeg;*.bmp;*.webp"),
-                ("Все файлы", "*.*"),
-            ],
+            default_ext: Some("png"),
+            filters: &[("Изображение PNG", "*.png"), ("Все файлы", "*.*")],
         },
         FileDialogPurpose::ExportQrPng => DialogSpec {
             is_save: true,
@@ -79,8 +76,15 @@ where
     let spawned = std::thread::Builder::new()
         .name("astat-file-dialog".into())
         .spawn(move || {
+            struct ActiveGuard;
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    DIALOG_ACTIVE.store(false, Ordering::Release);
+                }
+            }
+            let guard = ActiveGuard;
             let result = show_blocking(purpose);
-            DIALOG_ACTIVE.store(false, Ordering::Release);
+            drop(guard);
             on_done(purpose, result);
         });
 
@@ -243,7 +247,8 @@ mod tests {
     fn dialog_specs_cover_all_four_purposes_with_expected_filters() {
         let qr_in = dialog_spec(FileDialogPurpose::ImportQrImage);
         assert!(!qr_in.is_save);
-        assert_eq!(qr_in.filters[0].1, "*.png;*.jpg;*.jpeg;*.bmp;*.webp");
+        assert_eq!(qr_in.default_ext, Some("png"));
+        assert_eq!(qr_in.filters[0].1, "*.png");
 
         let qr_out = dialog_spec(FileDialogPurpose::ExportQrPng);
         assert!(qr_out.is_save);

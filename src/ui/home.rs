@@ -243,7 +243,12 @@ pub fn render(
             );
             nx += aw + 6.0 * s;
         }
-        draw_flag_badge(dl, text, &node.country_code, nx, cy + (row_h - 15.0 * s) * 0.5, 22.0 * s, 15.0 * s, s);
+        if vpn.nodes.is_empty() {
+            // Soft empty-state placeholder instead of a "—" flag box.
+            draw_empty_flag_placeholder(dl, nx, cy + (row_h - 15.0 * s) * 0.5, 22.0 * s, 15.0 * s, s, hero_alpha);
+        } else {
+            draw_flag_badge(dl, text, &node.country_code, nx, cy + (row_h - 15.0 * s) * 0.5, 22.0 * s, 15.0 * s, s);
+        }
         nx += 29.0 * s;
 
         let node_text_raw = if using_auto {
@@ -305,60 +310,75 @@ pub fn render(
 
         cy += row_h + 10.0 * s;
 
-        // Protocol / transport / manual / TLS! tags.
+        // Protocol / transport / manual / TLS! tags (hidden on first launch with zero nodes
+        // so placeholder "—" tags don't read as broken UI).
         let mut tx = c0_x;
         let accent_proto = node_is_accent_proto(node);
-        tx += draw_mini_tag(
-            dl,
-            text,
-            &node.protocol_label,
-            tx,
-            cy,
-            if accent_proto {
-                palette::accent_webrtc()
-            } else {
-                theme.text_secondary
-            },
-            if accent_proto { 0.16 } else { 0.11 },
-            theme,
-            hero_alpha,
-        ) + 6.0 * s;
-        tx += draw_mini_tag(
-            dl,
-            text,
-            &node.transport,
-            tx,
-            cy,
-            theme.text_secondary,
-            0.06,
-            theme,
-            hero_alpha,
-        ) + 6.0 * s;
-        if vpn.manual_node_pinned {
-            tx += draw_mini_tag(
-                dl,
-                text,
-                "Вручную",
-                tx,
-                cy,
-                theme.accent_connecting,
-                0.15,
-                theme,
-                hero_alpha,
-            ) + 6.0 * s;
-        }
-        if node.skip_cert_verify || node.insecure {
+        if vpn.nodes.is_empty() {
             draw_mini_tag(
                 dl,
                 text,
-                "TLS !",
+                "Нет узлов",
                 tx,
                 cy,
-                theme.accent_warn,
-                0.18,
+                theme.text_muted,
+                0.0,
+                theme,
+                hero_alpha * 0.75,
+            );
+        } else {
+            tx += draw_mini_tag(
+                dl,
+                text,
+                &node.protocol_label,
+                tx,
+                cy,
+                if accent_proto {
+                    palette::accent_webrtc()
+                } else {
+                    theme.text_secondary
+                },
+                if accent_proto { 0.16 } else { 0.11 },
                 theme,
                 hero_alpha,
-            );
+            ) + 6.0 * s;
+            tx += draw_mini_tag(
+                dl,
+                text,
+                &node.transport,
+                tx,
+                cy,
+                theme.text_secondary,
+                0.06,
+                theme,
+                hero_alpha,
+            ) + 6.0 * s;
+            if vpn.manual_node_pinned {
+                tx += draw_mini_tag(
+                    dl,
+                    text,
+                    "Вручную",
+                    tx,
+                    cy,
+                    theme.accent_connecting,
+                    0.15,
+                    theme,
+                    hero_alpha,
+                ) + 6.0 * s;
+            }
+            if node.skip_cert_verify || node.insecure {
+                draw_mini_tag(
+                    dl,
+                    text,
+                    "TLS !",
+                    tx,
+                    cy,
+                    theme.accent_warn,
+                    0.18,
+                    theme,
+                    hero_alpha,
+                );
+            }
         }
 
         cy += 27.0 * s;
@@ -444,36 +464,45 @@ pub fn render(
                 theme,
             );
         } else {
-            let disp = if node_ping > 0 {
+            let has_ping = node_ping > 0;
+            let disp = if has_ping {
                 format!("{node_ping}")
             } else {
                 "—".to_owned()
             };
             let ping_px = theme.sp(35.0);
+            // The em-dash sits on the math axis of a 35sp line and floats above "мс";
+            // drop it so it visually centres on the unit's x-height.
+            let dash_drop = if has_ping { 0.0 } else { 6.0 * s };
+            let num_col = if has_ping {
+                theme.text_primary
+            } else {
+                theme.text_secondary.mul_alpha(0.80)
+            };
             let (num_w, _) = draw_rolling_metric(
                 dl,
                 text,
                 ui,
                 "home-ping",
                 c0_x,
-                cy + 1.0 * s,
+                cy + 1.0 * s + dash_drop,
                 node_ping as f32,
                 &disp,
                 FontRole::JetBrainsMonoMedium,
                 ping_px,
-                theme.text_primary.mul_alpha(hero_alpha),
+                num_col.mul_alpha(hero_alpha),
                 theme,
             );
             draw_text_shadowed(
                 dl,
                 text,
                 "мс",
-                c0_x + num_w + 6.0 * s,
+                c0_x + num_w + if has_ping { 6.0 * s } else { 8.0 * s },
                 cy + 22.0 * s,
                 FontRole::InterMedium,
                 theme.sp(13.0),
                 theme.sp(16.0),
-                theme.text_secondary.mul_alpha(hero_alpha),
+                theme.text_secondary.mul_alpha(hero_alpha * if has_ping { 1.0 } else { 0.75 }),
                 None,
                 theme,
             );
@@ -551,14 +580,21 @@ pub fn render(
     if pill.is_visible() {
         let px = pill.left() + 14.0 * s;
         let py_mid = pill.cy;
-        draw_flag_badge(dl, text, &node.country_code, px, py_mid - 7.5 * s, 22.0 * s, 15.0 * s, s);
+        if vpn.nodes.is_empty() {
+            draw_empty_flag_placeholder(dl, px, py_mid - 7.5 * s, 22.0 * s, 15.0 * s, s, alpha);
+        } else {
+            draw_flag_badge(dl, text, &node.country_code, px, py_mid - 7.5 * s, 22.0 * s, 15.0 * s, s);
+        }
         let pill_label_raw = if using_auto {
             format!("Авто · {}", node.city)
         } else {
             node.city.clone()
         };
+        // Matches the hero: positive = ms, dead (<0) = compact danger "×", unknown = "—".
         let p_str = if node_ping > 0 {
             format!("{node_ping} мс")
+        } else if node_ping < 0 {
+            "×".to_owned()
         } else {
             "—".to_owned()
         };
@@ -585,6 +621,8 @@ pub fn render(
         let ping_x = pill.right() - 14.0 * s - chev_w - pw;
         let p_col = if node_ping > 0 {
             ping_color(node_ping)
+        } else if node_ping < 0 {
+            theme.accent_danger
         } else {
             theme.text_secondary
         };
@@ -1118,7 +1156,7 @@ pub fn render(
             let auto_row_h = 36.0 * s;
             let node_row_h = 40.0 * s;
             let gap_y = 4.0 * s;
-            let content_h = auto_row_h + filtered.len() as f32 * (node_row_h + gap_y);
+            let content_h = auto_row_h + gap_y + filtered.len() as f32 * (node_row_h + gap_y);
             let scroll = ui.scroll_mut(ScrollId::HomeDrawerNodes);
             scroll.set_bounds(list_h, content_h);
             let scroll_off = scroll.offset;
@@ -1388,6 +1426,20 @@ fn draw_metric_inline(
         theme,
     );
     lw.max(vw)
+}
+
+/// Soft hollow placeholder drawn instead of a `"—"` flag box when there are zero nodes.
+fn draw_empty_flag_placeholder(dl: &mut DrawList, x: f32, y: f32, w: f32, h: f32, s: f32, alpha: f32) {
+    let r = 3.5 * s;
+    dl.push_round_rect(x, y, w, h, r, UiColor::WHITE.with_alpha(0.035 * alpha));
+    dl.push_stroke_rect(x, y, w, h, r, (0.65 * s).max(0.75), UiColor::WHITE.with_alpha(0.12 * alpha));
+    dl.push_circle_stroke(
+        x + w * 0.5,
+        y + h * 0.5,
+        (h * 0.26).max(2.0),
+        (0.7 * s).max(0.7),
+        UiColor::WHITE.with_alpha(0.22 * alpha),
+    );
 }
 
 #[cfg(test)]

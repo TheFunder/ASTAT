@@ -209,8 +209,10 @@ struct AstatApp {
     last_interaction_instant: Instant,
     last_resize_instant: Option<Instant>,
     is_minimized: bool,
+    window_shown: bool,
     is_focused: bool,
     is_occluded: bool,
+    cached_cards: std::collections::HashMap<(AstatTab, u32, u32, u32), TabCards>,
     force_lite_override: bool,
     show_diagnostics: bool,
     fps_ema: f32,
@@ -323,8 +325,10 @@ impl AstatApp {
             last_interaction_instant: now,
             last_resize_instant: None,
             is_minimized: false,
+            window_shown: false,
             is_focused: true,
             is_occluded: false,
+            cached_cards: std::collections::HashMap::with_capacity(8),
             force_lite_override: false,
             show_diagnostics: false,
             fps_ema: 60.0,
@@ -1295,11 +1299,21 @@ impl AstatApp {
         self.ui.nav_capsule_spring.target = tab_idx;
         self.ui.nav_capsule_spring.step(dt);
 
-        // Compute layout via taffy & interpolate between `from` and `to` tab cards.
-        let from_cards = compute_tab_cards(self.card_from_tab, width_px, height_px, scale);
-        let to_cards = compute_tab_cards(self.card_to_tab, width_px, height_px, scale);
+        // Compute layout via cached taffy results & interpolate between `from` and `to` tab cards.
+        let (wk, hk, sk) = (width_px.to_bits(), height_px.to_bits(), scale.to_bits());
+        let from_cards = *self
+            .cached_cards
+            .entry((self.card_from_tab, wk, hk, sk))
+            .or_insert_with(|| compute_tab_cards(self.card_from_tab, width_px, height_px, scale));
+        let to_cards = *self
+            .cached_cards
+            .entry((self.card_to_tab, wk, hk, sk))
+            .or_insert_with(|| compute_tab_cards(self.card_to_tab, width_px, height_px, scale));
         let morph_cards = TabCards::lerp(from_cards, to_cards, morph_eased);
-        let home_cards = compute_tab_cards(AstatTab::Home, width_px, height_px, scale);
+        let home_cards = *self
+            .cached_cards
+            .entry((AstatTab::Home, wk, hk, sk))
+            .or_insert_with(|| compute_tab_cards(AstatTab::Home, width_px, height_px, scale));
 
         let home_alpha = self.home_alpha_spring.value().clamp(0.0, 1.0);
         let drawer_open = self.drawer_spring.value().clamp(0.0, 1.0);
@@ -1825,12 +1839,21 @@ impl AstatApp {
                                 }
                             });
                             if let Some(p) = resolved {
-                                let act = if exporting {
-                                    UiAction::ExportEncryptedBackup { dest: p, passphrase: text }
+                                if let Err(msg) = crate::ui::dialogs::validate_backup_inputs(
+                                    exporting,
+                                    &p.to_string_lossy(),
+                                    &text,
+                                ) {
+                                    self.engine
+                                        .update_ui(move |s| s.status_notice = Some(msg.to_owned()));
                                 } else {
-                                    UiAction::ImportEncryptedBackup { src: p, passphrase: text }
-                                };
-                                self.dispatch_action(act, event_loop);
+                                    let act = if exporting {
+                                        UiAction::ExportEncryptedBackup { dest: p, passphrase: text }
+                                    } else {
+                                        UiAction::ImportEncryptedBackup { src: p, passphrase: text }
+                                    };
+                                    self.dispatch_action(act, event_loop);
+                                }
                             }
                         }
                     }
@@ -1891,7 +1914,8 @@ impl ApplicationHandler<AppEvent> for AstatApp {
         if self.window.is_some() {
             return;
         }
-        let attrs = default_window_attributes().with_visible(!self.start_minimized);
+        // Start hidden and reveal only after the first rendered frame (no blank DX12 flash).
+        let attrs = default_window_attributes().with_visible(false);
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
@@ -2075,12 +2099,23 @@ impl ApplicationHandler<AppEvent> for AstatApp {
             }
             WindowEvent::RedrawRequested => {
                 self.render_frame();
+                if !self.window_shown && !self.start_minimized && !self.is_hidden_to_tray {
+                    if let Some(ref w) = self.window {
+                        w.set_visible(true);
+                    }
+                    self.window_shown = true;
+                }
             }
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(ref w) = self.window
+            && is_window_iconic(w)
+        {
+            self.is_minimized = true;
+        }
         if self.is_hidden_to_tray || self.is_minimized || self.is_occluded {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
@@ -2203,6 +2238,7 @@ pub fn run(start_minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
         .try_init();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .thread_name("astat-tokio")
         .build()?;
@@ -2212,6 +2248,23 @@ pub fn run(start_minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut app = AstatApp::new(rt, proxy, start_minimized);
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn is_window_iconic(window: &Window) -> bool {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::Win32(h) = handle.as_raw()
+    {
+        let hwnd = windows::Win32::Foundation::HWND(h.hwnd.get() as *mut std::ffi::c_void);
+        return unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd) }.as_bool();
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn is_window_iconic(_window: &Window) -> bool {
+    false
 }
 
 #[cfg(test)]

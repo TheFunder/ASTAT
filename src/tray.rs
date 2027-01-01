@@ -36,6 +36,16 @@ pub fn tooltip_for_status(status: VpnStatus) -> String {
     format!("ASTAT {APP_VERSION} — {label}")
 }
 
+/// Formats the tray tooltip including `boot_stage` while booting (e.g. `--minimized`).
+pub fn tooltip_for_status_and_stage(status: VpnStatus, boot_stage: &str) -> String {
+    let stage = boot_stage.trim();
+    if status != VpnStatus::Connected && !stage.is_empty() && stage != "Готов к работе" {
+        format!("ASTAT {APP_VERSION} — {stage}")
+    } else {
+        tooltip_for_status(status)
+    }
+}
+
 /// Formats the primary connection toggle item in the tray context menu.
 pub fn connect_menu_label(status: VpnStatus) -> &'static str {
     match status {
@@ -80,6 +90,7 @@ pub fn write_wide_truncated(buf: &mut [u16], text: &str) {
 pub struct SystemTrayHandle {
     hwnd_raw: Arc<std::sync::atomic::AtomicIsize>,
     status_code: Arc<AtomicU8>,
+    boot_stage: Arc<Mutex<String>>,
     shutting_down: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -106,6 +117,33 @@ impl SystemTrayHandle {
         let code = encode_status(status);
         let prev = self.status_code.swap(code, Ordering::AcqRel);
         if prev == code {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 {
+                win32_tray::post_status_update(raw);
+            }
+        }
+    }
+
+    /// Updates the tray tooltip with the current boot stage during `--minimized` startup.
+    pub fn set_boot_stage(&self, stage: &str) {
+        let trimmed = stage.trim();
+        let changed = match self.boot_stage.lock() {
+            Ok(mut guard) => {
+                if guard.as_str() == trimmed {
+                    false
+                } else {
+                    guard.clear();
+                    guard.push_str(trimmed);
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        if !changed {
             return;
         }
         #[cfg(windows)]
@@ -186,6 +224,7 @@ mod win32_tray {
     struct TrayContext {
         callback: Box<dyn Fn(TrayCommand) + Send + 'static>,
         status_code: Arc<AtomicU8>,
+        boot_stage: Arc<Mutex<String>>,
         icon: HICON,
         taskbar_created_msg: u32,
         wake_msg: u32,
@@ -194,9 +233,18 @@ mod win32_tray {
     }
 
     impl TrayContext {
-        fn refresh_tooltip(&mut self) {
+        fn current_tooltip(&self) -> String {
             let status = decode_status(self.status_code.load(Ordering::Acquire));
-            let tip = tooltip_for_status(status);
+            let stage = self
+                .boot_stage
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            tooltip_for_status_and_stage(status, &stage)
+        }
+
+        fn refresh_tooltip(&mut self) {
+            let tip = self.current_tooltip();
             write_wide_truncated(&mut self.nid.szTip, &tip);
             self.nid.uFlags = NIF_TIP;
             if self.icon_added {
@@ -207,8 +255,7 @@ mod win32_tray {
         }
 
         fn add_icon(&mut self, hwnd: HWND) -> bool {
-            let status = decode_status(self.status_code.load(Ordering::Acquire));
-            let tip = tooltip_for_status(status);
+            let tip = self.current_tooltip();
             self.nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
@@ -232,53 +279,52 @@ mod win32_tray {
                 self.icon_added = false;
             }
         }
+    }
 
-        fn show_context_menu(&self, hwnd: HWND) {
-            let status = decode_status(self.status_code.load(Ordering::Acquire));
-            let open_w: Vec<u16> = "Открыть ASTAT"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let toggle_w: Vec<u16> = connect_menu_label(status)
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let exit_w: Vec<u16> = "Выход"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+    fn show_context_menu_for_status(hwnd: HWND, status: VpnStatus) {
+        let open_w: Vec<u16> = "Открыть ASTAT"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let toggle_w: Vec<u16> = connect_menu_label(status)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let exit_w: Vec<u16> = "Выход"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
 
-            unsafe {
-                let Ok(menu) = CreatePopupMenu() else {
-                    return;
-                };
-                let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, PCWSTR(open_w.as_ptr()));
-                let _ = SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    MENU_TOGGLE_CONNECT,
-                    PCWSTR(toggle_w.as_ptr()),
-                );
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, PCWSTR(exit_w.as_ptr()));
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, PCWSTR(open_w.as_ptr()));
+            let _ = SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_TOGGLE_CONNECT,
+                PCWSTR(toggle_w.as_ptr()),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, PCWSTR(exit_w.as_ptr()));
 
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                // Required by Win32 so clicking outside immediately dismisses the popup menu.
-                let _ = SetForegroundWindow(hwnd);
-                let _ = TrackPopupMenu(
-                    menu,
-                    TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-                    pt.x,
-                    pt.y,
-                    Some(0),
-                    hwnd,
-                    None,
-                );
-                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-                let _ = DestroyMenu(menu);
-            }
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            // Required by Win32 so clicking outside immediately dismisses the popup menu.
+            let _ = SetForegroundWindow(hwnd);
+            let _ = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                Some(0),
+                hwnd,
+                None,
+            );
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
         }
     }
 
@@ -364,71 +410,102 @@ mod win32_tray {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if msg == WM_NCCREATE {
-            let cs = unsafe {
-                &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW)
-            };
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-            }
-            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-        }
-
-        let ctx_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayContext };
-        if ctx_ptr.is_null() {
-            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-        }
-        let ctx = unsafe { &mut *ctx_ptr };
-
-        if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
-            let _ = ctx.add_icon(hwnd);
-            return LRESULT(0);
-        }
-        if ctx.wake_msg != 0 && msg == ctx.wake_msg {
-            (ctx.callback)(TrayCommand::Open);
-            return LRESULT(0);
-        }
-
-        match msg {
-            WM_TRAY_CALLBACK => {
-                let mouse_msg = (lparam.0 & 0xFFFF) as u32;
-                match mouse_msg {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => (ctx.callback)(TrayCommand::Open),
-                    WM_RBUTTONUP | WM_CONTEXTMENU => ctx.show_context_menu(hwnd),
-                    _ => {}
-                }
-                LRESULT(0)
-            }
-            WM_TRAY_UPDATE_STATUS => {
-                ctx.refresh_tooltip();
-                LRESULT(0)
-            }
-            WM_COMMAND => {
-                match wparam.0 & 0xFFFF {
-                    MENU_OPEN => (ctx.callback)(TrayCommand::Open),
-                    MENU_TOGGLE_CONNECT => (ctx.callback)(TrayCommand::ToggleConnect),
-                    MENU_EXIT => (ctx.callback)(TrayCommand::Exit),
-                    _ => {}
-                }
-                LRESULT(0)
-            }
-            WM_CLOSE => {
-                ctx.remove_icon();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if msg == WM_NCCREATE {
+                let cs = unsafe {
+                    &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW)
+                };
                 unsafe {
-                    let _ = DestroyWindow(hwnd);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
                 }
-                LRESULT(0)
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
-            WM_DESTROY => {
-                ctx.remove_icon();
+
+            let ctx_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayContext };
+            if ctx_ptr.is_null() {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+
+            // Read immutable fields before any re-entrant Win32 calls; never hold `&mut TrayContext`
+            // across `DestroyWindow`, `TrackPopupMenu`, or caller callbacks.
+            let (taskbar_created_msg, wake_msg) =
+                unsafe { ((*ctx_ptr).taskbar_created_msg, (*ctx_ptr).wake_msg) };
+
+            if taskbar_created_msg != 0 && msg == taskbar_created_msg {
                 unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    PostQuitMessage(0);
+                    let _ = (*ctx_ptr).add_icon(hwnd);
                 }
-                LRESULT(0)
+                return LRESULT(0);
             }
-            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-        }
+            if wake_msg != 0 && msg == wake_msg {
+                let cb_ptr: *const Box<dyn Fn(TrayCommand) + Send + 'static> =
+                    unsafe { std::ptr::addr_of!((*ctx_ptr).callback) };
+                unsafe { (*cb_ptr)(TrayCommand::Open) };
+                return LRESULT(0);
+            }
+
+            match msg {
+                WM_TRAY_CALLBACK => {
+                    let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+                    match mouse_msg {
+                        WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                            let cb_ptr: *const Box<dyn Fn(TrayCommand) + Send + 'static> =
+                                unsafe { std::ptr::addr_of!((*ctx_ptr).callback) };
+                            unsafe { (*cb_ptr)(TrayCommand::Open) };
+                        }
+                        WM_RBUTTONUP | WM_CONTEXTMENU => {
+                            let status = unsafe {
+                                decode_status((*ctx_ptr).status_code.load(Ordering::Acquire))
+                            };
+                            show_context_menu_for_status(hwnd, status);
+                        }
+                        _ => {}
+                    }
+                    LRESULT(0)
+                }
+                WM_TRAY_UPDATE_STATUS => {
+                    unsafe {
+                        (*ctx_ptr).refresh_tooltip();
+                    }
+                    LRESULT(0)
+                }
+                WM_COMMAND => {
+                    let cmd = match wparam.0 & 0xFFFF {
+                        MENU_OPEN => Some(TrayCommand::Open),
+                        MENU_TOGGLE_CONNECT => Some(TrayCommand::ToggleConnect),
+                        MENU_EXIT => Some(TrayCommand::Exit),
+                        _ => None,
+                    };
+                    if let Some(c) = cmd {
+                        let cb_ptr: *const Box<dyn Fn(TrayCommand) + Send + 'static> =
+                            unsafe { std::ptr::addr_of!((*ctx_ptr).callback) };
+                        unsafe { (*cb_ptr)(c) };
+                    }
+                    LRESULT(0)
+                }
+                WM_CLOSE => {
+                    unsafe {
+                        (*ctx_ptr).remove_icon();
+                    }
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_DESTROY => {
+                    unsafe {
+                        (*ctx_ptr).remove_icon();
+                    }
+                    unsafe {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        PostQuitMessage(0);
+                    }
+                    LRESULT(0)
+                }
+                _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            }
+        }));
+        res.unwrap_or(LRESULT(0))
     }
 
     pub fn spawn<F>(initial_status: VpnStatus, on_command: F) -> Option<SystemTrayHandle>
@@ -437,10 +514,12 @@ mod win32_tray {
     {
         let hwnd_raw = Arc::new(std::sync::atomic::AtomicIsize::new(0));
         let status_code = Arc::new(AtomicU8::new(encode_status(initial_status)));
+        let boot_stage = Arc::new(Mutex::new(String::new()));
         let (ready_tx, ready_rx) = mpsc::channel::<bool>();
 
         let hwnd_raw_t = Arc::clone(&hwnd_raw);
         let status_code_t = Arc::clone(&status_code);
+        let boot_stage_t = Arc::clone(&boot_stage);
 
         let handle = std::thread::Builder::new()
             .name("astat-tray".into())
@@ -487,6 +566,7 @@ mod win32_tray {
                 let mut ctx = Box::new(TrayContext {
                     callback: Box::new(on_command),
                     status_code: status_code_t,
+                    boot_stage: boot_stage_t,
                     icon: hicon,
                     taskbar_created_msg,
                     wake_msg,
@@ -551,6 +631,7 @@ mod win32_tray {
             Ok(true) => Some(SystemTrayHandle {
                 hwnd_raw,
                 status_code,
+                boot_stage,
                 shutting_down: AtomicBool::new(false),
                 thread: Mutex::new(Some(handle)),
             }),
@@ -596,6 +677,18 @@ mod tests {
         );
         assert_eq!(
             tooltip_for_status(VpnStatus::Connected),
+            "ASTAT 7.0.0 — Подключён"
+        );
+        assert_eq!(
+            tooltip_for_status_and_stage(VpnStatus::Disconnected, "Загрузка профилей…"),
+            "ASTAT 7.0.0 — Загрузка профилей…"
+        );
+        assert_eq!(
+            tooltip_for_status_and_stage(VpnStatus::Disconnected, "Готов к работе"),
+            "ASTAT 7.0.0 — Не подключён"
+        );
+        assert_eq!(
+            tooltip_for_status_and_stage(VpnStatus::Connected, "Подготовка графики…"),
             "ASTAT 7.0.0 — Подключён"
         );
         assert_eq!(connect_menu_label(VpnStatus::Disconnected), "Подключить");

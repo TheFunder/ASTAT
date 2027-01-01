@@ -234,7 +234,8 @@ pub fn parse_response(raw_line: &str, expected_id: u64) -> Result<Map<String, Va
             message: "Некорректный JSON в ответе ASTATService".into(),
         });
     };
-    if let Some(resp_id) = obj.get("id").and_then(|v| v.as_u64())
+    let resp_id_opt = obj.get("id").and_then(|v| v.as_u64());
+    if let Some(resp_id) = resp_id_opt
         && resp_id != expected_id
     {
         return Err(ServiceIpcError {
@@ -260,6 +261,14 @@ pub fn parse_response(raw_line: &str, expected_id: u64) -> Result<Map<String, Va
             .and_then(|v| v.as_str());
         return Err(ServiceIpcError::new(code, msg));
     }
+    if resp_id_opt != Some(expected_id) {
+        return Err(ServiceIpcError {
+            code: ERR_INVALID_REQUEST,
+            message: format!(
+                "Отсутствует или некорректен id ответа ASTATService (ожидался {expected_id})"
+            ),
+        });
+    }
     Ok(obj
         .get("result")
         .and_then(|v| v.as_object())
@@ -267,7 +276,35 @@ pub fn parse_response(raw_line: &str, expected_id: u64) -> Result<Map<String, Va
         .unwrap_or_default())
 }
 
-pub fn normalize_server_ips(raw_ips: &[String]) -> Vec<String> {
+fn is_disallowed_server_ip(ip: IpAddr, allow_lan: bool) -> bool {
+    if !allow_lan {
+        return crate::parser::is_disallowed_ssrf_ip(ip);
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o == [0, 0, 0, 0]
+                || o == [255, 255, 255, 255]
+                || o[0] == 127
+                || (o[0] == 169 && o[1] == 254)
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_loopback() {
+                return true;
+            }
+            let b = v6.octets();
+            if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_server_ip(IpAddr::V4(v4), true);
+            }
+            false
+        }
+    }
+}
+
+pub fn normalize_server_ips(raw_ips: &[String], allow_lan: bool) -> Vec<String> {
     let mut out = Vec::new();
     for raw in raw_ips {
         let trimmed = raw.trim().trim_matches(|c| c == '[' || c == ']');
@@ -277,14 +314,7 @@ pub fn normalize_server_ips(raw_ips: &[String]) -> Vec<String> {
         let Ok(ip) = trimmed.parse::<IpAddr>() else {
             continue;
         };
-        let allowed = match ip {
-            IpAddr::V4(v4) => {
-                let o = v4.octets();
-                !(o == [0, 0, 0, 0] || o == [255, 255, 255, 255])
-            }
-            IpAddr::V6(v6) => !v6.is_unspecified(),
-        };
-        if !allowed {
+        if is_disallowed_server_ip(ip, allow_lan) {
             continue;
         }
         let canon = ip.to_string();
@@ -498,7 +528,7 @@ impl ServiceIpcClient {
             let t = tun_alias.trim();
             if t.is_empty() { DEFAULT_TUN_ALIAS } else { t }
         };
-        let normalized_ips = normalize_server_ips(server_ips);
+        let normalized_ips = normalize_server_ips(server_ips, allow_lan);
         let r = self.call(
             METHOD_KS_ENGAGE,
             json!({
@@ -587,12 +617,21 @@ impl NamedPipeTransport {
 #[cfg(windows)]
 impl ServicePipeTransport for NamedPipeTransport {
     fn exchange(&self, request_line: &str, timeout: Duration) -> Result<String, ServiceIpcError> {
+        use std::ffi::c_void;
         use std::fs::OpenOptions;
         use std::io::{Read, Write};
         use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::atomic::AtomicBool;
         use std::sync::mpsc;
 
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CancelIoEx(h_file: *mut c_void, lp_overlapped: *const c_void) -> i32;
+        }
+
         const ERROR_PIPE_BUSY_CODE: i32 = 231;
+        const MAX_SKIPPED_CR: usize = 4096;
 
         let mut req_bytes = Vec::with_capacity(request_line.len() + 1);
         req_bytes.extend_from_slice(request_line.as_bytes());
@@ -607,11 +646,27 @@ impl ServicePipeTransport for NamedPipeTransport {
         let pipe_path = self.pipe_path.clone();
         let (tx, rx) = mpsc::channel::<Result<String, ServiceIpcError>>();
         let busy_deadline = Instant::now() + timeout.min(Duration::from_millis(1500));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let active_handle: Arc<Mutex<Option<isize>>> = Arc::new(Mutex::new(None));
 
+        let timed_out_w = Arc::clone(&timed_out);
+        let active_handle_w = Arc::clone(&active_handle);
         std::thread::Builder::new()
             .name("astat-svc-ipc".into())
             .spawn(move || {
+                struct HandleClearGuard<'a>(&'a Mutex<Option<isize>>);
+                impl Drop for HandleClearGuard<'_> {
+                    fn drop(&mut self) {
+                        if let Ok(mut slot) = self.0.lock() {
+                            *slot = None;
+                        }
+                    }
+                }
+
                 let mut pipe = loop {
+                    if timed_out_w.load(Ordering::SeqCst) {
+                        return;
+                    }
                     match OpenOptions::new()
                         .read(true)
                         .write(true)
@@ -634,6 +689,19 @@ impl ServicePipeTransport for NamedPipeTransport {
                     }
                 };
 
+                // Clear slot before `pipe` drops (reverse declaration order) so `CancelIoEx`
+                // cannot race against `CloseHandle`/handle reuse.
+                let _clear_guard = HandleClearGuard(&active_handle_w);
+                {
+                    let Ok(mut slot) = active_handle_w.lock() else {
+                        return;
+                    };
+                    if timed_out_w.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    *slot = Some(pipe.as_raw_handle() as isize);
+                }
+
                 if let Err(e) = pipe.write_all(&req_bytes).and_then(|_| pipe.flush()) {
                     let _ = tx.send(Err(ServiceIpcError::new(
                         ERR_TRANSPORT,
@@ -644,7 +712,11 @@ impl ServicePipeTransport for NamedPipeTransport {
 
                 let mut out = Vec::with_capacity(256);
                 let mut buf = [0u8; 4096];
+                let mut skipped_cr = 0usize;
                 'read: loop {
+                    if timed_out_w.load(Ordering::SeqCst) {
+                        return;
+                    }
                     match pipe.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
@@ -653,6 +725,14 @@ impl ServicePipeTransport for NamedPipeTransport {
                                     break 'read;
                                 }
                                 if b == b'\r' {
+                                    skipped_cr += 1;
+                                    if skipped_cr > MAX_SKIPPED_CR {
+                                        let _ = tx.send(Err(ServiceIpcError::new(
+                                            ERR_INVALID_REQUEST,
+                                            Some("ASTATService response contains excessive CR bytes"),
+                                        )));
+                                        return;
+                                    }
                                     continue;
                                 }
                                 if out.len() >= MAX_MESSAGE_BYTES {
@@ -692,6 +772,14 @@ impl ServicePipeTransport for NamedPipeTransport {
         match rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                timed_out.store(true, Ordering::SeqCst);
+                if let Ok(slot) = active_handle.lock()
+                    && let Some(raw) = *slot
+                {
+                    unsafe {
+                        let _ = CancelIoEx(raw as *mut c_void, std::ptr::null());
+                    }
+                }
                 Err(ServiceIpcError::new(ERR_TIMEOUT, Some("pipe read timeout")))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -795,6 +883,59 @@ mod tests {
 
         let mismatch = parse_response(r#"{"id":99,"ok":true,"result":{}}"#, 1);
         assert_eq!(mismatch.unwrap_err().code, ERR_INVALID_REQUEST);
+        assert_eq!(
+            parse_response(r#"{"ok":true,"result":{}}"#, 1).unwrap_err().code,
+            ERR_INVALID_REQUEST
+        );
+        assert_eq!(
+            parse_response(r#"{"id":null,"ok":true,"result":{}}"#, 1)
+                .unwrap_err()
+                .code,
+            ERR_INVALID_REQUEST
+        );
+        assert_eq!(
+            parse_response(r#"{"id":"1","ok":true,"result":{}}"#, 1)
+                .unwrap_err()
+                .code,
+            ERR_INVALID_REQUEST
+        );
+        assert_eq!(
+            parse_response(
+                r#"{"id":null,"ok":false,"error":{"code":-32700,"message":"bad"}}"#,
+                1
+            )
+            .unwrap_err()
+            .code,
+            ERR_PARSE
+        );
+
+        let raw_ips = vec![
+            "1.1.1.1".to_owned(),
+            "192.168.1.10".to_owned(),
+            "10.0.0.1".to_owned(),
+            "172.16.0.1".to_owned(),
+            "127.0.0.1".to_owned(),
+            "169.254.169.254".to_owned(),
+            "::1".to_owned(),
+            "fc00::1".to_owned(),
+            "fe80::1".to_owned(),
+            "2001:4860:4860::8888".to_owned(),
+        ];
+        assert_eq!(
+            normalize_server_ips(&raw_ips, false),
+            vec!["1.1.1.1".to_owned(), "2001:4860:4860::8888".to_owned()]
+        );
+        assert_eq!(
+            normalize_server_ips(&raw_ips, true),
+            vec![
+                "1.1.1.1".to_owned(),
+                "192.168.1.10".to_owned(),
+                "10.0.0.1".to_owned(),
+                "172.16.0.1".to_owned(),
+                "fc00::1".to_owned(),
+                "2001:4860:4860::8888".to_owned(),
+            ]
+        );
 
         let err = humanize_error(
             ERR_SPAWN_FAILED,

@@ -79,13 +79,18 @@ pub fn filter_and_sort_nodes(vpn: &VpnUiState) -> Vec<&ServerNode> {
     match vpn.node_sort {
         NodeSort::Default => {}
         NodeSort::Ping => {
-            out.sort_by(|a, b| {
-                let pa = vpn.health_of(a).ping_ms_or_null().unwrap_or(a.base_ping_ms);
-                let pb = vpn.health_of(b).ping_ms_or_null().unwrap_or(b.base_ping_ms);
-                let ka = (if pa > 0 { 0u8 } else { 1u8 }, if pa > 0 { pa } else { i32::MAX });
-                let kb = (if pb > 0 { 0u8 } else { 1u8 }, if pb > 0 { pb } else { i32::MAX });
-                ka.cmp(&kb).then_with(|| a.city.cmp(&b.city))
-            });
+            // (bucket, ms): live = 0, untested/testing = 1, dead = 2. A `Dead` health entry
+            // always wins over a stale positive `base_ping_ms`, so dead never precedes live.
+            let key = |n: &ServerNode| -> (u8, i32) {
+                match vpn.health_of(n) {
+                    NodeHealth::Dead { .. } => (2, i32::MAX),
+                    h => match h.ping_ms_or_null().unwrap_or(n.base_ping_ms) {
+                        p if p > 0 => (0, p),
+                        _ => (1, i32::MAX),
+                    },
+                }
+            };
+            out.sort_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.city.cmp(&b.city)));
         }
         NodeSort::Name => out.sort_by(|a, b| a.city.to_lowercase().cmp(&b.city.to_lowercase())),
         NodeSort::Protocol => out.sort_by(|a, b| {
@@ -193,53 +198,85 @@ fn render_top_subscriptions_card(
     let inner_h = (c0.height() - pad * 2.0).max(80.0);
     let alpha = ui.alpha_mul;
 
-    // Header left: caption + title
+    // Header: caption + title on the left, action buttons right-to-left. Buttons are never
+    // dropped: if full labels don't fit next to the title we switch to compact labels, and
+    // the title is truncated to whatever space remains (no overlap at 1140×720).
     let cap = format!("ПОДПИСКИ ({})", vpn.subscriptions.len());
     draw_section_cap(dl, text, &cap, x, y, theme, alpha);
     let title_px = theme.sp(18.0);
-    draw_text_shadowed(
-        dl,
-        text,
-        "Серверы и провайдеры",
-        x,
-        y + theme.dp(15.0),
-        FontRole::UnboundedSemiBold,
-        title_px,
-        title_px * 1.18,
-        theme.text_primary.mul_alpha(alpha),
-        Some(inner_w * 0.42),
-        theme,
-    );
 
-    // Header right: action buttons laid out right-to-left
     let btn_gap = theme.dp(6.0);
     let btn_h = theme.dp(29.0);
     let btn_y = y + theme.dp(6.0);
-    let mut right_cursor = x + inner_w;
-    let ping_label = if vpn.pinging_all && vpn.ping_total_count > 0 {
+    let ping_full = if vpn.pinging_all && vpn.ping_total_count > 0 {
         format!("Замер {}/{}", vpn.ping_tested_count, vpn.ping_total_count)
     } else if vpn.pinging_all {
         "Замер…".into()
     } else {
         "Пинг".into()
     };
+    let ping_compact = if vpn.pinging_all && vpn.ping_total_count > 0 {
+        format!("{}/{}", vpn.ping_tested_count, vpn.ping_total_count)
+    } else {
+        ping_full.clone()
+    };
     let import_label = if vpn.show_import_form { "Закрыть" } else { "+ Импорт" };
+    let import_compact = if vpn.show_import_form { "Закр." } else { "+ Имп." };
 
-    let buttons: [(&str, UiColor, bool, UiAction); 6] = [
+    let full: [(&str, UiColor, bool, UiAction); 6] = [
         ("Обновить все", theme.text_primary, false, UiAction::RefreshAllSubscriptions),
         (import_label, theme.text_primary, vpn.show_import_form, UiAction::ToggleImportForm),
         ("QR файл", theme.text_primary, false, UiAction::OpenImportQrDialog),
         ("Из буфера", theme.text_primary, false, UiAction::ImportFromClipboard),
-        (ping_label.as_str(), theme.accent_connecting, vpn.pinging_all, UiAction::PingAllNodes),
+        (ping_full.as_str(), theme.accent_connecting, vpn.pinging_all, UiAction::PingAllNodes),
         ("Авто", theme.accent_connected, !vpn.manual_node_pinned, UiAction::SwitchToAuto(None)),
     ];
+    let compact_labels: [&str; 6] = ["Обновить", import_compact, "QR", "Буфер", ping_compact.as_str(), "Авто"];
 
-    for (label, accent, active, action) in buttons {
-        let font_px = theme.sp(11.2);
+    let font_px = theme.sp(11.2);
+    let row_w = |text: &mut TextEngine, labels: &mut dyn Iterator<Item = &str>| -> f32 {
+        let mut total = 0.0;
+        let mut n = 0;
+        for l in labels {
+            let (tw, _) = text.measure_text(l, FontRole::InterMedium, font_px, font_px * 1.2, None);
+            total += (tw + theme.dp(24.0)).round();
+            n += 1;
+        }
+        total + btn_gap * (n as f32 - 1.0).max(0.0)
+    };
+    let (title_w, _) = text.measure_text("Серверы и провайдеры", FontRole::UnboundedSemiBold, title_px, title_px * 1.18, None);
+    let title_gap = theme.dp(16.0);
+    let full_w = row_w(text, &mut full.iter().map(|b| b.0));
+    let use_compact = full_w > inner_w - title_w.min(inner_w * 0.42) - title_gap;
+    let used_w = if use_compact {
+        row_w(text, &mut compact_labels.iter().copied())
+    } else {
+        full_w
+    };
+
+    let title_max = (inner_w - used_w - title_gap).max(theme.dp(60.0));
+    let title_fit = truncate_to_width(text, "Серверы и провайдеры", FontRole::UnboundedSemiBold, title_px, title_max);
+    draw_text_shadowed(
+        dl,
+        text,
+        &title_fit,
+        x,
+        y + theme.dp(15.0),
+        FontRole::UnboundedSemiBold,
+        title_px,
+        title_px * 1.18,
+        theme.text_primary.mul_alpha(alpha),
+        None,
+        theme,
+    );
+
+    let mut right_cursor = x + inner_w;
+    for (i, (label, accent, active, action)) in full.into_iter().enumerate() {
+        let label = if use_compact { compact_labels[i] } else { label };
         let (tw, _) = text.measure_text(label, FontRole::InterMedium, font_px, font_px * 1.2, None);
         let bw = (tw + theme.dp(24.0)).round();
         let bx = right_cursor - bw;
-        if bx >= x + inner_w * 0.34 {
+        if bx >= x {
             draw_action_button(dl, text, ui, label, bx, btn_y, Some(btn_h), accent, active, action, theme);
         }
         right_cursor = bx - btn_gap;
@@ -737,7 +774,14 @@ fn render_node_list_card(
     let fav_px = theme.sp(11.2);
     let (fav_tw, _) = text.measure_text(&fav_lbl, FontRole::InterMedium, fav_px, fav_px * 1.2, None);
     let fav_w = (fav_tw + theme.dp(24.0)).round();
-    let health_sw_w = theme.dp(212.0).min((inner_w * 0.40).max(168.0));
+    // Sized from the measured labels so "Без мёртвых" never truncates; falls back to a
+    // compact label only if the card is too narrow.
+    let health_px = theme.sp(9.8);
+    let (hd_full_w, _) = text.measure_text("Без мёртвых", FontRole::InterSemiBold, health_px, health_px * 1.2, None);
+    let health_need_w = ((hd_full_w + theme.dp(14.0)) * 3.0 + theme.dp(6.0)).ceil();
+    let health_sw_w = health_need_w.max(theme.dp(212.0)).min((inner_w * 0.42).max(168.0));
+    let health_seg_w = (health_sw_w - theme.dp(6.0)) / 3.0 - theme.dp(8.0);
+    let hide_dead_lbl = if hd_full_w <= health_seg_w { "Без мёртвых" } else { "Скр. мёртв." };
     let search_w = (inner_w - fav_w - health_sw_w - gap * 2.0).max(100.0);
 
     draw_input_field(
@@ -757,7 +801,7 @@ fn render_node_list_card(
     let health_opts = [
         (NodeHealthFilter::All, "Все", UiAction::SetNodeHealthFilter(NodeHealthFilter::All)),
         (NodeHealthFilter::Alive, "Живые", UiAction::SetNodeHealthFilter(NodeHealthFilter::Alive)),
-        (NodeHealthFilter::HideDead, "Без мёртвых", UiAction::SetNodeHealthFilter(NodeHealthFilter::HideDead)),
+        (NodeHealthFilter::HideDead, hide_dead_lbl, UiAction::SetNodeHealthFilter(NodeHealthFilter::HideDead)),
     ];
     draw_slim_switch(
         dl,
@@ -1430,6 +1474,21 @@ mod tests {
         vpn.node_health_filter = NodeHealthFilter::HideDead;
         let filtered: Vec<&str> = filter_and_sort_nodes(&vpn).iter().map(|n| n.id.as_str()).collect();
         assert_eq!(filtered, vec!["c"]);
+    }
+
+    #[test]
+    fn ping_sort_puts_dead_health_after_live_even_with_stale_base_ping() {
+        let mut vpn = VpnUiState::default();
+        vpn.nodes = vec![
+            mk_node("stale", "Amsterdam", "VLESS", 20, "s1"),
+            mk_node("live", "Zurich", "VLESS", 0, "s1"),
+            mk_node("untested", "Berlin", "VLESS", 0, "s1"),
+        ];
+        vpn.node_health_map.insert("stale".into(), NodeHealth::Dead { reason: "тайм-аут".into() });
+        vpn.node_health_map.insert("live".into(), NodeHealth::Alive { ms: 300, jitter_ms: 0 });
+        vpn.node_sort = NodeSort::Ping;
+        let ids: Vec<&str> = filter_and_sort_nodes(&vpn).iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["live", "untested", "stale"]);
     }
 
     #[test]

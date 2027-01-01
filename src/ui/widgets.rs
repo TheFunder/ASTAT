@@ -102,21 +102,40 @@ pub fn draw_section_cap(
     alpha: f32,
 ) -> f32 {
     let font_px = theme.sp(theme.font_cap_sp);
-    let (w, _) = draw_text_shadowed(
+    let color = theme.text_muted.mul_alpha(alpha);
+    if label.is_empty() || color.a <= 0.002 {
+        return 0.0;
+    }
+    // Compose `SectionCap` uses ~1.3sp monospace tracking.
+    let tracking = theme.sp(SECTION_CAP_TRACKING_SP);
+    let sh = theme.text_shadow;
+    text.draw_text_tracked(
         dl,
-        text,
+        label,
+        x + sh.offset_x_dp * theme.scale,
+        y + sh.offset_y_dp * theme.scale,
+        FontRole::JetBrainsMonoMedium,
+        font_px,
+        font_px * 1.25,
+        sh.color.mul_alpha(color.a),
+        tracking,
+    );
+    let (w, _) = text.draw_text_tracked(
+        dl,
         label,
         x,
         y,
         FontRole::JetBrainsMonoMedium,
         font_px,
         font_px * 1.25,
-        theme.text_muted.mul_alpha(alpha),
-        None,
-        theme,
+        color,
+        tracking,
     );
     w
 }
+
+/// Letter-spacing (sp) applied to monospace section captions (`SectionCap`).
+pub const SECTION_CAP_TRACKING_SP: f32 = 1.3;
 
 /// Draws a compact tinted protocol/status tag (`MiniTag`). Returns rendered width.
 #[allow(clippy::too_many_arguments)]
@@ -279,7 +298,8 @@ pub fn draw_glass_toggle(
     dl.push_stroke_rect(x, y, w, h, r, (0.8 * s).max(0.8), border_col);
 
     let thumb_d = 14.0 * s;
-    let thumb_x = x + (2.0 + 16.0 * t) * s;
+    // Symmetric 3dp inset on all sides: travel = 34 - 14 - 2*3 = 14dp.
+    let thumb_x = x + (3.0 + 14.0 * t) * s;
     let thumb_y = y + (h - thumb_d) * 0.5;
     dl.push_circle(thumb_x + thumb_d * 0.5, thumb_y + thumb_d * 0.5, thumb_d * 0.5, thumb_col);
 
@@ -757,16 +777,38 @@ pub fn draw_scrollbar(
     let Some(st) = ui.scrolls.get(&id) else {
         return;
     };
-    if st.max_offset <= 1.0 || st.content_h <= 1.0 {
-        return;
-    }
     let s = theme.scale;
+    let Some((thumb_off, thumb_h)) =
+        scrollbar_thumb_geometry(st.viewport_h, st.content_h, st.offset, st.max_offset, h, s)
+    else {
+        return;
+    };
     let bar_w = (3.0 * s).max(2.5);
-    let thumb_h = ((st.viewport_h / st.content_h) * h).clamp(22.0 * s, h);
-    let frac = (st.offset / st.max_offset).clamp(0.0, 1.0);
-    let thumb_y = y + (h - thumb_h) * frac;
+    let thumb_y = y + thumb_off;
     dl.push_round_rect(x, y, bar_w, h, bar_w * 0.5, UiColor::WHITE.with_alpha(0.05 * ui.alpha_mul));
     dl.push_round_rect(x, thumb_y, bar_w, thumb_h, bar_w * 0.5, UiColor::WHITE.with_alpha(0.28 * ui.alpha_mul));
+}
+
+/// Computes `(thumb_offset_y, thumb_h)` for a scrollbar track of height `h`.
+///
+/// Returns `None` when nothing should be drawn. Never panics: the minimum thumb length
+/// is capped to the track height (tracks can be tiny during drawer open/close animations).
+pub fn scrollbar_thumb_geometry(
+    viewport_h: f32,
+    content_h: f32,
+    offset: f32,
+    max_offset: f32,
+    h: f32,
+    s: f32,
+) -> Option<(f32, f32)> {
+    if !(h > 1.0) || !(max_offset > 1.0) || !(content_h > 1.0) || !viewport_h.is_finite() {
+        return None;
+    }
+    let min_thumb = (22.0 * s).min(h);
+    let thumb_h = ((viewport_h / content_h) * h).clamp(min_thumb, h);
+    let frac = (offset / max_offset).clamp(0.0, 1.0);
+    let frac = if frac.is_nan() { 0.0 } else { frac };
+    Some(((h - thumb_h) * frac, thumb_h))
 }
 
 /// Vector icon glyph for the left navigation rail (`NavGlyph`).
@@ -898,4 +940,36 @@ fn lerp_color(a: UiColor, b: UiColor, t: f32) -> UiColor {
         a.b + (b.b - a.b) * k,
         a.a + (b.a - a.a) * k,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrollbar_never_panics_on_tiny_animating_track() {
+        // Drawer list starts at 20dp * 1.5 = 30px while content overflows: used to panic
+        // with `clamp(min = 33.0, max = 30.0)`.
+        let s = 1.5;
+        let h = 20.0 * s;
+        let (off, th) = scrollbar_thumb_geometry(h, 600.0, 40.0, 570.0, h, s).expect("visible");
+        assert!(th <= h && th > 0.0);
+        assert!(off >= 0.0 && off + th <= h + 0.001);
+
+        // Every DPI scale with a 20dp track (22dp min thumb > 20dp).
+        for s in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let h = 20.0 * s;
+            assert!(scrollbar_thumb_geometry(h * 0.5, h * 10.0, h, h * 9.5, h, s).is_some());
+        }
+    }
+
+    #[test]
+    fn scrollbar_hidden_for_degenerate_inputs() {
+        assert!(scrollbar_thumb_geometry(100.0, 500.0, 0.0, 400.0, 0.5, 1.5).is_none());
+        assert!(scrollbar_thumb_geometry(100.0, 500.0, 0.0, 400.0, f32::NAN, 1.5).is_none());
+        assert!(scrollbar_thumb_geometry(100.0, 100.0, 0.0, 0.0, 100.0, 1.5).is_none());
+        let (off, th) = scrollbar_thumb_geometry(100.0, 400.0, 300.0, 300.0, 100.0, 1.0).unwrap();
+        assert!((th - 25.0).abs() < 0.01);
+        assert!((off - 75.0).abs() < 0.01);
+    }
 }

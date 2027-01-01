@@ -23,4 +23,4 @@ Reference-only repos (never modified here):
 | Phase 2 | `rs-gpu` | `window`, `renderer`, `text`, `ui_quads`, `shaders/` (WGSL Dual-Kawase + liquid glass + `DxgiFromVisual` DirectComposition + DX12->Vulkan->Lite fallback) + 12 naga/unit tests | DONE |
 | Phase 3 | `rs-ui-shell`, `rs-ui-tabs` | `src/ui/` all 4 screens, 47 vector flags, 5 obsidian modals, `taffy` layout, spring choreography, `RollingMetricText`, smooth Bezier sparkline, `app.rs` 175/240 Hz loop | DONE (53 tests) |
 | Phase 4 | `rs-win-sys` | Tray (`Shell_NotifyIconW`), single-instance wake, native `IFileOpenDialog`/`IFileSaveDialog`, `--minimized`, release EXE (25.1 MiB) & `ASTAT-7.0.0-Native-Setup-windows-x64.exe` (49.3 MiB) | DONE (59 tests) |
-| Phase 5 | 4 read-only auditors | `audit-security`, `audit-visual`, `audit-perf`, `audit-stubs` + final fixes, release build & comparison table vs Compose | IN PROGRESS |
+| Phase 5 | 4 read-only auditors + `fix-core`/`fix-ui-gpu` | `audit-security`, `audit-visual`, `audit-perf`, `audit-stubs` + all CRITICAL/HIGH fixes (`67/67` tests PASS), final release EXE (`24.2 MiB`) & `ASTAT-7.0.0-Native-Setup-windows-x64.exe` (`49.4 MiB`) | DONE |
