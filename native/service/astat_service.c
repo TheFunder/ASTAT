@@ -8,7 +8,10 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <aclapi.h>
+#include <errno.h>
 #include <iphlpapi.h>
+#include <math.h>
 #include <netioapi.h>
 #include <fwpmu.h>
 #include <sddl.h>
@@ -41,7 +44,7 @@
  */
 
 #define SERVICE_NAME_W      L"ASTATService"
-#define SERVICE_VERSION_STR "7.0.0"
+#define SERVICE_VERSION_STR "7.0.1"
 #define PROTOCOL_VERSION    1
 #define PIPE_NAME_W         L"\\\\.\\pipe\\ASTATService"
 #define MAX_MSG_BYTES       (1024U * 1024U)
@@ -139,12 +142,16 @@ static HANDLE g_stop_event = NULL;
 static HANDLE g_job = NULL;
 static CRITICAL_SECTION g_state_lock;
 static CRITICAL_SECTION g_ks_lock;
+static CRITICAL_SECTION g_spawn_lock;
 static LONG g_active_clients = 0;
 
 static WCHAR g_install_dir[MAX_PATH];
 static WCHAR g_core_dir[MAX_PATH];
 static WCHAR g_zapret_dir[MAX_PATH];
+static WCHAR g_program_data_dir[MAX_PATH];
 static WCHAR g_runtime_dir[MAX_PATH];
+static WCHAR g_data_dir[MAX_PATH];
+static WCHAR g_data_rules_dir[MAX_PATH];
 
 /* Managed child processes (protected by g_state_lock) */
 static HANDLE g_vpn_proc = NULL;
@@ -509,6 +516,14 @@ static jval_t *jp_parse_object(jparser_t *jp) {
         jp_ws(jp);
         char *key = jp_parse_raw_string(jp, NULL);
         if (!key) { jval_free(obj); return NULL; }
+        /* Reject duplicate keys to prevent first-wins vs last-wins parser confusion. */
+        for (size_t dk = 0; dk < obj->len; ++dk) {
+            if (strcmp(obj->keys[dk], key) == 0) {
+                free(key);
+                jval_free(obj);
+                return NULL;
+            }
+        }
         jp_ws(jp);
         if (jp->p >= jp->end || *jp->p != ':') { free(key); jval_free(obj); return NULL; }
         jp->p++;
@@ -566,10 +581,23 @@ static jval_t *jp_parse_number(jparser_t *jp) {
     v->is_int = is_int;
     if (is_int) {
         char *ep = NULL;
-        v->ival = _strtoi64(tmp, &ep, 10);
+        errno = 0;
+        long long pv = _strtoi64(tmp, &ep, 10);
+        if (errno == ERANGE || !ep || *ep != '\0') {
+            free(v);
+            return NULL;
+        }
+        v->ival = pv;
         v->dval = (double)v->ival;
     } else {
-        v->dval = strtod(tmp, NULL);
+        char *ep = NULL;
+        errno = 0;
+        double dv = strtod(tmp, &ep);
+        if (errno == ERANGE || !ep || *ep != '\0' || !isfinite(dv)) {
+            free(v);
+            return NULL;
+        }
+        v->dval = dv;
         v->ival = (int64_t)v->dval;
     }
     return v;
@@ -710,7 +738,7 @@ static int resolve_safe_real_path(const WCHAR *candidate, const WCHAR *allowed_b
     return 1;
 }
 
-static int apply_admin_only_sddl(const WCHAR *path, int is_dir) {
+static int apply_admin_only_sddl_handle(HANDLE h, int is_dir, int take_owner) {
     const WCHAR *sddl = is_dir
         ? L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)"
         : L"D:P(A;;GA;;;SY)(A;;GA;;;BA)";
@@ -718,9 +746,73 @@ static int apply_admin_only_sddl(const WCHAR *path, int is_dir) {
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL)) {
         return 0;
     }
-    BOOL ok = SetFileSecurityW(path, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
+    BOOL dacl_present = FALSE, dacl_defaulted = FALSE;
+    PACL dacl = NULL;
+    DWORD rc = ERROR_INVALID_SECURITY_DESCR;
+    if (GetSecurityDescriptorDacl(sd, &dacl_present, &dacl, &dacl_defaulted) && dacl_present && dacl) {
+        PSID owner_sid = NULL;
+        SECURITY_INFORMATION si = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        if (take_owner && ConvertStringSidToSidW(L"S-1-5-18", &owner_sid) && owner_sid) {
+            si |= OWNER_SECURITY_INFORMATION;
+        }
+        rc = SetSecurityInfo(h, SE_FILE_OBJECT, si, owner_sid, NULL, dacl, NULL);
+        if (owner_sid) LocalFree(owner_sid);
+    }
     LocalFree(sd);
-    return ok ? 1 : 0;
+    return rc == ERROR_SUCCESS ? 1 : 0;
+}
+
+/* Create (if missing) and harden directory via handle-based SetSecurityInfo (no path TOCTOU). */
+static int ensure_secured_dir_handle(const WCHAR *dir_path) {
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)", SDDL_REVISION_1, &sd, NULL)) {
+        return 0;
+    }
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    if (!CreateDirectoryW(dir_path, &sa)) {
+        DWORD err = GetLastError();
+        if (err != ERROR_ALREADY_EXISTS) {
+            LocalFree(sd);
+            return 0;
+        }
+    }
+    LocalFree(sd);
+
+    int have_owner_access = 1;
+    HANDLE h = CreateFileW(
+        dir_path,
+        WRITE_DAC | WRITE_OWNER | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        NULL
+    );
+    if (h == INVALID_HANDLE_VALUE) {
+        have_owner_access = 0;
+        h = CreateFileW(
+            dir_path,
+            WRITE_DAC | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            NULL,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            NULL
+        );
+    }
+    if (h == INVALID_HANDLE_VALUE) return 0;
+
+    BY_HANDLE_FILE_INFORMATION info;
+    int valid = GetFileInformationByHandle(h, &info) &&
+                (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+    int ok = valid && apply_admin_only_sddl_handle(h, 1, have_owner_access);
+    CloseHandle(h);
+    return ok;
 }
 
 static int init_service_paths(void) {
@@ -748,29 +840,20 @@ static int init_service_paths(void) {
     if (pdn == 0 || pdn >= MAX_PATH) {
         wcscpy(prog_data, L"C:\\ProgramData");
     }
-    if (swprintf(g_runtime_dir, MAX_PATH, L"%s\\ASTAT\\runtime", prog_data) < 0) return 0;
+    if (swprintf(g_program_data_dir, MAX_PATH, L"%s\\ASTAT", prog_data) < 0) return 0;
+    if (swprintf(g_runtime_dir, MAX_PATH, L"%s\\runtime", g_program_data_dir) < 0) return 0;
+    if (swprintf(g_data_dir, MAX_PATH, L"%s\\data", g_runtime_dir) < 0) return 0;
+    if (swprintf(g_data_rules_dir, MAX_PATH, L"%s\\rules", g_data_dir) < 0) return 0;
     return 1;
 }
 
 static int ensure_runtime_dir_secured(void) {
-    WCHAR parent[MAX_PATH];
-    wcscpy(parent, g_runtime_dir);
-    WCHAR *slash = wcsrchr(parent, L'\\');
-    if (!slash) return 0;
-    *slash = L'\0';
-
-    DWORD attrs = GetFileAttributesW(parent);
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
-        if (!CreateDirectoryW(parent, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return 0;
-    }
-    if (!is_non_reparse_dir(parent)) return 0;
-
-    attrs = GetFileAttributesW(g_runtime_dir);
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
-        if (!CreateDirectoryW(g_runtime_dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return 0;
-    }
-    if (!is_non_reparse_dir(g_runtime_dir)) return 0;
-    return apply_admin_only_sddl(g_runtime_dir, 1);
+    /* Harden parent C:\ProgramData\ASTAT first via handle-based SetSecurityInfo, then subdirs. */
+    if (!ensure_secured_dir_handle(g_program_data_dir)) return 0;
+    if (!ensure_secured_dir_handle(g_runtime_dir)) return 0;
+    if (!ensure_secured_dir_handle(g_data_dir)) return 0;
+    if (!ensure_secured_dir_handle(g_data_rules_dir)) return 0;
+    return 1;
 }
 
 static int write_protected_runtime_file(const WCHAR *filename, const char *data, size_t len, WCHAR *out_path, size_t out_cap) {
@@ -797,7 +880,15 @@ static int write_protected_runtime_file(const WCHAR *filename, const char *data,
     }
     sa.lpSecurityDescriptor = sd;
 
-    HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    HANDLE h = CreateFileW(
+        tmp,
+        GENERIC_WRITE | WRITE_DAC,
+        0,
+        &sa,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        NULL
+    );
     LocalFree(sd);
     if (h == INVALID_HANDLE_VALUE) return 0;
 
@@ -813,9 +904,15 @@ static int write_protected_runtime_file(const WCHAR *filename, const char *data,
         written_total += w;
     }
     if (ok && !FlushFileBuffers(h)) ok = 0;
+    if (ok && !apply_admin_only_sddl_handle(h, 0, 0)) ok = 0;
     CloseHandle(h);
 
     if (!ok) {
+        DeleteFileW(tmp);
+        return 0;
+    }
+    dst_attrs = GetFileAttributesW(dst);
+    if (dst_attrs != INVALID_FILE_ATTRIBUTES && (dst_attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
         DeleteFileW(tmp);
         return 0;
     }
@@ -823,10 +920,127 @@ static int write_protected_runtime_file(const WCHAR *filename, const char *data,
         DeleteFileW(tmp);
         return 0;
     }
-    (void)apply_admin_only_sddl(dst, 0);
     if (out_path && out_cap > 0) {
         if (wcslen(dst) >= out_cap) return 0;
         wcscpy(out_path, dst);
+    }
+    return 1;
+}
+
+static int sync_core_asset_to_dir(const WCHAR *src_base, const WCHAR *src_rel, const WCHAR *dst_dir, const WCHAR *dst_name) {
+    WCHAR src_cand[MAX_PATH], src_real[MAX_PATH * 2];
+    if (swprintf(src_cand, MAX_PATH, L"%s\\%s", src_base, src_rel) < 0 ||
+        !resolve_safe_real_path(src_cand, src_base, src_real, MAX_PATH * 2)) {
+        return 0;
+    }
+
+    WCHAR dst[MAX_PATH], tmp[MAX_PATH];
+    if (swprintf(dst, MAX_PATH, L"%s\\%s", dst_dir, dst_name) < 0 ||
+        swprintf(tmp, MAX_PATH, L"%s\\%s.%lu.%lu.tmp", dst_dir, dst_name,
+                 (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount()) < 0) {
+        return 0;
+    }
+
+    HANDLE hs = CreateFileW(
+        src_real,
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
+        NULL
+    );
+    if (hs == INVALID_HANDLE_VALUE) return 0;
+
+    BY_HANDLE_FILE_INFORMATION sinfo;
+    if (!GetFileInformationByHandle(hs, &sinfo) ||
+        (sinfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        CloseHandle(hs);
+        return 0;
+    }
+
+    /* Fast path: if destination already exists with matching size & write time, skip copy. */
+    HANDLE hd_chk = CreateFileW(
+        dst,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+        NULL
+    );
+    if (hd_chk != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION dinfo;
+        int match = GetFileInformationByHandle(hd_chk, &dinfo) &&
+                    (dinfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0 &&
+                    dinfo.nFileSizeHigh == sinfo.nFileSizeHigh &&
+                    dinfo.nFileSizeLow == sinfo.nFileSizeLow &&
+                    CompareFileTime(&dinfo.ftLastWriteTime, &sinfo.ftLastWriteTime) == 0;
+        CloseHandle(hd_chk);
+        if (match) {
+            CloseHandle(hs);
+            return 1;
+        }
+    }
+
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &sd, NULL)) {
+        CloseHandle(hs);
+        return 0;
+    }
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+
+    HANDLE hd = CreateFileW(
+        tmp,
+        GENERIC_WRITE | WRITE_DAC,
+        0,
+        &sa,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        NULL
+    );
+    LocalFree(sd);
+    if (hd == INVALID_HANDLE_VALUE) {
+        CloseHandle(hs);
+        return 0;
+    }
+
+    BYTE buf[65536];
+    int ok = 1;
+    for (;;) {
+        DWORD rd = 0;
+        if (!ReadFile(hs, buf, sizeof(buf), &rd, NULL)) { ok = 0; break; }
+        if (rd == 0) break;
+        DWORD off = 0;
+        while (off < rd) {
+            DWORD wr = 0;
+            if (!WriteFile(hd, buf + off, rd - off, &wr, NULL) || wr == 0) { ok = 0; break; }
+            off += wr;
+        }
+        if (!ok) break;
+    }
+    if (ok) (void)SetFileTime(hd, NULL, NULL, &sinfo.ftLastWriteTime);
+    if (ok && !FlushFileBuffers(hd)) ok = 0;
+    if (ok && !apply_admin_only_sddl_handle(hd, 0, 0)) ok = 0;
+    CloseHandle(hd);
+    CloseHandle(hs);
+
+    if (!ok) {
+        DeleteFileW(tmp);
+        return 0;
+    }
+    DWORD dattrs = GetFileAttributesW(dst);
+    if (dattrs != INVALID_FILE_ATTRIBUTES && (dattrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        DeleteFileW(tmp);
+        return 0;
+    }
+    if (!MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp);
+        return 0;
     }
     return 1;
 }
@@ -1076,22 +1290,106 @@ static DWORD ks_permit_loopback(HANDLE e, const GUID *layer, const WCHAR *n) {
     return ks_add_filter(e, layer, n, FWP_ACTION_PERMIT, WEIGHT_LOOPBACK, 1, &c);
 }
 
-static DWORD ks_permit_dhcp(HANDLE e, const GUID *layer, const WCHAR *n, UINT16 lp, UINT16 rp) {
-    FWPM_FILTER_CONDITION0 c[3];
+static DWORD ks_permit_dhcp_v4(HANDLE e) {
+    /* Restrict UDP 68->67 to broadcast & RFC1918/link-local so DHCP cannot exfiltrate to public IPs. */
+    static const struct { const WCHAR *name; UINT32 addr; UINT32 mask; } scopes[] = {
+        { L"ASTAT KS Permit DHCPv4 Bcast",    0xFFFFFFFFU, 0xFFFFFFFFU },
+        { L"ASTAT KS Permit DHCPv4 10/8",     0x0A000000U, 0xFF000000U },
+        { L"ASTAT KS Permit DHCPv4 172.16",   0xAC100000U, 0xFFF00000U },
+        { L"ASTAT KS Permit DHCPv4 192.168",  0xC0A80000U, 0xFFFF0000U },
+        { L"ASTAT KS Permit DHCPv4 169.254",  0xA9FE0000U, 0xFFFF0000U },
+    };
+    for (size_t i = 0; i < sizeof(scopes) / sizeof(scopes[0]); ++i) {
+        FWP_V4_ADDR_AND_MASK am = { scopes[i].addr, scopes[i].mask };
+        FWPM_FILTER_CONDITION0 c[4];
+        ZeroMemory(c, sizeof(c));
+        c[0].fieldKey = ASTAT_FWPM_CONDITION_IP_PROTOCOL;
+        c[0].matchType = FWP_MATCH_EQUAL;
+        c[0].conditionValue.type = FWP_UINT8;
+        c[0].conditionValue.uint8 = IPPROTO_UDP;
+        c[1].fieldKey = ASTAT_FWPM_CONDITION_IP_LOCAL_PORT;
+        c[1].matchType = FWP_MATCH_EQUAL;
+        c[1].conditionValue.type = FWP_UINT16;
+        c[1].conditionValue.uint16 = 68;
+        c[2].fieldKey = ASTAT_FWPM_CONDITION_IP_REMOTE_PORT;
+        c[2].matchType = FWP_MATCH_EQUAL;
+        c[2].conditionValue.type = FWP_UINT16;
+        c[2].conditionValue.uint16 = 67;
+        c[3].fieldKey = ASTAT_FWPM_CONDITION_IP_REMOTE_ADDRESS;
+        c[3].matchType = FWP_MATCH_EQUAL;
+        c[3].conditionValue.type = FWP_V4_ADDR_MASK;
+        c[3].conditionValue.v4AddrMask = &am;
+        DWORD st = ks_add_filter(e, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, scopes[i].name, FWP_ACTION_PERMIT, WEIGHT_DHCP, 4, c);
+        if (st != ERROR_SUCCESS) return st;
+    }
+    return ERROR_SUCCESS;
+}
+
+static DWORD ks_permit_dhcp_v6(HANDLE e) {
+    static const UINT8 ff02[16] = { 0xFF,0x02,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0 };
+    static const UINT8 fe80[16] = { 0xFE,0x80,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0 };
+    static const struct { const WCHAR *name; const UINT8 *addr; UINT8 pfx; } scopes[] = {
+        { L"ASTAT KS Permit DHCPv6 ff02::/16", ff02, 16 },
+        { L"ASTAT KS Permit DHCPv6 fe80::/10", fe80, 10 },
+    };
+    for (size_t i = 0; i < sizeof(scopes) / sizeof(scopes[0]); ++i) {
+        FWP_V6_ADDR_AND_MASK am;
+        memcpy(am.addr, scopes[i].addr, 16);
+        am.prefixLength = scopes[i].pfx;
+        FWPM_FILTER_CONDITION0 c[4];
+        ZeroMemory(c, sizeof(c));
+        c[0].fieldKey = ASTAT_FWPM_CONDITION_IP_PROTOCOL;
+        c[0].matchType = FWP_MATCH_EQUAL;
+        c[0].conditionValue.type = FWP_UINT8;
+        c[0].conditionValue.uint8 = IPPROTO_UDP;
+        c[1].fieldKey = ASTAT_FWPM_CONDITION_IP_LOCAL_PORT;
+        c[1].matchType = FWP_MATCH_EQUAL;
+        c[1].conditionValue.type = FWP_UINT16;
+        c[1].conditionValue.uint16 = 546;
+        c[2].fieldKey = ASTAT_FWPM_CONDITION_IP_REMOTE_PORT;
+        c[2].matchType = FWP_MATCH_EQUAL;
+        c[2].conditionValue.type = FWP_UINT16;
+        c[2].conditionValue.uint16 = 547;
+        c[3].fieldKey = ASTAT_FWPM_CONDITION_IP_REMOTE_ADDRESS;
+        c[3].matchType = FWP_MATCH_EQUAL;
+        c[3].conditionValue.type = FWP_V6_ADDR_MASK;
+        c[3].conditionValue.v6AddrMask = &am;
+        DWORD st = ks_add_filter(e, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, scopes[i].name, FWP_ACTION_PERMIT, WEIGHT_DHCP, 4, c);
+        if (st != ERROR_SUCCESS) return st;
+    }
+    return ERROR_SUCCESS;
+}
+
+static DWORD ks_permit_server_v4_for_app(HANDLE e, const WCHAR *n, UINT32 addr, FWP_BYTE_BLOB *app_id) {
+    FWP_V4_ADDR_AND_MASK am = { addr, 0xFFFFFFFFU };
+    FWPM_FILTER_CONDITION0 c[2];
     ZeroMemory(c, sizeof(c));
-    c[0].fieldKey = ASTAT_FWPM_CONDITION_IP_PROTOCOL;
+    c[0].fieldKey = ASTAT_FWPM_CONDITION_ALE_APP_ID;
     c[0].matchType = FWP_MATCH_EQUAL;
-    c[0].conditionValue.type = FWP_UINT8;
-    c[0].conditionValue.uint8 = IPPROTO_UDP;
-    c[1].fieldKey = ASTAT_FWPM_CONDITION_IP_LOCAL_PORT;
+    c[0].conditionValue.type = FWP_BYTE_BLOB_TYPE;
+    c[0].conditionValue.byteBlob = app_id;
+    c[1].fieldKey = ASTAT_FWPM_CONDITION_IP_REMOTE_ADDRESS;
     c[1].matchType = FWP_MATCH_EQUAL;
-    c[1].conditionValue.type = FWP_UINT16;
-    c[1].conditionValue.uint16 = lp;
-    c[2].fieldKey = ASTAT_FWPM_CONDITION_IP_REMOTE_PORT;
-    c[2].matchType = FWP_MATCH_EQUAL;
-    c[2].conditionValue.type = FWP_UINT16;
-    c[2].conditionValue.uint16 = rp;
-    return ks_add_filter(e, layer, n, FWP_ACTION_PERMIT, WEIGHT_DHCP, 3, c);
+    c[1].conditionValue.type = FWP_V4_ADDR_MASK;
+    c[1].conditionValue.v4AddrMask = &am;
+    return ks_add_filter(e, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, n, FWP_ACTION_PERMIT, WEIGHT_SERVER_IP, 2, c);
+}
+
+static DWORD ks_permit_server_v6_for_app(HANDLE e, const WCHAR *n, const UINT8 addr[16], FWP_BYTE_BLOB *app_id) {
+    FWP_V6_ADDR_AND_MASK am;
+    memcpy(am.addr, addr, 16);
+    am.prefixLength = 128;
+    FWPM_FILTER_CONDITION0 c[2];
+    ZeroMemory(c, sizeof(c));
+    c[0].fieldKey = ASTAT_FWPM_CONDITION_ALE_APP_ID;
+    c[0].matchType = FWP_MATCH_EQUAL;
+    c[0].conditionValue.type = FWP_BYTE_BLOB_TYPE;
+    c[0].conditionValue.byteBlob = app_id;
+    c[1].fieldKey = ASTAT_FWPM_CONDITION_IP_REMOTE_ADDRESS;
+    c[1].matchType = FWP_MATCH_EQUAL;
+    c[1].conditionValue.type = FWP_V6_ADDR_MASK;
+    c[1].conditionValue.v6AddrMask = &am;
+    return ks_add_filter(e, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, n, FWP_ACTION_PERMIT, WEIGHT_SERVER_IP, 2, c);
 }
 
 static DWORD ks_block_port(HANDLE e, const GUID *layer, const WCHAR *n, UINT8 proto, UINT16 rp, UINT64 w) {
@@ -1172,15 +1470,25 @@ static int ks_is_engaged(void) {
     return engaged;
 }
 
-static int ks_engage(const WCHAR *tun_alias, int allow_lan, const ks_ip_t *ips, size_t ip_count, int *out_tun_attached) {
+static void ks_copy_error_locked(char *err_out, size_t err_cap) {
+    if (!err_out || err_cap == 0) return;
+    size_t n = strlen(g_ks_last_error);
+    if (n >= err_cap) n = err_cap - 1;
+    memcpy(err_out, g_ks_last_error, n);
+    err_out[n] = '\0';
+}
+
+static int ks_engage(const WCHAR *tun_alias, int allow_lan, const ks_ip_t *ips, size_t ip_count, int *out_tun_attached, char *err_out, size_t err_cap) {
     EnterCriticalSection(&g_ks_lock);
     g_ks_last_error[0] = '\0';
+    if (err_out && err_cap > 0) err_out[0] = '\0';
     if (out_tun_attached) *out_tun_attached = 0;
 
     WCHAR citrus_cand[MAX_PATH], citrus_real[MAX_PATH * 2];
     if (swprintf(citrus_cand, MAX_PATH, L"%s\\citrus.exe", g_core_dir) < 0 ||
         !resolve_safe_real_path(citrus_cand, g_core_dir, citrus_real, MAX_PATH * 2)) {
         ks_set_error("core\\citrus.exe missing or reparse point");
+        ks_copy_error_locked(err_out, err_cap);
         LeaveCriticalSection(&g_ks_lock);
         return -1;
     }
@@ -1189,6 +1497,7 @@ static int ks_engage(const WCHAR *tun_alias, int allow_lan, const ks_ip_t *ips, 
     DWORD st = FwpmGetAppIdFromFileName0(citrus_real, &citrus_id);
     if (st != ERROR_SUCCESS || !citrus_id) {
         ks_set_error("FwpmGetAppIdFromFileName0(citrus.exe) failed (0x%08lX)", (unsigned long)st);
+        ks_copy_error_locked(err_out, err_cap);
         LeaveCriticalSection(&g_ks_lock);
         return -1;
     }
@@ -1210,6 +1519,7 @@ static int ks_engage(const WCHAR *tun_alias, int allow_lan, const ks_ip_t *ips, 
         if (vk_id) FwpmFreeMemory0((void **)&vk_id);
         FwpmFreeMemory0((void **)&citrus_id);
         ks_set_error("FwpmEngineOpen0 failed (0x%08lX)", (unsigned long)st);
+        ks_copy_error_locked(err_out, err_cap);
         LeaveCriticalSection(&g_ks_lock);
         return -1;
     }
@@ -1220,6 +1530,7 @@ static int ks_engage(const WCHAR *tun_alias, int allow_lan, const ks_ip_t *ips, 
         if (vk_id) FwpmFreeMemory0((void **)&vk_id);
         FwpmFreeMemory0((void **)&citrus_id);
         ks_set_error("FwpmTransactionBegin0 failed (0x%08lX)", (unsigned long)st);
+        ks_copy_error_locked(err_out, err_cap);
         LeaveCriticalSection(&g_ks_lock);
         return -1;
     }
@@ -1285,13 +1596,26 @@ static int ks_engage(const WCHAR *tun_alias, int allow_lan, const ks_ip_t *ips, 
         }
     }
 
-    if ((st = ks_permit_dhcp(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Permit DHCPv4", 68, 67)) != ERROR_SUCCESS ||
-        (st = ks_permit_dhcp(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Permit DHCPv6", 546, 547)) != ERROR_SUCCESS ||
-        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block DNS UDP V4", IPPROTO_UDP, 53, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
-        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block DNS TCP V4", IPPROTO_TCP, 53, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
-        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block DNS UDP V6", IPPROTO_UDP, 53, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
-        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block DNS TCP V6", IPPROTO_TCP, 53, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS) {
-        ks_set_error("Failed adding DHCP/DNS WFP rules (0x%08lX)", (unsigned long)st);
+    /* Tightened DHCP (broadcast/RFC1918/link-local only) + block non-tunnel DNS/DoT/mDNS/LLMNR/NetBIOS leaks. */
+    if ((st = ks_permit_dhcp_v4(engine)) != ERROR_SUCCESS ||
+        (st = ks_permit_dhcp_v6(engine)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block DNS UDP V4",     IPPROTO_UDP, 53,   WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block DNS TCP V4",     IPPROTO_TCP, 53,   WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block DNS UDP V6",     IPPROTO_UDP, 53,   WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block DNS TCP V6",     IPPROTO_TCP, 53,   WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block DoT TCP V4",     IPPROTO_TCP, 853,  WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block DoT UDP V4",     IPPROTO_UDP, 853,  WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block DoT TCP V6",     IPPROTO_TCP, 853,  WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block DoT UDP V6",     IPPROTO_UDP, 853,  WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block mDNS UDP V4",    IPPROTO_UDP, 5353, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block mDNS UDP V6",    IPPROTO_UDP, 5353, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block LLMNR UDP V4",   IPPROTO_UDP, 5355, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block LLMNR TCP V4",   IPPROTO_TCP, 5355, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block LLMNR UDP V6",   IPPROTO_UDP, 5355, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block LLMNR TCP V6",   IPPROTO_TCP, 5355, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block NBNS UDP V4",    IPPROTO_UDP, 137,  WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (st = ks_block_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block NBDGM UDP V4",   IPPROTO_UDP, 138,  WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS) {
+        ks_set_error("Failed adding DHCP/DNS/leak-block WFP rules (0x%08lX)", (unsigned long)st);
         rc = -1;
         goto rollback;
     }
@@ -1314,9 +1638,19 @@ static int ks_engage(const WCHAR *tun_alias, int allow_lan, const ks_ip_t *ips, 
         }
     }
 
+    /* Scope explicit server IP permit rules strictly to citrus.exe (+ optional vkturn-client.exe). */
     for (size_t i = 0; i < ip_count; ++i) {
-        if (ips[i].is_v6) st = ks_permit_v6(engine, L"ASTAT KS Permit Server V6", ips[i].v6, 128, WEIGHT_SERVER_IP);
-        else st = ks_permit_v4(engine, L"ASTAT KS Permit Server V4", ips[i].v4_host, 0xFFFFFFFFU, WEIGHT_SERVER_IP);
+        if (ips[i].is_v6) {
+            st = ks_permit_server_v6_for_app(engine, L"ASTAT KS Permit Server V6", ips[i].v6, citrus_id);
+            if (st == ERROR_SUCCESS && vk_id) {
+                st = ks_permit_server_v6_for_app(engine, L"ASTAT KS Permit Server VkTurn V6", ips[i].v6, vk_id);
+            }
+        } else {
+            st = ks_permit_server_v4_for_app(engine, L"ASTAT KS Permit Server V4", ips[i].v4_host, citrus_id);
+            if (st == ERROR_SUCCESS && vk_id) {
+                st = ks_permit_server_v4_for_app(engine, L"ASTAT KS Permit Server VkTurn V4", ips[i].v4_host, vk_id);
+            }
+        }
         if (st != ERROR_SUCCESS) {
             ks_set_error("Failed adding server IP WFP rule (0x%08lX)", (unsigned long)st);
             rc = -1;
@@ -1345,17 +1679,20 @@ cleanup:
     FwpmEngineClose0(engine);
     if (vk_id) FwpmFreeMemory0((void **)&vk_id);
     FwpmFreeMemory0((void **)&citrus_id);
+    if (rc != 0) ks_copy_error_locked(err_out, err_cap);
     LeaveCriticalSection(&g_ks_lock);
     return rc;
 }
 
-static int ks_disengage(void) {
+static int ks_disengage(char *err_out, size_t err_cap) {
     EnterCriticalSection(&g_ks_lock);
     g_ks_last_error[0] = '\0';
+    if (err_out && err_cap > 0) err_out[0] = '\0';
     HANDLE engine = NULL;
     DWORD st = FwpmEngineOpen0(NULL, RPC_C_AUTHN_DEFAULT, NULL, NULL, &engine);
     if (st != ERROR_SUCCESS || !engine) {
         ks_set_error("FwpmEngineOpen0 failed (0x%08lX)", (unsigned long)st);
+        ks_copy_error_locked(err_out, err_cap);
         LeaveCriticalSection(&g_ks_lock);
         return -1;
     }
@@ -1363,6 +1700,7 @@ static int ks_disengage(void) {
     if (st != ERROR_SUCCESS) {
         FwpmEngineClose0(engine);
         ks_set_error("FwpmTransactionBegin0 failed (0x%08lX)", (unsigned long)st);
+        ks_copy_error_locked(err_out, err_cap);
         LeaveCriticalSection(&g_ks_lock);
         return -1;
     }
@@ -1392,6 +1730,7 @@ rollback:
     (void)FwpmTransactionAbort0(engine);
 cleanup:
     FwpmEngineClose0(engine);
+    if (rc != 0) ks_copy_error_locked(err_out, err_cap);
     LeaveCriticalSection(&g_ks_lock);
     return rc;
 }
@@ -1528,17 +1867,24 @@ static void wb_append_arg_quoted(wbuf_t *wb, const WCHAR *arg) {
     wb_push(wb, L'"');
 }
 
-/* Spawn child process strictly inside g_job (CREATE_SUSPENDED -> AssignProcessToJobObject -> ResumeThread). */
+/* Spawn child process strictly inside g_job (CREATE_SUSPENDED -> AssignProcessToJobObject -> ResumeThread).
+ * When stdio handles are passed, caller MUST hold g_spawn_lock and pass non-inheritable handles;
+ * only those exact handles are temporarily marked inheritable and whitelisted via PROC_THREAD_ATTRIBUTE_HANDLE_LIST. */
 static HANDLE spawn_in_job(const WCHAR *exe_path, WCHAR *cmd_line, const WCHAR *work_dir,
                            HANDLE stdin_h, HANDLE stdout_h, HANDLE stderr_h, DWORD *out_pid) {
-    SECURITY_ATTRIBUTES nul_sa = { sizeof(nul_sa), NULL, TRUE };
     HANDLE nul_r = INVALID_HANDLE_VALUE, nul_w = INVALID_HANDLE_VALUE;
     int inherit = (stdin_h != NULL || stdout_h != NULL || stderr_h != NULL);
 
-    STARTUPINFOW si;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
+    STARTUPINFOEXW siex;
+    ZeroMemory(&siex, sizeof(siex));
+    siex.StartupInfo.cb = inherit ? sizeof(STARTUPINFOEXW) : sizeof(STARTUPINFOW);
+
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = NULL;
+    HANDLE hlist[3];
+    DWORD hcount = 0;
+
     if (inherit) {
+        SECURITY_ATTRIBUTES nul_sa = { sizeof(nul_sa), NULL, FALSE };
         if (!stdin_h) {
             nul_r = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &nul_sa, OPEN_EXISTING, 0, NULL);
             stdin_h = (nul_r != INVALID_HANDLE_VALUE) ? nul_r : NULL;
@@ -1548,27 +1894,74 @@ static HANDLE spawn_in_job(const WCHAR *exe_path, WCHAR *cmd_line, const WCHAR *
             if (!stdout_h && nul_w != INVALID_HANDLE_VALUE) stdout_h = nul_w;
             if (!stderr_h && nul_w != INVALID_HANDLE_VALUE) stderr_h = nul_w;
         }
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = stdin_h;
-        si.hStdOutput = stdout_h;
-        si.hStdError = stderr_h;
+
+        HANDLE cands[3] = { stdin_h, stdout_h, stderr_h };
+        for (int i = 0; i < 3; ++i) {
+            if (!cands[i]) continue;
+            int dup = 0;
+            for (DWORD j = 0; j < hcount; ++j) {
+                if (hlist[j] == cands[i]) { dup = 1; break; }
+            }
+            if (!dup) hlist[hcount++] = cands[i];
+        }
+        for (DWORD i = 0; i < hcount; ++i) {
+            (void)SetHandleInformation(hlist[i], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        }
+
+        SIZE_T list_size = 0;
+        InitializeProcThreadAttributeList(NULL, 1, 0, &list_size);
+        if (list_size > 0) {
+            attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, list_size);
+            if (!attr_list ||
+                !InitializeProcThreadAttributeList(attr_list, 1, 0, &list_size) ||
+                !UpdateProcThreadAttribute(
+                    attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    hlist, hcount * sizeof(HANDLE), NULL, NULL)) {
+                if (attr_list) {
+                    DeleteProcThreadAttributeList(attr_list);
+                    HeapFree(GetProcessHeap(), 0, attr_list);
+                    attr_list = NULL;
+                }
+                for (DWORD i = 0; i < hcount; ++i) {
+                    (void)SetHandleInformation(hlist[i], HANDLE_FLAG_INHERIT, 0);
+                }
+                if (nul_r != INVALID_HANDLE_VALUE) CloseHandle(nul_r);
+                if (nul_w != INVALID_HANDLE_VALUE) CloseHandle(nul_w);
+                return NULL;
+            }
+        }
+        siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        siex.StartupInfo.hStdInput = stdin_h;
+        siex.StartupInfo.hStdOutput = stdout_h;
+        siex.StartupInfo.hStdError = stderr_h;
+        siex.lpAttributeList = attr_list;
     }
 
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
+    DWORD flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | (attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0);
     BOOL ok = CreateProcessW(
         exe_path,
         cmd_line,
         NULL,
         NULL,
         inherit ? TRUE : FALSE,
-        CREATE_SUSPENDED | CREATE_NO_WINDOW,
+        flags,
         NULL,
         work_dir,
-        &si,
+        &siex.StartupInfo,
         &pi
     );
 
+    if (inherit) {
+        for (DWORD i = 0; i < hcount; ++i) {
+            (void)SetHandleInformation(hlist[i], HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+    if (attr_list) {
+        DeleteProcThreadAttributeList(attr_list);
+        HeapFree(GetProcessHeap(), 0, attr_list);
+    }
     if (nul_r != INVALID_HANDLE_VALUE) CloseHandle(nul_r);
     if (nul_w != INVALID_HANDLE_VALUE) CloseHandle(nul_w);
 
@@ -1627,14 +2020,48 @@ static int contains_ci(const char *hay, const char *needle) {
     return 0;
 }
 
+static int has_lua_ident_ci(const char *hay, const char *ident) {
+    size_t il = strlen(ident);
+    for (const char *p = hay; *p; ++p) {
+        if (_strnicmp(p, ident, il) != 0) continue;
+        if (p > hay && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) continue;
+        unsigned char next = (unsigned char)p[il];
+        if (isalnum(next) || next == '_') continue;
+        return 1;
+    }
+    return 0;
+}
+
+static int has_lua_call_ci(const char *hay, const char *kw) {
+    size_t kl = strlen(kw);
+    for (const char *p = hay; *p; ++p) {
+        if (_strnicmp(p, kw, kl) != 0) continue;
+        /* Word boundary before keyword */
+        if (p > hay && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) continue;
+        const char *q = p + kl;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q == '(' || *q == '"' || *q == '\'' || *q == '[') return 1;
+    }
+    return 0;
+}
+
 static int is_forbidden_lua_desync(const char *val) {
-    static const char *const bad[] = {
-        "cond_code", "load(", "loadstring", "os.execute", "io.popen", "dofile", "loadfile", "require(",
+    static const char *const bad_sub[] = {
+        "cond_code", "loadstring", "os.execute", "os.remove", "os.rename",
+        "io.popen", "io.open", "dofile", "loadfile",
         NULL
     };
-    for (int i = 0; bad[i] != NULL; ++i) {
-        if (contains_ci(val, bad[i])) return 1;
+    static const char *const bad_ident[] = {
+        "_g", "package", "debug", "rawget", "rawset", "getfenv", "setfenv",
+        NULL
+    };
+    for (int i = 0; bad_sub[i] != NULL; ++i) {
+        if (contains_ci(val, bad_sub[i])) return 1;
     }
+    for (int i = 0; bad_ident[i] != NULL; ++i) {
+        if (has_lua_ident_ci(val, bad_ident[i])) return 1;
+    }
+    if (has_lua_call_ci(val, "load") || has_lua_call_ci(val, "require")) return 1;
     return 0;
 }
 
@@ -1832,8 +2259,12 @@ static int parse_zapret_bat_args(const WCHAR *bat_real, const WCHAR *zapret_real
             if (cur.len > MAX_WINWS_ARG_LEN) { parse_ok = 0; break; }
         }
     }
-    if (parse_ok && cur.len > 0 && ntok < MAX_WINWS_ARGS) {
-        tokens[ntok++] = _strdup(cur.data);
+    if (parse_ok && cur.len > 0) {
+        if (ntok >= MAX_WINWS_ARGS) {
+            parse_ok = 0;
+        } else {
+            tokens[ntok++] = _strdup(cur.data);
+        }
     }
     sb_free(&cur);
     sb_free(&exp);
@@ -1928,27 +2359,406 @@ static int parse_zapret_bat_args(const WCHAR *bat_real, const WCHAR *zapret_real
     return 1;
 }
 
-/* Extract external-controller port if present in citrus config JSON */
-static int extract_controller_port_from_cfg(const char *cfg_json, size_t cfg_len) {
-    jval_t *cfg = json_parse(cfg_json, cfg_len);
-    if (!cfg) return 0;
-    int port = 0;
-    jval_t *ec = json_get(cfg, "external-controller");
-    if (ec && ec->type == J_STR && ec->sval) {
-        const char *colon = strrchr(ec->sval, ':');
-        if (colon && colon[1]) {
-            int p = atoi(colon + 1);
-            if (p >= 1 && p <= 65535) port = p;
+/* ========================================================================= */
+/* Citrus config strict allowlist sanitizer & JSON serializer                */
+/* ========================================================================= */
+static void sb_append_jval(strbuf_t *sb, const jval_t *v) {
+    if (!v) { sb_append_str(sb, "null"); return; }
+    switch (v->type) {
+        case J_NULL: sb_append_str(sb, "null"); break;
+        case J_BOOL: sb_append_str(sb, v->bval ? "true" : "false"); break;
+        case J_NUM:
+            if (v->is_int) sb_append_fmt(sb, "%lld", (long long)v->ival);
+            else if (isfinite(v->dval)) sb_append_fmt(sb, "%.17g", v->dval);
+            else sb_append_str(sb, "0");
+            break;
+        case J_STR:
+            sb_append_json_str(sb, v->sval ? v->sval : "");
+            break;
+        case J_ARR:
+            sb_append_char(sb, '[');
+            for (size_t i = 0; i < v->len; ++i) {
+                if (i > 0) sb_append_char(sb, ',');
+                sb_append_jval(sb, v->items[i]);
+            }
+            sb_append_char(sb, ']');
+            break;
+        case J_OBJ:
+            sb_append_char(sb, '{');
+            for (size_t i = 0; i < v->len; ++i) {
+                if (i > 0) sb_append_char(sb, ',');
+                sb_append_json_str(sb, v->keys[i]);
+                sb_append_char(sb, ':');
+                sb_append_jval(sb, v->items[i]);
+            }
+            sb_append_char(sb, '}');
+            break;
+    }
+}
+
+static int has_ctrl_chars(const char *s, size_t len, int reject_ws) {
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7F) return 1;
+        if (reject_ws && isspace(c)) return 1;
+    }
+    return 0;
+}
+
+static int is_safe_rule_basename(const char *name) {
+    if (!name || !name[0]) return 0;
+    size_t n = strlen(name);
+    if (n < 5 || n > 128) return 0;
+    if (strstr(name, "..") != NULL) return 0;
+    if (name[n - 1] == '.' || name[n - 1] == ' ') return 0;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)name[i];
+        if (!(isalnum(c) || c == '.' || c == '_' || c == '-')) return 0;
+    }
+    const char *ext = strrchr(name, '.');
+    if (!ext) return 0;
+    return (_stricmp(ext, ".mrs") == 0 || _stricmp(ext, ".yaml") == 0 || _stricmp(ext, ".txt") == 0);
+}
+
+static int parse_safe_rule_provider_path(const char *raw_path, char *out_name, size_t out_cap) {
+    if (!raw_path || !raw_path[0] || strstr(raw_path, "..") != NULL) return 0;
+    if (strchr(raw_path, ':') != NULL) return 0;
+    const char *p = raw_path;
+    if (p[0] == '.' && (p[1] == '/' || p[1] == '\\')) p += 2;
+    if (_strnicmp(p, "rules/", 6) != 0 && _strnicmp(p, "rules\\", 6) != 0) return 0;
+    p += 6;
+    if (!is_safe_rule_basename(p)) return 0;
+    if (strlen(p) >= out_cap) return 0;
+    strcpy(out_name, p);
+    return 1;
+}
+
+static int is_allowed_citrus_top_key(const char *k) {
+    static const char *const allowed[] = {
+        "mixed-port", "allow-lan", "bind-address", "authentication", "skip-auth-prefixes",
+        "mode", "log-level", "ipv6", "unified-delay", "tcp-concurrent", "keep-alive-interval",
+        "geodata-mode", "geodata-loader", "find-process-mode", "profile", "sniffer",
+        "dns", "tun", "proxies", "proxy-groups", "rules",
+        NULL
+    };
+    for (int i = 0; allowed[i] != NULL; ++i) {
+        if (_stricmp(k, allowed[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int is_forbidden_citrus_top_key(const char *k) {
+    static const char *const forbidden[] = {
+        "external-ui", "external-ui-url", "external-ui-name", "external-ui-cors",
+        "geox-url", "geo-update-interval", "proxy-providers",
+        "external-controller-unix", "external-controller-pipe", "external-controller-tls",
+        NULL
+    };
+    for (int i = 0; forbidden[i] != NULL; ++i) {
+        if (_stricmp(k, forbidden[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+#define MAX_RULE_FILES 32
+
+static int sanitize_and_serialize_citrus_config(
+    const char *raw_json,
+    size_t raw_len,
+    int requested_ctrl_port,
+    int *out_ctrl_port,
+    strbuf_t *out_json,
+    char out_rule_files[MAX_RULE_FILES][129],
+    size_t *out_nrule_files,
+    int *out_needs_geodata,
+    char *err_buf,
+    size_t err_cap
+) {
+    *out_ctrl_port = 0;
+    *out_nrule_files = 0;
+    *out_needs_geodata = 0;
+    sb_init(out_json, raw_len + 256);
+
+    jval_t *cfg = json_parse(raw_json, raw_len);
+    if (!cfg || cfg->type != J_OBJ) {
+        jval_free(cfg);
+        sb_free(out_json);
+        snprintf(err_buf, err_cap, "config is not a valid JSON object");
+        return 0;
+    }
+
+    /* 1. Reject explicitly dangerous keys & geo-auto-update: true */
+    for (size_t i = 0; i < cfg->len; ++i) {
+        if (is_forbidden_citrus_top_key(cfg->keys[i])) {
+            snprintf(err_buf, err_cap, "forbidden config key: %s", cfg->keys[i]);
+            jval_free(cfg);
+            sb_free(out_json);
+            return 0;
+        }
+        if (_stricmp(cfg->keys[i], "geo-auto-update") == 0 &&
+            cfg->items[i]->type == J_BOOL && cfg->items[i]->bval) {
+            snprintf(err_buf, err_cap, "geo-auto-update must be false");
+            jval_free(cfg);
+            sb_free(out_json);
+            return 0;
         }
     }
+
+    /* 2. Validate & force external-controller to 127.0.0.1:<port> with non-empty secret */
+    int ctrl_port = (requested_ctrl_port >= 1 && requested_ctrl_port <= 65535) ? requested_ctrl_port : 0;
+    if (ctrl_port == 0) {
+        jval_t *ec = json_get(cfg, "external-controller");
+        if (ec && ec->type == J_STR && ec->sval) {
+            const char *colon = strrchr(ec->sval, ':');
+            if (colon && colon[1]) {
+                int all_digits = 1;
+                for (const char *p = colon + 1; *p; ++p) {
+                    if (!isdigit((unsigned char)*p)) { all_digits = 0; break; }
+                }
+                if (all_digits) {
+                    int p = atoi(colon + 1);
+                    if (p >= 1 && p <= 65535) ctrl_port = p;
+                }
+            }
+        }
+    }
+    if (ctrl_port < 1 || ctrl_port > 65535) {
+        snprintf(err_buf, err_cap, "missing or invalid external-controller port");
+        jval_free(cfg);
+        sb_free(out_json);
+        return 0;
+    }
+
+    jval_t *sec = json_get(cfg, "secret");
+    if (!sec || sec->type != J_STR || !sec->sval || sec->slen == 0 || sec->slen > 256 ||
+        has_ctrl_chars(sec->sval, sec->slen, 0)) {
+        snprintf(err_buf, err_cap, "config requires a non-empty controller secret");
+        jval_free(cfg);
+        sb_free(out_json);
+        return 0;
+    }
+
+    /* 3. Enforce allow-lan requires non-empty authentication */
+    jval_t *alan = json_get(cfg, "allow-lan");
+    int allow_lan = (alan && alan->type == J_BOOL && alan->bval) ? 1 : 0;
+    if (allow_lan) {
+        jval_t *auth = json_get(cfg, "authentication");
+        int auth_ok = 0;
+        if (auth && auth->type == J_ARR && auth->len > 0) {
+            auth_ok = 1;
+            for (size_t i = 0; i < auth->len; ++i) {
+                jval_t *el = auth->items[i];
+                if (!el || el->type != J_STR || !el->sval || has_ctrl_chars(el->sval, el->slen, 0)) {
+                    auth_ok = 0; break;
+                }
+                const char *col = strchr(el->sval, ':');
+                if (!col || col == el->sval || col[1] == '\0') {
+                    auth_ok = 0; break;
+                }
+            }
+        }
+        if (!auth_ok) {
+            snprintf(err_buf, err_cap, "allow-lan requires valid authentication credentials");
+            jval_free(cfg);
+            sb_free(out_json);
+            return 0;
+        }
+    }
+
+    /* 4. Check geodata-mode and rules for GEOSITE/GEOIP usage */
+    jval_t *gdm = json_get(cfg, "geodata-mode");
+    if (gdm && gdm->type == J_BOOL && gdm->bval) *out_needs_geodata = 1;
+    jval_t *rules = json_get(cfg, "rules");
+    if (rules && rules->type == J_ARR) {
+        for (size_t i = 0; i < rules->len; ++i) {
+            jval_t *r = rules->items[i];
+            if (r && r->type == J_STR && r->sval) {
+                if (_strnicmp(r->sval, "GEOSITE,", 8) == 0 || _strnicmp(r->sval, "GEOIP,", 6) == 0) {
+                    *out_needs_geodata = 1;
+                }
+            }
+        }
+    }
+
+    /* 5. Re-serialize strictly allowlisted top-level keys */
+    sb_append_char(out_json, '{');
+    sb_append_fmt(out_json, "\"external-controller\":\"127.0.0.1:%d\"", ctrl_port);
+    sb_append_str(out_json, ",\"secret\":");
+    sb_append_json_str(out_json, sec->sval);
+    sb_append_str(out_json, ",\"geo-auto-update\":false");
+    if (!allow_lan) {
+        sb_append_str(out_json, ",\"bind-address\":\"127.0.0.1\"");
+    }
+
+    for (size_t i = 0; i < cfg->len; ++i) {
+        const char *k = cfg->keys[i];
+        const jval_t *v = cfg->items[i];
+        if (!is_allowed_citrus_top_key(k)) continue;
+        if (!allow_lan && _stricmp(k, "bind-address") == 0) continue;
+        if (_stricmp(k, "bind-address") == 0 && allow_lan) {
+            if (v->type != J_STR || !v->sval ||
+                (strcmp(v->sval, "*") != 0 && strcmp(v->sval, "127.0.0.1") != 0)) {
+                snprintf(err_buf, err_cap, "invalid bind-address");
+                jval_free(cfg);
+                sb_free(out_json);
+                return 0;
+            }
+        }
+        sb_append_char(out_json, ',');
+        sb_append_json_str(out_json, k);
+        sb_append_char(out_json, ':');
+        sb_append_jval(out_json, v);
+    }
+
+    /* 6. Strictly validate & re-emit rule-providers (type: file, ./rules/<safe_name> only) */
+    jval_t *rp = json_get(cfg, "rule-providers");
+    if (rp) {
+        if (rp->type != J_OBJ || rp->len > MAX_RULE_FILES) {
+            snprintf(err_buf, err_cap, "invalid rule-providers");
+            jval_free(cfg);
+            sb_free(out_json);
+            return 0;
+        }
+        if (rp->len > 0) {
+            sb_append_str(out_json, ",\"rule-providers\":{");
+            for (size_t i = 0; i < rp->len; ++i) {
+                const char *pname = rp->keys[i];
+                const jval_t *pv = rp->items[i];
+                if (!pv || pv->type != J_OBJ || json_get(pv, "url") != NULL) {
+                    snprintf(err_buf, err_cap, "rule-provider must be local file without url");
+                    jval_free(cfg);
+                    sb_free(out_json);
+                    return 0;
+                }
+                jval_t *pt = json_get(pv, "type");
+                jval_t *pb = json_get(pv, "behavior");
+                jval_t *pf = json_get(pv, "format");
+                jval_t *pp = json_get(pv, "path");
+                if (!pt || pt->type != J_STR || _stricmp(pt->sval, "file") != 0) {
+                    snprintf(err_buf, err_cap, "rule-provider type must be 'file'");
+                    jval_free(cfg);
+                    sb_free(out_json);
+                    return 0;
+                }
+                if (!pb || pb->type != J_STR ||
+                    (_stricmp(pb->sval, "domain") != 0 &&
+                     _stricmp(pb->sval, "ipcidr") != 0 &&
+                     _stricmp(pb->sval, "classical") != 0)) {
+                    snprintf(err_buf, err_cap, "invalid rule-provider behavior");
+                    jval_free(cfg);
+                    sb_free(out_json);
+                    return 0;
+                }
+                if (!pf || pf->type != J_STR ||
+                    (_stricmp(pf->sval, "mrs") != 0 &&
+                     _stricmp(pf->sval, "yaml") != 0 &&
+                     _stricmp(pf->sval, "text") != 0)) {
+                    snprintf(err_buf, err_cap, "invalid rule-provider format");
+                    jval_free(cfg);
+                    sb_free(out_json);
+                    return 0;
+                }
+                char safe_name[129];
+                if (!pp || pp->type != J_STR ||
+                    !parse_safe_rule_provider_path(pp->sval, safe_name, sizeof(safe_name))) {
+                    snprintf(err_buf, err_cap, "rule-provider path must be ./rules/<name>");
+                    jval_free(cfg);
+                    sb_free(out_json);
+                    return 0;
+                }
+
+                int dup = 0;
+                for (size_t j = 0; j < *out_nrule_files; ++j) {
+                    if (_stricmp(out_rule_files[j], safe_name) == 0) { dup = 1; break; }
+                }
+                if (!dup && *out_nrule_files < MAX_RULE_FILES) {
+                    strcpy(out_rule_files[(*out_nrule_files)++], safe_name);
+                }
+
+                if (i > 0) sb_append_char(out_json, ',');
+                sb_append_json_str(out_json, pname);
+                sb_append_str(out_json, ":{\"type\":\"file\",\"behavior\":");
+                sb_append_json_str(out_json, pb->sval);
+                sb_append_str(out_json, ",\"format\":");
+                sb_append_json_str(out_json, pf->sval);
+                char norm_rel[160];
+                snprintf(norm_rel, sizeof(norm_rel), "./rules/%s", safe_name);
+                sb_append_str(out_json, ",\"path\":");
+                sb_append_json_str(out_json, norm_rel);
+                sb_append_char(out_json, '}');
+            }
+            sb_append_char(out_json, '}');
+        }
+    }
+
+    sb_append_char(out_json, '}');
     jval_free(cfg);
-    return port;
+    if (out_json->oom) {
+        sb_free(out_json);
+        snprintf(err_buf, err_cap, "out of memory");
+        return 0;
+    }
+    *out_ctrl_port = ctrl_port;
+    return 1;
+}
+
+static int sync_citrus_data_assets(char rule_files[MAX_RULE_FILES][129], size_t nrule_files, int needs_geodata) {
+    if (!ensure_runtime_dir_secured()) return 0;
+    WCHAR core_rules_dir[MAX_PATH];
+    if (swprintf(core_rules_dir, MAX_PATH, L"%s\\rules", g_core_dir) < 0) return 0;
+
+    for (size_t i = 0; i < nrule_files; ++i) {
+        WCHAR *wname = utf8_to_wide(rule_files[i]);
+        if (!wname) return 0;
+        int ok = sync_core_asset_to_dir(core_rules_dir, wname, g_data_rules_dir, wname);
+        free(wname);
+        if (!ok) return 0;
+    }
+    if (needs_geodata) {
+        WCHAR ip_cand[MAX_PATH], site_cand[MAX_PATH];
+        if (swprintf(ip_cand, MAX_PATH, L"%s\\GeoIP.dat", g_core_dir) >= 0 &&
+            is_regular_non_reparse_file(ip_cand)) {
+            if (!sync_core_asset_to_dir(g_core_dir, L"GeoIP.dat", g_data_dir, L"GeoIP.dat")) return 0;
+        }
+        if (swprintf(site_cand, MAX_PATH, L"%s\\GeoSite.dat", g_core_dir) >= 0 &&
+            is_regular_non_reparse_file(site_cand)) {
+            if (!sync_core_asset_to_dir(g_core_dir, L"GeoSite.dat", g_data_dir, L"GeoSite.dat")) return 0;
+        }
+    }
+    return 1;
+}
+
+static int is_pipe_client_connected(HANDLE pipe) {
+    if (!pipe || pipe == INVALID_HANDLE_VALUE) return 1;
+    DWORD avail = 0;
+    if (!PeekNamedPipe(pipe, NULL, 0, NULL, &avail, NULL)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED ||
+            err == ERROR_NO_DATA || err == ERROR_INVALID_HANDLE) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* ========================================================================= */
 /* Optional vkturn-client.exe sidecar starter                                */
 /* ========================================================================= */
-static int start_vkturn_sidecar(const jval_t *vk, LONG my_gen, HANDLE *out_proc, DWORD *out_pid) {
+static int is_valid_vkturn_url(const char *s, size_t len, int allow_local_http) {
+    if (!s || len == 0) return 1; /* optional */
+    if (len > 2048 || has_ctrl_chars(s, len, 1)) return 0;
+    if (_strnicmp(s, "https://", 8) == 0 && len > 8) return 1;
+    if (allow_local_http) {
+        if (_strnicmp(s, "http://127.0.0.1:", 17) == 0 ||
+            _strnicmp(s, "http://localhost:", 17) == 0 ||
+            _strnicmp(s, "http://[::1]:", 13) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int start_vkturn_sidecar(const jval_t *vk, LONG my_gen, HANDLE client_pipe, HANDLE *out_proc, DWORD *out_pid) {
     *out_proc = NULL;
     *out_pid = 0;
     if (!vk || vk->type != J_OBJ) return -1;
@@ -1971,10 +2781,14 @@ static int start_vkturn_sidecar(const jval_t *vk, LONG my_gen, HANDLE *out_proc,
     for (const char *p = lp_str; *p; ++p) if (!isdigit((unsigned char)*p)) return -1;
     int lport = atoi(lp_str);
     if (lport < 1 || lport > 65535) return -1;
-    if (!peer->sval[0] || strlen(peer->sval) > 256) return -1;
-    for (const unsigned char *p = (const unsigned char *)peer->sval; *p; ++p) {
-        if (*p <= 0x20 || *p == 0x7F) return -1;
-    }
+    if (!peer->sval[0] || strlen(peer->sval) > 256 || has_ctrl_chars(peer->sval, strlen(peer->sval), 1)) return -1;
+
+    const char *link_s = (link && link->type == J_STR && link->sval) ? link->sval : "";
+    const char *burl_s = (burl && burl->type == J_STR && burl->sval) ? burl->sval : "";
+    const char *bkey_s = (bkey && bkey->type == J_STR && bkey->sval) ? bkey->sval : "";
+    if (!is_valid_vkturn_url(link_s, strlen(link_s), 0)) return -1;
+    if (!is_valid_vkturn_url(burl_s, strlen(burl_s), 1)) return -1;
+    if (strlen(bkey_s) > 512 || has_ctrl_chars(bkey_s, strlen(bkey_s), 1)) return -1;
 
     WCHAR vk_cand[MAX_PATH], vk_real[MAX_PATH * 2];
     if (swprintf(vk_cand, MAX_PATH, L"%s\\vkturn-client.exe", g_core_dir) < 0 ||
@@ -1992,17 +2806,18 @@ static int start_vkturn_sidecar(const jval_t *vk, LONG my_gen, HANDLE *out_proc,
     strbuf_t payload;
     sb_init(&payload, 512);
     sb_append_str(&payload, "{\"source\":"); sb_append_json_str(&payload, src->sval);
-    sb_append_str(&payload, ",\"vkLink\":"); sb_append_json_str(&payload, (link && link->type == J_STR) ? link->sval : "");
-    sb_append_str(&payload, ",\"brokerUrl\":"); sb_append_json_str(&payload, (burl && burl->type == J_STR) ? burl->sval : "");
-    sb_append_str(&payload, ",\"brokerKey\":"); sb_append_json_str(&payload, (bkey && bkey->type == J_STR) ? bkey->sval : "");
+    sb_append_str(&payload, ",\"vkLink\":"); sb_append_json_str(&payload, link_s);
+    sb_append_str(&payload, ",\"brokerUrl\":"); sb_append_json_str(&payload, burl_s);
+    sb_append_str(&payload, ",\"brokerKey\":"); sb_append_json_str(&payload, bkey_s);
     sb_append_str(&payload, ",\"peer\":"); sb_append_json_str(&payload, peer->sval);
     sb_append_str(&payload, ",\"listen\":"); sb_append_json_str(&payload, listen->sval);
     sb_append_fmt(&payload, ",\"streams\":%d,\"udp\":%s,\"watchdogSec\":%d}\n", n_streams, b_udp ? "true" : "false", n_wd);
-    if (payload.oom) { sb_free(&payload); return -3; }
+    if (payload.oom || payload.len > 8192) { sb_free(&payload); return -3; }
 
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    /* Create non-inheritable pipes and spawn under g_spawn_lock with PROC_THREAD_ATTRIBUTE_HANDLE_LIST. */
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, FALSE };
     HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
-    if (!CreatePipe(&in_r, &in_w, &sa, 0) || !CreatePipe(&out_r, &out_w, &sa, 0)) {
+    if (!CreatePipe(&in_r, &in_w, &sa, 16384) || !CreatePipe(&out_r, &out_w, &sa, 16384)) {
         if (in_r) CloseHandle(in_r);
         if (in_w) CloseHandle(in_w);
         if (out_r) CloseHandle(out_r);
@@ -2010,8 +2825,6 @@ static int start_vkturn_sidecar(const jval_t *vk, LONG my_gen, HANDLE *out_proc,
         sb_free(&payload);
         return -3;
     }
-    SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
 
     wbuf_t cmd;
     wb_init(&cmd, 512);
@@ -2020,7 +2833,9 @@ static int start_vkturn_sidecar(const jval_t *vk, LONG my_gen, HANDLE *out_proc,
     wb_append_arg_quoted(&cmd, L"-status-json");
 
     DWORD pid = 0;
+    EnterCriticalSection(&g_spawn_lock);
     HANDLE proc = spawn_in_job(vk_real, cmd.data, g_core_dir, in_r, out_w, NULL, &pid);
+    LeaveCriticalSection(&g_spawn_lock);
     wb_free(&cmd);
     CloseHandle(in_r);
     CloseHandle(out_w);
@@ -2032,10 +2847,25 @@ static int start_vkturn_sidecar(const jval_t *vk, LONG my_gen, HANDLE *out_proc,
         return -3;
     }
 
-    DWORD written = 0;
-    WriteFile(in_w, payload.data, (DWORD)payload.len, &written, NULL);
+    size_t sent = 0;
+    int write_ok = 1;
+    while (sent < payload.len) {
+        DWORD chunk = (DWORD)(payload.len - sent);
+        DWORD written = 0;
+        if (!WriteFile(in_w, payload.data + sent, chunk, &written, NULL) || written == 0) {
+            write_ok = 0;
+            break;
+        }
+        sent += written;
+    }
     CloseHandle(in_w);
     sb_free(&payload);
+
+    if (!write_ok) {
+        CloseHandle(out_r);
+        terminate_and_close_proc(&proc, &pid, 1000);
+        return -3;
+    }
 
     /* Wait up to 30s for activeStreams > 0 in stdout JSON lines */
     int ready = 0;
@@ -2045,6 +2875,7 @@ static int start_vkturn_sidecar(const jval_t *vk, LONG my_gen, HANDLE *out_proc,
     while (GetTickCount() - start_tick < 30000U) {
         if (g_stop_event && WaitForSingleObject(g_stop_event, 0) == WAIT_OBJECT_0) break;
         if (InterlockedCompareExchange(&g_vpn_gen, 0, 0) != my_gen) break;
+        if (!is_pipe_client_connected(client_pipe)) break;
         if (!is_proc_alive(proc)) break;
         DWORD avail = 0;
         if (PeekNamedPipe(out_r, NULL, 0, NULL, &avail, NULL) && avail > 0) {
@@ -2113,7 +2944,7 @@ static void make_ok_raw(strbuf_t *resp, const jval_t *id_val, const char *result
     sb_append_str(resp, "}\n");
 }
 
-static void handle_rpc_line(const char *line, size_t len, strbuf_t *resp) {
+static void handle_rpc_line(const char *line, size_t len, HANDLE client_pipe, strbuf_t *resp) {
     jval_t *req = json_parse(line, len);
     if (!req || req->type != J_OBJ) {
         jval_free(req);
@@ -2194,23 +3025,28 @@ static void handle_rpc_line(const char *line, size_t len, strbuf_t *resp) {
             jval_free(req);
             return;
         }
-        int ctrl_port = (port_val && port_val->type == J_NUM && port_val->is_int && port_val->ival >= 1 && port_val->ival <= 65535)
-            ? (int)port_val->ival
-            : extract_controller_port_from_cfg(cfg_val->sval, cfg_val->slen);
-        /* Validate config JSON strictly before writing to disk */
-        jval_t *parsed_cfg = json_parse(cfg_val->sval, cfg_val->slen);
-        if (!parsed_cfg || parsed_cfg->type != J_OBJ) {
-            jval_free(parsed_cfg);
-            make_error(resp, id_val, RPC_ERR_INVALID_PARAM, "config is not valid JSON object");
+        int req_port = (port_val && port_val->type == J_NUM && port_val->is_int && port_val->ival >= 1 && port_val->ival <= 65535)
+            ? (int)port_val->ival : 0;
+        int ctrl_port = 0;
+        strbuf_t clean_cfg;
+        char rule_files[MAX_RULE_FILES][129];
+        size_t nrule_files = 0;
+        int needs_geodata = 0;
+        char cfg_err[256] = {0};
+        if (!sanitize_and_serialize_citrus_config(
+                cfg_val->sval, cfg_val->slen, req_port, &ctrl_port,
+                &clean_cfg, rule_files, &nrule_files, &needs_geodata,
+                cfg_err, sizeof(cfg_err))) {
+            make_error(resp, id_val, RPC_ERR_INVALID_PARAM, cfg_err[0] ? cfg_err : "config rejected by allowlist");
             jval_free(req);
             return;
         }
-        jval_free(parsed_cfg);
 
         EnterCriticalSection(&g_state_lock);
         refresh_process_handles_locked();
         if (g_zapret_proc != NULL) {
             LeaveCriticalSection(&g_state_lock);
+            sb_free(&clean_cfg);
             make_error(resp, id_val, RPC_ERR_CONFLICT, "zapret is active; stop zapret first");
             jval_free(req);
             return;
@@ -2227,8 +3063,9 @@ static void handle_rpc_line(const char *line, size_t len, strbuf_t *resp) {
         HANDLE vk_proc = NULL;
         DWORD vk_pid = 0;
         if (vk_val && vk_val->type == J_OBJ) {
-            int vk_rc = start_vkturn_sidecar(vk_val, my_gen, &vk_proc, &vk_pid);
+            int vk_rc = start_vkturn_sidecar(vk_val, my_gen, client_pipe, &vk_proc, &vk_pid);
             if (vk_rc != 0) {
+                sb_free(&clean_cfg);
                 make_error(resp, id_val, vk_rc == -2 ? RPC_ERR_BINARY : RPC_ERR_SPAWN,
                            vk_rc == -2 ? "vkturn-client.exe missing or reparse point" : "failed to start vkturn sidecar");
                 jval_free(req);
@@ -2237,10 +3074,13 @@ static void handle_rpc_line(const char *line, size_t len, strbuf_t *resp) {
         }
 
         EnterCriticalSection(&g_state_lock);
-        if (InterlockedCompareExchange(&g_vpn_gen, 0, 0) != my_gen || g_zapret_proc != NULL) {
+        if (InterlockedCompareExchange(&g_vpn_gen, 0, 0) != my_gen ||
+            g_zapret_proc != NULL ||
+            !is_pipe_client_connected(client_pipe)) {
             LeaveCriticalSection(&g_state_lock);
+            sb_free(&clean_cfg);
             terminate_and_close_proc(&vk_proc, &vk_pid, 1000);
-            make_error(resp, id_val, RPC_ERR_CONFLICT, "vpn.start superseded or conflicted");
+            make_error(resp, id_val, RPC_ERR_CONFLICT, "vpn.start cancelled, superseded, or client disconnected");
             jval_free(req);
             return;
         }
@@ -2249,14 +3089,26 @@ static void handle_rpc_line(const char *line, size_t len, strbuf_t *resp) {
         if (swprintf(citrus_cand, MAX_PATH, L"%s\\citrus.exe", g_core_dir) < 0 ||
             !resolve_safe_real_path(citrus_cand, g_core_dir, citrus_real, MAX_PATH * 2)) {
             LeaveCriticalSection(&g_state_lock);
+            sb_free(&clean_cfg);
             terminate_and_close_proc(&vk_proc, &vk_pid, 1000);
             make_error(resp, id_val, RPC_ERR_BINARY, "core\\citrus.exe missing or reparse point");
             jval_free(req);
             return;
         }
 
+        if (!sync_citrus_data_assets(rule_files, nrule_files, needs_geodata)) {
+            LeaveCriticalSection(&g_state_lock);
+            sb_free(&clean_cfg);
+            terminate_and_close_proc(&vk_proc, &vk_pid, 1000);
+            make_error(resp, id_val, RPC_ERR_BINARY, "failed syncing rule-sets/geodata into runtime data dir");
+            jval_free(req);
+            return;
+        }
+
         WCHAR cfg_path[MAX_PATH];
-        if (!write_protected_runtime_file(L"citrus.json", cfg_val->sval, cfg_val->slen, cfg_path, MAX_PATH)) {
+        int wrote_cfg = write_protected_runtime_file(L"citrus.json", clean_cfg.data, clean_cfg.len, cfg_path, MAX_PATH);
+        sb_free(&clean_cfg);
+        if (!wrote_cfg) {
             LeaveCriticalSection(&g_state_lock);
             terminate_and_close_proc(&vk_proc, &vk_pid, 1000);
             make_error(resp, id_val, RPC_ERR_BINARY, "failed writing protected citrus.json");
@@ -2268,12 +3120,12 @@ static void handle_rpc_line(const char *line, size_t len, strbuf_t *resp) {
         wb_init(&cmd, 512);
         wb_append_arg_quoted(&cmd, citrus_real);
         wb_append_arg_quoted(&cmd, L"-d");
-        wb_append_arg_quoted(&cmd, g_core_dir);
+        wb_append_arg_quoted(&cmd, g_data_dir);
         wb_append_arg_quoted(&cmd, L"-f");
         wb_append_arg_quoted(&cmd, cfg_path);
 
         DWORD cpid = 0;
-        HANDLE cproc = spawn_in_job(citrus_real, cmd.data, g_core_dir, NULL, NULL, NULL, &cpid);
+        HANDLE cproc = spawn_in_job(citrus_real, cmd.data, g_data_dir, NULL, NULL, NULL, &cpid);
         wb_free(&cmd);
         if (!cproc) {
             delete_runtime_file(L"citrus.json");
@@ -2329,22 +3181,28 @@ static void handle_rpc_line(const char *line, size_t len, strbuf_t *resp) {
             jval_free(req);
             return;
         }
-        int ctrl_port = (port_val && port_val->type == J_NUM && port_val->is_int && port_val->ival >= 1 && port_val->ival <= 65535)
-            ? (int)port_val->ival
-            : extract_controller_port_from_cfg(cfg_val->sval, cfg_val->slen);
-        jval_t *parsed_cfg = json_parse(cfg_val->sval, cfg_val->slen);
-        if (!parsed_cfg || parsed_cfg->type != J_OBJ) {
-            jval_free(parsed_cfg);
-            make_error(resp, id_val, RPC_ERR_INVALID_PARAM, "probe config is not valid JSON object");
+        int req_port = (port_val && port_val->type == J_NUM && port_val->is_int && port_val->ival >= 1 && port_val->ival <= 65535)
+            ? (int)port_val->ival : 0;
+        int ctrl_port = 0;
+        strbuf_t clean_cfg;
+        char rule_files[MAX_RULE_FILES][129];
+        size_t nrule_files = 0;
+        int needs_geodata = 0;
+        char cfg_err[256] = {0};
+        if (!sanitize_and_serialize_citrus_config(
+                cfg_val->sval, cfg_val->slen, req_port, &ctrl_port,
+                &clean_cfg, rule_files, &nrule_files, &needs_geodata,
+                cfg_err, sizeof(cfg_err))) {
+            make_error(resp, id_val, RPC_ERR_INVALID_PARAM, cfg_err[0] ? cfg_err : "probe config rejected by allowlist");
             jval_free(req);
             return;
         }
-        jval_free(parsed_cfg);
 
         EnterCriticalSection(&g_state_lock);
         refresh_process_handles_locked();
         if (g_vpn_proc != NULL) {
             LeaveCriticalSection(&g_state_lock);
+            sb_free(&clean_cfg);
             make_error(resp, id_val, RPC_ERR_CONFLICT, "vpn is active; cannot start probe core");
             jval_free(req);
             return;
@@ -2356,13 +3214,24 @@ static void handle_rpc_line(const char *line, size_t len, strbuf_t *resp) {
         if (swprintf(citrus_cand, MAX_PATH, L"%s\\citrus.exe", g_core_dir) < 0 ||
             !resolve_safe_real_path(citrus_cand, g_core_dir, citrus_real, MAX_PATH * 2)) {
             LeaveCriticalSection(&g_state_lock);
+            sb_free(&clean_cfg);
             make_error(resp, id_val, RPC_ERR_BINARY, "core\\citrus.exe missing or reparse point");
             jval_free(req);
             return;
         }
 
+        if (!sync_citrus_data_assets(rule_files, nrule_files, needs_geodata)) {
+            LeaveCriticalSection(&g_state_lock);
+            sb_free(&clean_cfg);
+            make_error(resp, id_val, RPC_ERR_BINARY, "failed syncing runtime data dir");
+            jval_free(req);
+            return;
+        }
+
         WCHAR cfg_path[MAX_PATH];
-        if (!write_protected_runtime_file(L"probe.json", cfg_val->sval, cfg_val->slen, cfg_path, MAX_PATH)) {
+        int wrote_cfg = write_protected_runtime_file(L"probe.json", clean_cfg.data, clean_cfg.len, cfg_path, MAX_PATH);
+        sb_free(&clean_cfg);
+        if (!wrote_cfg) {
             LeaveCriticalSection(&g_state_lock);
             make_error(resp, id_val, RPC_ERR_BINARY, "failed writing protected probe.json");
             jval_free(req);
@@ -2373,12 +3242,12 @@ static void handle_rpc_line(const char *line, size_t len, strbuf_t *resp) {
         wb_init(&cmd, 512);
         wb_append_arg_quoted(&cmd, citrus_real);
         wb_append_arg_quoted(&cmd, L"-d");
-        wb_append_arg_quoted(&cmd, g_core_dir);
+        wb_append_arg_quoted(&cmd, g_data_dir);
         wb_append_arg_quoted(&cmd, L"-f");
         wb_append_arg_quoted(&cmd, cfg_path);
 
         DWORD ppid = 0;
-        HANDLE pproc = spawn_in_job(citrus_real, cmd.data, g_core_dir, NULL, NULL, NULL, &ppid);
+        HANDLE pproc = spawn_in_job(citrus_real, cmd.data, g_data_dir, NULL, NULL, NULL, &ppid);
         wb_free(&cmd);
         if (!pproc) {
             delete_runtime_file(L"probe.json");
@@ -2490,8 +3359,9 @@ static void handle_rpc_line(const char *line, size_t len, strbuf_t *resp) {
         }
 
         int tun_attached = 0;
-        if (ks_engage(tun_alias, allow_lan, ips, ip_count, &tun_attached) != 0) {
-            make_error(resp, id_val, RPC_ERR_KILLSWITCH, g_ks_last_error[0] ? g_ks_last_error : "WFP kill switch engage failed");
+        char ks_err[512] = {0};
+        if (ks_engage(tun_alias, allow_lan, ips, ip_count, &tun_attached, ks_err, sizeof(ks_err)) != 0) {
+            make_error(resp, id_val, RPC_ERR_KILLSWITCH, ks_err[0] ? ks_err : "WFP kill switch engage failed");
             jval_free(req);
             return;
         }
@@ -2504,8 +3374,9 @@ static void handle_rpc_line(const char *line, size_t len, strbuf_t *resp) {
 
     /* 8. ks.disengage */
     if (strcmp(method, "ks.disengage") == 0) {
-        if (ks_disengage() != 0) {
-            make_error(resp, id_val, RPC_ERR_KILLSWITCH, g_ks_last_error[0] ? g_ks_last_error : "WFP kill switch disengage failed");
+        char ks_err[512] = {0};
+        if (ks_disengage(ks_err, sizeof(ks_err)) != 0) {
+            make_error(resp, id_val, RPC_ERR_KILLSWITCH, ks_err[0] ? ks_err : "WFP kill switch disengage failed");
             jval_free(req);
             return;
         }
@@ -2638,7 +3509,9 @@ static int pipe_write_all(HANDLE pipe, const char *buf, size_t len) {
             HANDLE waits[2] = { ov.hEvent, g_stop_event };
             DWORD w = WaitForMultipleObjects(g_stop_event ? 2 : 1, waits, FALSE, 15000);
             if (w != WAIT_OBJECT_0) {
-                CancelIo(pipe);
+                CancelIoEx(pipe, &ov);
+                DWORD dummy = 0;
+                (void)GetOverlappedResult(pipe, &ov, &dummy, TRUE);
                 CloseHandle(ov.hEvent);
                 return 0;
             }
@@ -2668,7 +3541,9 @@ static DWORD WINAPI client_thread(LPVOID param) {
             HANDLE waits[2] = { ov.hEvent, g_stop_event };
             DWORD w = WaitForMultipleObjects(g_stop_event ? 2 : 1, waits, FALSE, 60000);
             if (w != WAIT_OBJECT_0) {
-                CancelIo(pipe);
+                CancelIoEx(pipe, &ov);
+                DWORD dummy = 0;
+                (void)GetOverlappedResult(pipe, &ov, &dummy, TRUE);
                 CloseHandle(ov.hEvent);
                 break;
             }
@@ -2686,7 +3561,7 @@ static DWORD WINAPI client_thread(LPVOID param) {
                     line.data[--line.len] = '\0';
                 }
                 if (line.len > 0) {
-                    handle_rpc_line(line.data, line.len, &resp);
+                    handle_rpc_line(line.data, line.len, pipe, &resp);
                     if (!resp.oom && !pipe_write_all(pipe, resp.data, resp.len)) {
                         sb_free(&resp);
                         goto done;
@@ -2768,7 +3643,9 @@ static void run_pipe_server(void) {
                     DWORD dummy = 0;
                     connected = GetOverlappedResult(pipe, &ov, &dummy, FALSE);
                 } else {
-                    CancelIo(pipe);
+                    CancelIoEx(pipe, &ov);
+                    DWORD dummy = 0;
+                    (void)GetOverlappedResult(pipe, &ov, &dummy, TRUE);
                     connected = FALSE;
                 }
             }
@@ -2880,6 +3757,11 @@ static VOID WINAPI svc_main(DWORD argc, LPWSTR *argv) {
     }
 
     (void)ensure_runtime_dir_secured();
+    /* Clear any stale persistent WFP kill switch filters left by a crash or reboot (no VPN is running at startup). */
+    {
+        char ks_err[512] = {0};
+        (void)ks_disengage(ks_err, sizeof(ks_err));
+    }
     report_status(SERVICE_RUNNING, NO_ERROR, 0);
 
     run_pipe_server();
@@ -2898,6 +3780,7 @@ static VOID WINAPI svc_main(DWORD argc, LPWSTR *argv) {
 int wmain(int argc, wchar_t **argv) {
     InitializeCriticalSection(&g_state_lock);
     InitializeCriticalSection(&g_ks_lock);
+    InitializeCriticalSection(&g_spawn_lock);
 
     if (argc >= 2) {
         if (wcscmp(argv[1], L"--version") == 0) {
@@ -2905,8 +3788,9 @@ int wmain(int argc, wchar_t **argv) {
             return 0;
         }
         if (wcscmp(argv[1], L"--disengage-ks") == 0) {
-            if (ks_disengage() == 0) return 0;
-            fwprintf(stderr, L"ks_disengage failed: %hs\n", g_ks_last_error);
+            char ks_err[512] = {0};
+            if (ks_disengage(ks_err, sizeof(ks_err)) == 0) return 0;
+            fwprintf(stderr, L"ks_disengage failed: %hs\n", ks_err);
             return 1;
         }
         fwprintf(stderr, L"Usage: astat_service.exe [--version | --disengage-ks]\n");

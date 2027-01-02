@@ -416,32 +416,150 @@ static DWORD add_permit_loopback_flag(HANDLE engine, const GUID *layer_key, cons
     return add_filter(engine, layer_key, name, FWP_ACTION_PERMIT, WEIGHT_LOOPBACK, 1, &cond);
 }
 
-static DWORD add_permit_dhcp(
-    HANDLE engine,
-    const GUID *layer_key,
-    const wchar_t *name,
-    UINT16 local_port,
-    UINT16 remote_port
-) {
-    FWPM_FILTER_CONDITION0 conds[3];
+static int canonicalize_regular_file(const WCHAR *candidate, WCHAR *out_path, size_t out_cap) {
+    if (!candidate || !candidate[0] || !out_path || out_cap == 0) return 0;
+    DWORD attrs = GetFileAttributesW(candidate);
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return 0;
+    }
+    HANDLE h = CreateFileW(
+        candidate,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        NULL
+    );
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION info;
+    int ok = GetFileInformationByHandle(h, &info) &&
+             (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+             (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+    DWORD n = 0;
+    WCHAR *tmp = (WCHAR *)calloc(out_cap, sizeof(WCHAR));
+    if (ok && tmp) {
+        n = GetFinalPathNameByHandleW(h, tmp, (DWORD)out_cap, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    }
+    CloseHandle(h);
+    if (!ok || !tmp || n == 0 || n >= (DWORD)out_cap) {
+        free(tmp);
+        return 0;
+    }
+    const WCHAR *norm = tmp;
+    if (wcsncmp(norm, L"\\\\?\\", 4) == 0 && norm[5] == L':') norm += 4;
+    size_t len = wcslen(norm);
+    if (len >= out_cap) {
+        free(tmp);
+        return 0;
+    }
+    memcpy(out_path, norm, (len + 1U) * sizeof(WCHAR));
+    free(tmp);
+    return 1;
+}
+
+static DWORD add_permit_dhcp_v4(HANDLE engine) {
+    /* Restrict UDP 68->67 to broadcast & RFC1918/link-local so DHCP cannot exfiltrate to public IPs. */
+    static const struct { const wchar_t *name; UINT32 addr; UINT32 mask; } scopes[] = {
+        { L"ASTAT KS Permit DHCPv4 Bcast",   0xFFFFFFFFU, 0xFFFFFFFFU },
+        { L"ASTAT KS Permit DHCPv4 10/8",    0x0A000000U, 0xFF000000U },
+        { L"ASTAT KS Permit DHCPv4 172.16",  0xAC100000U, 0xFFF00000U },
+        { L"ASTAT KS Permit DHCPv4 192.168", 0xC0A80000U, 0xFFFF0000U },
+        { L"ASTAT KS Permit DHCPv4 169.254", 0xA9FE0000U, 0xFFFF0000U },
+    };
+    for (size_t i = 0; i < sizeof(scopes) / sizeof(scopes[0]); ++i) {
+        FWP_V4_ADDR_AND_MASK am = { scopes[i].addr, scopes[i].mask };
+        FWPM_FILTER_CONDITION0 conds[4];
+        ZeroMemory(conds, sizeof(conds));
+        conds[0].fieldKey = ASTAT_FWPM_CONDITION_IP_PROTOCOL;
+        conds[0].matchType = FWP_MATCH_EQUAL;
+        conds[0].conditionValue.type = FWP_UINT8;
+        conds[0].conditionValue.uint8 = IPPROTO_UDP;
+        conds[1].fieldKey = ASTAT_FWPM_CONDITION_IP_LOCAL_PORT;
+        conds[1].matchType = FWP_MATCH_EQUAL;
+        conds[1].conditionValue.type = FWP_UINT16;
+        conds[1].conditionValue.uint16 = 68;
+        conds[2].fieldKey = ASTAT_FWPM_CONDITION_IP_REMOTE_PORT;
+        conds[2].matchType = FWP_MATCH_EQUAL;
+        conds[2].conditionValue.type = FWP_UINT16;
+        conds[2].conditionValue.uint16 = 67;
+        conds[3].fieldKey = ASTAT_FWPM_CONDITION_IP_REMOTE_ADDRESS;
+        conds[3].matchType = FWP_MATCH_EQUAL;
+        conds[3].conditionValue.type = FWP_V4_ADDR_MASK;
+        conds[3].conditionValue.v4AddrMask = &am;
+        DWORD status = add_filter(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, scopes[i].name, FWP_ACTION_PERMIT, WEIGHT_DHCP, 4, conds);
+        if (status != ERROR_SUCCESS) return status;
+    }
+    return ERROR_SUCCESS;
+}
+
+static DWORD add_permit_dhcp_v6(HANDLE engine) {
+    static const UINT8 ff02[16] = { 0xFF,0x02,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0 };
+    static const UINT8 fe80[16] = { 0xFE,0x80,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0 };
+    static const struct { const wchar_t *name; const UINT8 *addr; UINT8 pfx; } scopes[] = {
+        { L"ASTAT KS Permit DHCPv6 ff02::/16", ff02, 16 },
+        { L"ASTAT KS Permit DHCPv6 fe80::/10", fe80, 10 },
+    };
+    for (size_t i = 0; i < sizeof(scopes) / sizeof(scopes[0]); ++i) {
+        FWP_V6_ADDR_AND_MASK am;
+        memcpy(am.addr, scopes[i].addr, 16);
+        am.prefixLength = scopes[i].pfx;
+        FWPM_FILTER_CONDITION0 conds[4];
+        ZeroMemory(conds, sizeof(conds));
+        conds[0].fieldKey = ASTAT_FWPM_CONDITION_IP_PROTOCOL;
+        conds[0].matchType = FWP_MATCH_EQUAL;
+        conds[0].conditionValue.type = FWP_UINT8;
+        conds[0].conditionValue.uint8 = IPPROTO_UDP;
+        conds[1].fieldKey = ASTAT_FWPM_CONDITION_IP_LOCAL_PORT;
+        conds[1].matchType = FWP_MATCH_EQUAL;
+        conds[1].conditionValue.type = FWP_UINT16;
+        conds[1].conditionValue.uint16 = 546;
+        conds[2].fieldKey = ASTAT_FWPM_CONDITION_IP_REMOTE_PORT;
+        conds[2].matchType = FWP_MATCH_EQUAL;
+        conds[2].conditionValue.type = FWP_UINT16;
+        conds[2].conditionValue.uint16 = 547;
+        conds[3].fieldKey = ASTAT_FWPM_CONDITION_IP_REMOTE_ADDRESS;
+        conds[3].matchType = FWP_MATCH_EQUAL;
+        conds[3].conditionValue.type = FWP_V6_ADDR_MASK;
+        conds[3].conditionValue.v6AddrMask = &am;
+        DWORD status = add_filter(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, scopes[i].name, FWP_ACTION_PERMIT, WEIGHT_DHCP, 4, conds);
+        if (status != ERROR_SUCCESS) return status;
+    }
+    return ERROR_SUCCESS;
+}
+
+static DWORD add_permit_server_v4_for_app(HANDLE engine, const wchar_t *name, UINT32 host_addr, FWP_BYTE_BLOB *app_id) {
+    FWP_V4_ADDR_AND_MASK addr_mask = { host_addr, 0xFFFFFFFFU };
+    FWPM_FILTER_CONDITION0 conds[2];
     ZeroMemory(conds, sizeof(conds));
-
-    conds[0].fieldKey = ASTAT_FWPM_CONDITION_IP_PROTOCOL;
+    conds[0].fieldKey = ASTAT_FWPM_CONDITION_ALE_APP_ID;
     conds[0].matchType = FWP_MATCH_EQUAL;
-    conds[0].conditionValue.type = FWP_UINT8;
-    conds[0].conditionValue.uint8 = IPPROTO_UDP;
-
-    conds[1].fieldKey = ASTAT_FWPM_CONDITION_IP_LOCAL_PORT;
+    conds[0].conditionValue.type = FWP_BYTE_BLOB_TYPE;
+    conds[0].conditionValue.byteBlob = app_id;
+    conds[1].fieldKey = ASTAT_FWPM_CONDITION_IP_REMOTE_ADDRESS;
     conds[1].matchType = FWP_MATCH_EQUAL;
-    conds[1].conditionValue.type = FWP_UINT16;
-    conds[1].conditionValue.uint16 = local_port;
+    conds[1].conditionValue.type = FWP_V4_ADDR_MASK;
+    conds[1].conditionValue.v4AddrMask = &addr_mask;
+    return add_filter(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, name, FWP_ACTION_PERMIT, WEIGHT_SERVER_IP, 2, conds);
+}
 
-    conds[2].fieldKey = ASTAT_FWPM_CONDITION_IP_REMOTE_PORT;
-    conds[2].matchType = FWP_MATCH_EQUAL;
-    conds[2].conditionValue.type = FWP_UINT16;
-    conds[2].conditionValue.uint16 = remote_port;
-
-    return add_filter(engine, layer_key, name, FWP_ACTION_PERMIT, WEIGHT_DHCP, 3, conds);
+static DWORD add_permit_server_v6_for_app(HANDLE engine, const wchar_t *name, const UINT8 addr_bytes[16], FWP_BYTE_BLOB *app_id) {
+    FWP_V6_ADDR_AND_MASK addr_mask;
+    memcpy(addr_mask.addr, addr_bytes, 16);
+    addr_mask.prefixLength = 128;
+    FWPM_FILTER_CONDITION0 conds[2];
+    ZeroMemory(conds, sizeof(conds));
+    conds[0].fieldKey = ASTAT_FWPM_CONDITION_ALE_APP_ID;
+    conds[0].matchType = FWP_MATCH_EQUAL;
+    conds[0].conditionValue.type = FWP_BYTE_BLOB_TYPE;
+    conds[0].conditionValue.byteBlob = app_id;
+    conds[1].fieldKey = ASTAT_FWPM_CONDITION_IP_REMOTE_ADDRESS;
+    conds[1].matchType = FWP_MATCH_EQUAL;
+    conds[1].conditionValue.type = FWP_V6_ADDR_MASK;
+    conds[1].conditionValue.v6AddrMask = &addr_mask;
+    return add_filter(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, name, FWP_ACTION_PERMIT, WEIGHT_SERVER_IP, 2, conds);
 }
 
 static DWORD add_block_remote_port(
@@ -485,17 +603,19 @@ static FWP_BYTE_BLOB *try_get_sibling_app_id(const WCHAR *citrus_path, const WCH
     memcpy(sib_path + dir_len, sibling_name, name_len * sizeof(WCHAR));
     sib_path[dir_len + name_len] = L'\0';
 
-    DWORD attrs = GetFileAttributesW(sib_path);
-    if (attrs == INVALID_FILE_ATTRIBUTES ||
-        (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
-        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    size_t real_cap = dir_len + name_len + 64U;
+    if (real_cap > KS_MAX_PATH_CHARS) real_cap = KS_MAX_PATH_CHARS;
+    WCHAR *sib_real = (WCHAR *)calloc(real_cap, sizeof(WCHAR));
+    if (!sib_real || !canonicalize_regular_file(sib_path, sib_real, real_cap)) {
+        free(sib_real);
         free(sib_path);
         return NULL;
     }
+    free(sib_path);
 
     FWP_BYTE_BLOB *sib_app_id = NULL;
-    DWORD status = FwpmGetAppIdFromFileName0(sib_path, &sib_app_id);
-    free(sib_path);
+    DWORD status = FwpmGetAppIdFromFileName0(sib_real, &sib_app_id);
+    free(sib_real);
     if (status != ERROR_SUCCESS || !sib_app_id) {
         return NULL;
     }
@@ -706,6 +826,18 @@ JNIEXPORT jint JNICALL Java_app_astat_liquid_core_WindowsKillSwitch_nativeEngage
         return ip_rc;
     }
 
+    WCHAR *citrus_real = (WCHAR *)calloc(KS_MAX_PATH_CHARS, sizeof(WCHAR));
+    if (!citrus_real || !canonicalize_regular_file(citrus_path, citrus_real, KS_MAX_PATH_CHARS)) {
+        free(citrus_real);
+        free(tun_alias);
+        free(citrus_path);
+        set_last_error_locked("Citrus executable missing, invalid, or reparse point");
+        unlock_state();
+        return KS_ERR_INVALID_ARG;
+    }
+    free(citrus_path);
+    citrus_path = citrus_real;
+
     FWP_BYTE_BLOB *app_id = NULL;
     DWORD status = FwpmGetAppIdFromFileName0(citrus_path, &app_id);
     if (status != ERROR_SUCCESS || !app_id) {
@@ -799,20 +931,32 @@ JNIEXPORT jint JNICALL Java_app_astat_liquid_core_WindowsKillSwitch_nativeEngage
         }
     }
 
-    /* 4. DHCP (weight 900: UDP 68->67 IPv4, UDP 546->547 IPv6). */
-    if ((status = add_permit_dhcp(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Permit DHCPv4", 68, 67)) != ERROR_SUCCESS ||
-        (status = add_permit_dhcp(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Permit DHCPv6", 546, 547)) != ERROR_SUCCESS) {
+    /* 4. DHCP (weight 900: tightened to broadcast/RFC1918/link-local only). */
+    if ((status = add_permit_dhcp_v4(engine)) != ERROR_SUCCESS ||
+        (status = add_permit_dhcp_v6(engine)) != ERROR_SUCCESS) {
         set_last_error_locked("Failed adding DHCP rules (0x%08lX)", (unsigned long)status);
         rc = KS_ERR_FILTER_ADD;
         goto rollback;
     }
 
-    /* 5. Block non-tunnel outbound DNS port 53 (weight 850 > LAN 800) to prevent LAN router leaks. */
-    if ((status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block DNS UDP V4", IPPROTO_UDP, 53, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
-        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block DNS TCP V4", IPPROTO_TCP, 53, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
-        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block DNS UDP V6", IPPROTO_UDP, 53, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
-        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block DNS TCP V6", IPPROTO_TCP, 53, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS) {
-        set_last_error_locked("Failed adding DNS block rules (0x%08lX)", (unsigned long)status);
+    /* 5. Block non-tunnel outbound DNS/DoT/mDNS/LLMNR/NetBIOS (weight 850 > LAN 800) to prevent LAN leaks. */
+    if ((status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block DNS UDP V4",   IPPROTO_UDP, 53,   WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block DNS TCP V4",   IPPROTO_TCP, 53,   WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block DNS UDP V6",   IPPROTO_UDP, 53,   WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block DNS TCP V6",   IPPROTO_TCP, 53,   WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block DoT TCP V4",   IPPROTO_TCP, 853,  WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block DoT UDP V4",   IPPROTO_UDP, 853,  WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block DoT TCP V6",   IPPROTO_TCP, 853,  WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block DoT UDP V6",   IPPROTO_UDP, 853,  WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block mDNS UDP V4",  IPPROTO_UDP, 5353, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block mDNS UDP V6",  IPPROTO_UDP, 5353, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block LLMNR UDP V4", IPPROTO_UDP, 5355, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block LLMNR TCP V4", IPPROTO_TCP, 5355, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block LLMNR UDP V6", IPPROTO_UDP, 5355, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V6, L"ASTAT KS Block LLMNR TCP V6", IPPROTO_TCP, 5355, WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block NBNS UDP V4",  IPPROTO_UDP, 137,  WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS ||
+        (status = add_block_remote_port(engine, &ASTAT_FWPM_LAYER_ALE_AUTH_CONNECT_V4, L"ASTAT KS Block NBDGM UDP V4", IPPROTO_UDP, 138,  WEIGHT_BLOCK_DNS)) != ERROR_SUCCESS) {
+        set_last_error_locked("Failed adding DNS/leak-block rules (0x%08lX)", (unsigned long)status);
         rc = KS_ERR_FILTER_ADD;
         goto rollback;
     }
@@ -836,16 +980,18 @@ JNIEXPORT jint JNICALL Java_app_astat_liquid_core_WindowsKillSwitch_nativeEngage
         }
     }
 
-    /* 7. Optional explicit VPN server IPs (weight 700). */
+    /* 7. Optional explicit VPN server IPs scoped strictly to citrus.exe (+ optional vkturn-client.exe). */
     for (size_t i = 0; i < server_ip_count; ++i) {
         if (server_ips[i].is_v6) {
-            status = add_permit_v6_cidr(
-                engine, L"ASTAT KS Permit Server V6", server_ips[i].v6_bytes, 128, WEIGHT_SERVER_IP
-            );
+            status = add_permit_server_v6_for_app(engine, L"ASTAT KS Permit Server V6", server_ips[i].v6_bytes, app_id);
+            if (status == ERROR_SUCCESS && vkturn_app_id) {
+                status = add_permit_server_v6_for_app(engine, L"ASTAT KS Permit Server VkTurn V6", server_ips[i].v6_bytes, vkturn_app_id);
+            }
         } else {
-            status = add_permit_v4_cidr(
-                engine, L"ASTAT KS Permit Server V4", server_ips[i].v4_host, 0xFFFFFFFFU, WEIGHT_SERVER_IP
-            );
+            status = add_permit_server_v4_for_app(engine, L"ASTAT KS Permit Server V4", server_ips[i].v4_host, app_id);
+            if (status == ERROR_SUCCESS && vkturn_app_id) {
+                status = add_permit_server_v4_for_app(engine, L"ASTAT KS Permit Server VkTurn V4", server_ips[i].v4_host, vkturn_app_id);
+            }
         }
         if (status != ERROR_SUCCESS) {
             set_last_error_locked("Failed adding server IP rule (0x%08lX)", (unsigned long)status);
