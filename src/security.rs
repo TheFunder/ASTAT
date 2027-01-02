@@ -368,6 +368,15 @@ pub struct UpdateCheckResult {
     pub release_url: String,
     pub signature_verified: bool,
     pub status_label: String,
+    pub manifest_counter: u64,
+    pub manifest_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedReleaseManifest {
+    pub version: String,
+    pub counter: u64,
+    pub sha256: String,
 }
 
 #[derive(Debug, Error)]
@@ -378,8 +387,18 @@ pub enum UpdateError {
     TooManyRedirects,
     #[error("Редирект обновления заблокирован (недопустимый хост/схема)")]
     BlockedRedirect,
+    #[error("В релизе отсутствует manifest.json или manifest.json.sig")]
+    MissingManifest,
     #[error("Подпись Ed25519 манифеста релиза недействительна")]
     BadSignature,
+    #[error("Некорректный формат manifest.json релиза")]
+    InvalidManifest,
+    #[error("Версия в manifest.json не совпадает с тегом релиза")]
+    ManifestVersionMismatch,
+    #[error("Обнаружена попытка отката версии (счётчик manifest.json)")]
+    DowngradeDetected,
+    #[error("В manifest.json отсутствует корректный SHA-256")]
+    MissingSha256,
     #[error("Ответ обновления превышает лимит")]
     ResponseTooLarge,
     #[error("HTTP {0}")]
@@ -456,31 +475,46 @@ pub fn is_valid_release_url(raw: &str) -> bool {
 }
 
 pub fn is_newer_semver(candidate_raw: &str, current_raw: &str) -> bool {
-    let trimmed = candidate_raw
-        .trim()
-        .trim_start_matches('v')
-        .trim_start_matches('V');
-    if trimmed.contains('-') {
-        return false;
-    }
-    let parse_parts = |s: &str| -> Vec<u32> {
-        s.split('+')
-            .next()
-            .unwrap_or("")
-            .split('.')
-            .filter_map(|p| p.parse::<u32>().ok())
-            .collect()
-    };
-    let a = parse_parts(trimmed);
-    let b = parse_parts(
-        current_raw
+    let parse_strict = |raw: &str, reject_prerelease: bool| -> Option<Vec<u32>> {
+        let trimmed = raw
             .trim()
             .trim_start_matches('v')
-            .trim_start_matches('V'),
-    );
-    if a.is_empty() {
+            .trim_start_matches('V');
+        if trimmed.is_empty() {
+            return None;
+        }
+        if reject_prerelease && trimmed.contains('-') {
+            return None;
+        }
+        let core = trimmed
+            .split('+')
+            .next()
+            .unwrap_or("")
+            .split('-')
+            .next()
+            .unwrap_or("");
+        if core.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for p in core.split('.') {
+            if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            parts.push(p.parse::<u32>().ok()?);
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts)
+        }
+    };
+    let Some(a) = parse_strict(candidate_raw, true) else {
         return false;
-    }
+    };
+    let Some(b) = parse_strict(current_raw, false) else {
+        return false;
+    };
     let len = a.len().max(b.len());
     for i in 0..len {
         let av = a.get(i).copied().unwrap_or(0);
@@ -617,7 +651,110 @@ fn find_release_asset_url(assets: Option<&[serde_json::Value]>, file_name: &str)
     None
 }
 
+fn normalize_release_version(raw: &str) -> &str {
+    raw.trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V')
+        .trim()
+}
+
+fn extract_valid_manifest_sha256(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    if let Some(top) = obj.get("sha256") {
+        let s = top.as_str()?.trim().to_ascii_lowercase();
+        if HEX64_RE.is_match(&s) {
+            return Some(s);
+        }
+        return None;
+    }
+    for container_key in ["assets", "files"] {
+        if let Some(map) = obj.get(container_key).and_then(|v| v.as_object()) {
+            let mut first_valid = None;
+            for val in map.values() {
+                let candidate = match val {
+                    serde_json::Value::String(s) => s.trim().to_ascii_lowercase(),
+                    serde_json::Value::Object(m) => m
+                        .get("sha256")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase(),
+                    _ => return None,
+                };
+                if !HEX64_RE.is_match(&candidate) {
+                    return None;
+                }
+                if first_valid.is_none() {
+                    first_valid = Some(candidate);
+                }
+            }
+            if first_valid.is_some() {
+                return first_valid;
+            }
+        }
+    }
+    None
+}
+
+/// Verifies an Ed25519-signed release `manifest.json` against the pinned public key,
+/// release tag, monotonic anti-downgrade counter, and non-empty SHA-256 requirement.
+pub fn verify_release_manifest(
+    manifest_text: &str,
+    sig_raw: &str,
+    expected_tag: &str,
+    min_counter: u64,
+    public_key_b64: &str,
+) -> Result<VerifiedReleaseManifest, UpdateError> {
+    if public_key_b64.trim().is_empty() {
+        return Err(UpdateError::BadSignature);
+    }
+    let sig_b64 = sig_raw
+        .trim()
+        .strip_prefix("ed25519:")
+        .unwrap_or(sig_raw.trim())
+        .trim();
+    if sig_b64.is_empty()
+        || !Ed25519Verifier::verify_base64(manifest_text.as_bytes(), sig_b64, public_key_b64)
+    {
+        return Err(UpdateError::BadSignature);
+    }
+    let root: serde_json::Value =
+        serde_json::from_str(manifest_text).map_err(|_| UpdateError::InvalidManifest)?;
+    let Some(obj) = root.as_object() else {
+        return Err(UpdateError::InvalidManifest);
+    };
+    let manifest_ver = obj
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(normalize_release_version)
+        .filter(|s| !s.is_empty())
+        .ok_or(UpdateError::InvalidManifest)?;
+    let tag_ver = normalize_release_version(expected_tag);
+    if tag_ver.is_empty() || manifest_ver != tag_ver {
+        return Err(UpdateError::ManifestVersionMismatch);
+    }
+    let counter = obj
+        .get("counter")
+        .and_then(|v| v.as_u64())
+        .filter(|&c| c > 0)
+        .ok_or(UpdateError::InvalidManifest)?;
+    if counter < min_counter {
+        return Err(UpdateError::DowngradeDetected);
+    }
+    let sha256 = extract_valid_manifest_sha256(obj).ok_or(UpdateError::MissingSha256)?;
+    Ok(VerifiedReleaseManifest {
+        version: manifest_ver.to_owned(),
+        counter,
+        sha256,
+    })
+}
+
 pub async fn check_latest_release() -> Result<UpdateCheckResult, UpdateError> {
+    check_latest_release_with_counter(0).await
+}
+
+pub async fn check_latest_release_with_counter(
+    min_counter: u64,
+) -> Result<UpdateCheckResult, UpdateError> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(6))
@@ -656,44 +793,37 @@ pub async fn check_latest_release() -> Result<UpdateCheckResult, UpdateError> {
         DEFAULT_RELEASE_URL.to_owned()
     };
 
-    let mut sig_verified = false;
     let assets = root.get("assets").and_then(|v| v.as_array()).map(Vec::as_slice);
-    if !PINNED_RELEASE_PUBKEY_BASE64.is_empty()
-        && let (Some(manifest_url), Some(sig_url)) = (
-            find_release_asset_url(assets, "manifest.json"),
-            find_release_asset_url(assets, "manifest.json.sig"),
-        )
-    {
-        let manifest_text =
-            fetch_https_text_capped(&client, &manifest_url, 256 * 1024, "*/*").await?;
-        let sig_raw = fetch_https_text_capped(&client, &sig_url, 4096, "*/*").await?;
-        let sig_b64 = sig_raw
-            .trim()
-            .strip_prefix("ed25519:")
-            .unwrap_or(sig_raw.trim())
-            .trim();
-        if !Ed25519Verifier::verify_base64(
-            manifest_text.as_bytes(),
-            sig_b64,
-            PINNED_RELEASE_PUBKEY_BASE64,
-        ) {
-            return Err(UpdateError::BadSignature);
-        }
-        sig_verified = true;
-    }
+    // Fail closed if manifest.json or manifest.json.sig are missing or invalid.
+    let (Some(manifest_url), Some(sig_url)) = (
+        find_release_asset_url(assets, "manifest.json"),
+        find_release_asset_url(assets, "manifest.json.sig"),
+    ) else {
+        return Err(UpdateError::MissingManifest);
+    };
+    let manifest_text = fetch_https_text_capped(&client, &manifest_url, 256 * 1024, "*/*").await?;
+    let sig_raw = fetch_https_text_capped(&client, &sig_url, 4096, "*/*").await?;
+    let verified = verify_release_manifest(
+        &manifest_text,
+        &sig_raw,
+        &tag,
+        min_counter,
+        PINNED_RELEASE_PUBKEY_BASE64,
+    )?;
 
     let newer = !is_prerelease && !tag.is_empty() && is_newer_semver(&tag, APP_VERSION);
-    let sig_note = if sig_verified { " (подпись OK)" } else { "" };
     Ok(UpdateCheckResult {
         newer_available: newer,
         tag: if newer { Some(tag.clone()) } else { None },
         release_url: safe_url,
-        signature_verified: sig_verified,
+        signature_verified: true,
         status_label: if newer {
-            format!("Доступна {tag}{sig_note}")
+            format!("Доступна {tag} (подпись OK)")
         } else {
             "Обновлений нет".into()
         },
+        manifest_counter: verified.counter,
+        manifest_sha256: Some(verified.sha256),
     })
 }
 
@@ -1857,6 +1987,56 @@ mod tests {
         assert!(is_newer_semver("v7.0.1", "7.0.0"));
         assert!(!is_newer_semver("7.0.0", "7.0.0"));
         assert!(!is_newer_semver("7.1.0-beta.1", "7.0.0"));
+        // Reject non-numeric semver segments cleanly.
+        assert!(!is_newer_semver("7.foo.1", "7.0.0"));
+        assert!(!is_newer_semver("7..1", "7.0.0"));
+        assert!(!is_newer_semver("v7.1.a", "7.0.0"));
+    }
+
+    #[test]
+    fn release_manifest_enforces_tag_counter_sha256_and_sig() {
+        let mut seed = [0u8; 32];
+        rand::rng().fill_bytes(&mut seed);
+        let signing = SigningKey::from_bytes(&seed);
+        let pub_b64 = BASE64_STD.encode(signing.verifying_key().to_bytes());
+        let sha = "a".repeat(64);
+        let sign_msg = |m: &str| BASE64_STD.encode(signing.sign(m.as_bytes()).to_bytes());
+
+        let valid = format!(r#"{{"version":"7.0.2","counter":5,"sha256":"{sha}"}}"#);
+        let sig = sign_msg(&valid);
+        let ok = verify_release_manifest(&valid, &sig, "v7.0.2", 5, &pub_b64).expect("same counter ok");
+        assert_eq!(ok.version, "7.0.2");
+        assert_eq!(ok.counter, 5);
+        assert_eq!(ok.sha256, sha);
+
+        // Missing/empty signature fails closed.
+        assert!(matches!(
+            verify_release_manifest(&valid, "", "v7.0.2", 0, &pub_b64),
+            Err(UpdateError::BadSignature)
+        ));
+        // Version mismatch fails closed.
+        assert!(matches!(
+            verify_release_manifest(&valid, &sig, "v7.0.3", 0, &pub_b64),
+            Err(UpdateError::ManifestVersionMismatch)
+        ));
+        // Anti-downgrade counter check.
+        assert!(matches!(
+            verify_release_manifest(&valid, &sig, "v7.0.2", 6, &pub_b64),
+            Err(UpdateError::DowngradeDetected)
+        ));
+        // Missing / invalid SHA-256 fails closed.
+        let no_sha = r#"{"version":"7.0.2","counter":5,"sha256":""}"#;
+        let no_sha_sig = sign_msg(no_sha);
+        assert!(matches!(
+            verify_release_manifest(no_sha, &no_sha_sig, "v7.0.2", 0, &pub_b64),
+            Err(UpdateError::MissingSha256)
+        ));
+        // Assets map SHA-256 also accepted.
+        let assets_manifest = format!(
+            r#"{{"version":"7.0.2","counter":6,"assets":{{"setup.exe":{{"sha256":"{sha}"}}}}}}"#
+        );
+        let assets_sig = sign_msg(&assets_manifest);
+        assert!(verify_release_manifest(&assets_manifest, &assets_sig, "v7.0.2", 5, &pub_b64).is_ok());
     }
 
     #[test]

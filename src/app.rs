@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::engine::CitrusCoreEngine;
@@ -221,7 +221,8 @@ impl ColorAnim {
 }
 
 struct AstatApp {
-    rt: Runtime,
+    /// Kept alive for the full lifetime of the app so the engine's Tokio handle stays valid.
+    _rt: Runtime,
     engine: CitrusCoreEngine,
     state_rx: watch::Receiver<Arc<VpnUiState>>,
     proxy: EventLoopProxy<AppEvent>,
@@ -341,7 +342,7 @@ impl AstatApp {
         }
 
         Self {
-            rt,
+            _rt: rt,
             engine,
             state_rx,
             proxy,
@@ -427,7 +428,6 @@ impl AstatApp {
             || self.ui.orb_hovered
             || self.ui.orb_pressed
             || self.ui.active_drag.is_some()
-            || self.ui.focused_input.is_some()
             || self.ui.any_animating
             || self.card_morph_progress < 0.999
             || self.shape_progress < 0.999
@@ -545,15 +545,7 @@ impl AstatApp {
     where
         F: FnOnce(&mut VpnUiState) + Send + 'static,
     {
-        let was_connected = self.engine.snapshot().status == VpnStatus::Connected;
-        self.engine.set_backdrop_and_save(f);
-        if requires_restart && was_connected {
-            let eng = self.engine.clone();
-            self.rt.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                eng.connect();
-            });
-        }
+        self.engine.update_and_maybe_restart(f, requires_restart);
     }
 
     fn hide_to_tray(&mut self) {
@@ -1339,6 +1331,10 @@ impl AstatApp {
 
         // Compute layout via cached taffy results & interpolate between `from` and `to` tab cards.
         let (wk, hk, sk) = (width_px.to_bits(), height_px.to_bits(), scale.to_bits());
+        if self.cached_cards.len() > 4 {
+            self.cached_cards
+                .retain(|&(_, w, h, s), _| w == wk && h == hk && s == sk);
+        }
         let from_cards = *self
             .cached_cards
             .entry((self.card_from_tab, wk, hk, sk))
@@ -1807,15 +1803,16 @@ impl AstatApp {
             return;
         };
 
-        // Ctrl+A / Ctrl+C / Ctrl+V clipboard shortcuts.
+        // Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V clipboard shortcuts matched by physical key
+        // so they continue working on Russian/non-Latin keyboard layouts.
         if ctrl {
-            match &event.logical_key {
-                Key::Character(s) if s.eq_ignore_ascii_case("a") => {
+            match event.physical_key {
+                PhysicalKey::Code(KeyCode::KeyA) => {
                     self.ui.input_mut(input_id).select_all();
                     self.ui.caret_blink_sec = 0.0;
                     return;
                 }
-                Key::Character(s) if s.eq_ignore_ascii_case("c") => {
+                PhysicalKey::Code(KeyCode::KeyC) => {
                     let st = self.ui.input_mut(input_id);
                     if !st.masked {
                         let copy_txt = if st.selected_range().is_some() {
@@ -1829,10 +1826,34 @@ impl AstatApp {
                     }
                     return;
                 }
-                Key::Character(s) if s.eq_ignore_ascii_case("v") => {
+                PhysicalKey::Code(KeyCode::KeyX) => {
+                    let st = self.ui.input_mut(input_id);
+                    if !st.masked {
+                        let copy_txt = if st.selected_range().is_some() {
+                            st.selected_text().to_owned()
+                        } else {
+                            st.text.clone()
+                        };
+                        if !copy_txt.is_empty() {
+                            storage::copy_to_clipboard(&copy_txt, false);
+                        }
+                    }
+                    let st = self.ui.input_mut(input_id);
+                    if !st.delete_selection() {
+                        st.clear();
+                    }
+                    self.ui.caret_blink_sec = 0.0;
+                    self.sync_input_to_state(input_id);
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::KeyV) => {
                     if let Some(clip) = storage::read_from_clipboard() {
-                        let first_line = clip.replace(['\r', '\n'], " ");
-                        self.ui.input_mut(input_id).insert_str(&first_line);
+                        if input_id == InputId::ImportValue {
+                            self.ui.input_mut(input_id).insert_str_multiline(&clip);
+                        } else {
+                            let first_line = clip.replace(['\r', '\n'], " ");
+                            self.ui.input_mut(input_id).insert_str(&first_line);
+                        }
                         self.ui.caret_blink_sec = 0.0;
                         self.sync_input_to_state(input_id);
                     }
@@ -2257,12 +2278,17 @@ impl ApplicationHandler<AppEvent> for AstatApp {
             event_loop.set_control_flow(ControlFlow::Poll);
         } else {
             let now = Instant::now();
-            let interval = if self.is_focused {
+            let interval = if self.ui.focused_input.is_some() {
+                Duration::from_millis(250) // ~2 Hz caret blink without burning Poll/max FPS
+            } else if self.is_focused {
                 Duration::from_millis(33) // ~30 Hz ambient breathing after >2.5s true idle
             } else {
                 Duration::from_millis(66) // ~15 Hz when unfocused
             };
             if state_changed || now >= self.next_idle_redraw {
+                if self.ui.focused_input.is_some() && now >= self.next_idle_redraw {
+                    self.ui.caret_blink_sec += interval.as_secs_f32();
+                }
                 self.next_idle_redraw = now + interval;
                 window.request_redraw();
             }

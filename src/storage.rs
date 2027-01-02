@@ -62,16 +62,26 @@ const ALLOWED_WINWS_FLAGS: &[&str] = &[
     "--wf-udp-out",
 ];
 
-const FORBIDDEN_LUA_DESYNC_PATTERNS: &[&str] = &[
-    "cond_code",
-    "load(",
-    "loadstring",
-    "os.execute",
-    "io.popen",
-    "dofile",
-    "loadfile",
-    "require(",
-];
+static FORBIDDEN_LUA_DESYNC_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:cond_code|loadstring|dofile|loadfile|getfenv|setfenv|rawget|rawset|string\s*(?:\.\s*dump|\[\s*['"]dump['"]\s*\])|\bload\s*\(|\brequire\s*\(|\bos\s*(?:\.|\[)|\bio\s*(?:\.|\[)|\bdebug\s*(?:\.|\[)|\bpackage\s*(?:\.|\[)|_g\s*\[)"#,
+    )
+    .expect("valid forbidden lua-desync regex")
+});
+static BAT_FOLD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\^[ \t]*(\r?\n)+").expect("valid bat fold regex"));
+static BAT_VAR_BIN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)%BIN%").expect("valid bat var regex"));
+static BAT_VAR_LISTS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)%LISTS%").expect("valid bat var regex"));
+static BAT_VAR_LUA_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)%LUA%").expect("valid bat var regex"));
+static BAT_VAR_DP0_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)%~dp0").expect("valid bat var regex"));
+static BAT_VAR_GAME_FILTER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)%GameFilter(?:TCP|UDP)?%").expect("valid bat var regex"));
+static BAT_VAR_YT_WS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)%YoutubeWS(?:Options|Profile)%").expect("valid bat var regex"));
 
 static UNEXPANDED_VAR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"%[A-Za-z_][A-Za-z0-9_]*%").expect("valid var regex"));
@@ -435,13 +445,20 @@ pub fn write_protected_file(
         .unwrap_or("state");
     let nonce: u64 = rand::random();
     let tmp = parent.join(format!(".{file_name}.{}.{nonce:016x}.tmp", std::process::id()));
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        open_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut f = open_opts
         .open(&tmp)
         .map_err(|e| StorageError::Io(e.to_string()))?;
     let write_res = (|| -> Result<(), StorageError> {
         reject_reparse_point(&tmp)?;
+        // Apply restrictive DACL immediately after creating the empty temp file, before writing data.
         apply_sid_acl(&tmp, false, admin_only_when_elevated)?;
         f.write_all(bytes).map_err(|e| StorageError::Io(e.to_string()))?;
         f.sync_all().map_err(|e| StorageError::Io(e.to_string()))?;
@@ -1384,11 +1401,32 @@ pub fn is_loopback_tcp_port_owned_by_pid(port: u16, expected_pid: u64) -> bool {
     else {
         return false;
     };
-    let mut out = Vec::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.by_ref().take(2 * 1024 * 1024).read_to_end(&mut out);
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.by_ref().take(2 * 1024 * 1024).read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let exited = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if !exited {
+        return false;
     }
-    let _ = child.wait();
+    let out = reader.join().unwrap_or_default();
     let text = String::from_utf8_lossy(&out);
     let needle = format!("127.0.0.1:{port}");
     let pid_str = expected_pid.to_string();
@@ -1555,8 +1593,7 @@ pub fn extract_winws_args(bat_path: &Path, zapret_dir: &Path) -> Vec<String> {
     let Ok(content) = fs::read_to_string(bat_path) else {
         return Vec::new();
     };
-    let fold_re = Regex::new(r"\^[ \t]*(\r?\n)+").unwrap();
-    let unfolded = fold_re.replace_all(&content, " ");
+    let unfolded = BAT_FOLD_RE.replace_all(&content, " ");
     let Some(line) = unfolded
         .lines()
         .find(|l| l.to_lowercase().contains("winws") && l.contains("--"))
@@ -1587,20 +1624,16 @@ pub fn extract_winws_args(bat_path: &Path, zapret_dir: &Path) -> Vec<String> {
             .to_owned()
             + "\\"
     };
-    let replace_ci = |input: &str, needle: &str, repl: &str| -> String {
-        let rx = Regex::new(&format!("(?i){}", regex::escape(needle))).unwrap();
-        rx.replace_all(input, regex::NoExpand(repl)).into_owned()
-    };
-    let mut expanded = after_exe.to_owned();
-    expanded = replace_ci(&expanded, "%BIN%", &clean_base(&bin_dir));
-    expanded = replace_ci(&expanded, "%LISTS%", &clean_base(&lists_dir));
-    expanded = replace_ci(&expanded, "%LUA%", &clean_base(&lua_dir));
-    expanded = replace_ci(&expanded, "%~dp0", &clean_base(&real_zapret));
-    expanded = replace_ci(&expanded, "%GameFilter%", "1024-65535");
-    expanded = replace_ci(&expanded, "%GameFilterTCP%", "1024-65535");
-    expanded = replace_ci(&expanded, "%GameFilterUDP%", "1024-65535");
-    expanded = replace_ci(&expanded, "%YoutubeWSOptions%", "");
-    expanded = replace_ci(&expanded, "%YoutubeWSProfile%", "");
+    let bin_repl = clean_base(&bin_dir);
+    let lists_repl = clean_base(&lists_dir);
+    let lua_repl = clean_base(&lua_dir);
+    let dp0_repl = clean_base(&real_zapret);
+    let expanded = BAT_VAR_BIN_RE.replace_all(after_exe, regex::NoExpand(bin_repl.as_str()));
+    let expanded = BAT_VAR_LISTS_RE.replace_all(&expanded, regex::NoExpand(lists_repl.as_str()));
+    let expanded = BAT_VAR_LUA_RE.replace_all(&expanded, regex::NoExpand(lua_repl.as_str()));
+    let expanded = BAT_VAR_DP0_RE.replace_all(&expanded, regex::NoExpand(dp0_repl.as_str()));
+    let expanded = BAT_VAR_GAME_FILTER_RE.replace_all(&expanded, regex::NoExpand("1024-65535"));
+    let expanded = BAT_VAR_YT_WS_RE.replace_all(&expanded, regex::NoExpand(""));
 
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -1681,8 +1714,7 @@ pub fn extract_winws_args(bat_path: &Path, zapret_dir: &Path) -> Vec<String> {
                 }
             }
             "--lua-desync" => {
-                let lv = value.to_lowercase();
-                if FORBIDDEN_LUA_DESYNC_PATTERNS.iter().any(|p| lv.contains(p)) {
+                if FORBIDDEN_LUA_DESYNC_RE.is_match(value) {
                     return Vec::new();
                 }
             }
@@ -1866,5 +1898,31 @@ mod tests {
         ] {
             assert!(!is_safe_zapret_preset_id(bad), "expected reject for {bad}");
         }
+    }
+
+    #[test]
+    fn lua_desync_denylist_blocks_obfuscated_calls() {
+        for bad in [
+            "os.execute('calc')",
+            "os . execute('calc')",
+            r#"os["execute"]('calc')"#,
+            r#"io['popen']('dir')"#,
+            "load ('x')",
+            "loadstring('x')",
+            "require ('os')",
+            "dofile('a.lua')",
+            "loadfile('a.lua')",
+            "debug.getinfo(1)",
+            r#"package["loadlib"]"#,
+            r#"_G["os"]"#,
+            "cond_code=1",
+        ] {
+            assert!(
+                FORBIDDEN_LUA_DESYNC_RE.is_match(bad),
+                "expected denylist match for {bad}"
+            );
+        }
+        assert!(!FORBIDDEN_LUA_DESYNC_RE.is_match("multisplit:pos=1,midsld"));
+        assert!(!FORBIDDEN_LUA_DESYNC_RE.is_match("fake:blob=fake_default_tls:repeats=6"));
     }
 }

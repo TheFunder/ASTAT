@@ -373,6 +373,24 @@ impl TextInputState {
         self.sel_anchor = None;
     }
 
+    /// Inserts pasted text while preserving line breaks (`\r\n` / `\r` normalized to `\n`),
+    /// stripping all other control characters. Used for multi-line inputs such as AmneziaWG/URIs.
+    pub fn insert_str_multiline(&mut self, s: &str) {
+        let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+        let cleaned: String = normalized
+            .chars()
+            .filter(|c| *c == '\n' || !c.is_control())
+            .collect();
+        if cleaned.is_empty() {
+            return;
+        }
+        self.delete_selection();
+        let pos = self.clamp_boundary(self.caret);
+        self.text.insert_str(pos, &cleaned);
+        self.caret = pos + cleaned.len();
+        self.sel_anchor = None;
+    }
+
     pub fn insert_char(&mut self, ch: char) {
         if ch.is_control() {
             return;

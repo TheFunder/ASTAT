@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const APP_VERSION: &str = "7.0.0";
+pub const APP_VERSION: &str = "7.0.1";
 pub const APP_CODENAME: &str = "Prism";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -388,16 +388,18 @@ pub enum LogFilter {
     All,
     Info,
     Warn,
+    Error,
 }
 
 impl LogFilter {
-    pub const ALL: [Self; 3] = [Self::All, Self::Info, Self::Warn];
+    pub const ALL: [Self; 4] = [Self::All, Self::Info, Self::Warn, Self::Error];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::All => "Все",
             Self::Info => "INFO",
             Self::Warn => "WARN",
+            Self::Error => "ERROR",
         }
     }
 }
@@ -520,6 +522,8 @@ pub enum LogLevel {
     Info,
     #[serde(rename = "WARN")]
     Warn,
+    #[serde(rename = "ERROR")]
+    Error,
 }
 
 impl LogLevel {
@@ -527,6 +531,7 @@ impl LogLevel {
         match self {
             Self::Info => "INFO",
             Self::Warn => "WARN",
+            Self::Error => "ERROR",
         }
     }
 }
@@ -1214,6 +1219,7 @@ pub struct VpnUiState {
     pub update_status: String,
     pub latest_release_url: Option<String>,
     pub update_available_tag: Option<String>,
+    pub last_release_counter: u64,
 }
 
 impl Default for VpnUiState {
@@ -1318,6 +1324,7 @@ impl Default for VpnUiState {
             update_status: format!("v{APP_VERSION} · {APP_CODENAME}"),
             latest_release_url: None,
             update_available_tag: None,
+            last_release_counter: 0,
         }
     }
 }
@@ -1425,6 +1432,7 @@ impl VpnUiState {
             flute_strength: self.flute_strength,
             graphics_mode: self.graphics_mode.name().into(),
             imported_from_remontyash,
+            last_release_counter: self.last_release_counter,
         }
     }
 }
@@ -1537,6 +1545,7 @@ pub struct PersistedAppData {
     #[serde(default = "default_graphics_mode")]
     pub graphics_mode: String,
     pub imported_from_remontyash: bool,
+    pub last_release_counter: u64,
 }
 
 impl Default for PersistedAppData {
@@ -1580,6 +1589,7 @@ impl Default for PersistedAppData {
             flute_strength: default_flute_strength(),
             graphics_mode: default_graphics_mode(),
             imported_from_remontyash: false,
+            last_release_counter: 0,
         }
     }
 }

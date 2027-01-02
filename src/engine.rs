@@ -37,7 +37,7 @@ use crate::parser::{
 use crate::pulse::{self, PulseStage, PulseUiState};
 use crate::security::{
     self, AssetIntegrity, BackupCrypto, ErrorHumanizer, ExternalConflictGuard,
-    check_latest_release, redact_sensitive, sanitize_running_process_entries,
+    check_latest_release_with_counter, redact_sensitive, sanitize_running_process_entries,
 };
 use crate::storage;
 
@@ -300,6 +300,7 @@ struct EngineInner {
     persist_lock: AsyncMutex<()>,
     operation_gen: AtomicU64,
     probe_gen: AtomicU64,
+    probe_owner_gen: AtomicU64,
     pending_persist_dirty: AtomicBool,
     imported_from_remontyash: AtomicBool,
     window_minimized: AtomicBool,
@@ -369,6 +370,7 @@ impl CitrusCoreEngine {
             persist_lock: AsyncMutex::new(()),
             operation_gen: AtomicU64::new(0),
             probe_gen: AtomicU64::new(0),
+            probe_owner_gen: AtomicU64::new(0),
             pending_persist_dirty: AtomicBool::new(false),
             imported_from_remontyash: AtomicBool::new(false),
             window_minimized: AtomicBool::new(false),
@@ -996,16 +998,23 @@ impl CitrusCoreEngine {
                     s.update_status = "Проверка…".into();
                 })
                 .await;
-            match check_latest_release().await {
+            let min_counter = inner.state.read().await.last_release_counter;
+            match check_latest_release_with_counter(min_counter).await {
                 Ok(res) => {
-                    inner
+                    let counter_bumped = inner
                         .mutate_state(|s| {
                             s.update_checking = false;
                             s.update_available_tag = res.tag.clone();
                             s.latest_release_url = Some(res.release_url.clone());
                             s.update_status = res.status_label.clone();
+                            let prev = s.last_release_counter;
+                            s.last_release_counter = s.last_release_counter.max(res.manifest_counter);
+                            s.last_release_counter > prev
                         })
                         .await;
+                    if counter_bumped {
+                        inner.persist_async(true);
+                    }
                     let msg = if let Some(tag) = res.tag {
                         format!("Найдено обновление: {tag}")
                     } else {
@@ -1014,6 +1023,14 @@ impl CitrusCoreEngine {
                     inner.push_log("core", LogLevel::Info, &msg).await;
                 }
                 Err(err) => {
+                    let lvl = match err {
+                        crate::security::UpdateError::BadSignature
+                        | crate::security::UpdateError::DowngradeDetected
+                        | crate::security::UpdateError::MissingManifest
+                        | crate::security::UpdateError::ManifestVersionMismatch
+                        | crate::security::UpdateError::MissingSha256 => LogLevel::Error,
+                        _ => LogLevel::Warn,
+                    };
                     inner
                         .mutate_state(|s| {
                             s.update_checking = false;
@@ -1021,7 +1038,7 @@ impl CitrusCoreEngine {
                         })
                         .await;
                     inner
-                        .push_log("core", LogLevel::Warn, &format!("Проверка обновлений: {err}"))
+                        .push_log("core", lvl, &format!("Проверка обновлений: {err}"))
                         .await;
                 }
             }
@@ -1245,13 +1262,27 @@ impl CitrusCoreEngine {
                 }
             }
 
+            const MAX_BACKUP_FILE_BYTES: u64 = 16 * 1024 * 1024;
             let res = tokio::task::spawn_blocking(
                 move || -> Result<crate::model::PersistedAppData, String> {
+                    use std::io::Read;
                     let passphrase = ZeroizeString(passphrase);
                     if !AssetIntegrity::is_regular_non_reparse_file(&src) {
                         return Err("Файл резервной копии недоступен".into());
                     }
-                    let bytes = fs::read(&src).map_err(|e| e.to_string())?;
+                    let meta = fs::metadata(&src).map_err(|e| e.to_string())?;
+                    if meta.len() == 0 || meta.len() > MAX_BACKUP_FILE_BYTES {
+                        return Err("Размер файла резервной копии превышает лимит 16 МБ".into());
+                    }
+                    let mut file = fs::File::open(&src).map_err(|e| e.to_string())?;
+                    let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+                    file.by_ref()
+                        .take(MAX_BACKUP_FILE_BYTES + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|e| e.to_string())?;
+                    if bytes.len() as u64 > MAX_BACKUP_FILE_BYTES {
+                        return Err("Размер файла резервной копии превышает лимит 16 МБ".into());
+                    }
                     let pt = ZeroizeVec(
                         BackupCrypto::decrypt(&bytes, &passphrase.0).map_err(|e| e.to_string())?,
                     );
@@ -1264,32 +1295,7 @@ impl CitrusCoreEngine {
                     let node_count = data.nodes.len();
                     inner
                         .mutate_state(|s| {
-                            let next_subs: Vec<Subscription> =
-                                data.subscriptions.iter().map(|x| x.to_runtime()).collect();
-                            let next_nodes: Vec<ServerNode> =
-                                data.nodes.iter().map(|x| x.to_runtime()).collect();
-                            let sel = if next_nodes.iter().any(|n| n.id == data.selected_node_id) {
-                                data.selected_node_id.clone()
-                            } else {
-                                next_nodes.first().map(|n| n.id.clone()).unwrap_or_default()
-                            };
-                            s.subscriptions = next_subs;
-                            s.nodes = next_nodes;
-                            s.selected_node_id = sel.clone();
-                            s.inspected_node_id = sel;
-                            s.favorite_ids = data.favorite_ids.iter().cloned().collect();
-                            s.rules = data.rules.iter().map(|r| r.to_runtime()).collect();
-                            if let Some(d) = DnsPreset::from_name(&data.dns_preset) {
-                                s.dns_preset = d;
-                            }
-                            s.custom_doh_url = data.custom_doh_url;
-                            if let Some(g) = AutoGoal::from_name(&data.auto_goal) {
-                                s.auto_goal = g;
-                            }
-                            s.manual_node_pinned = data.manual_node_pinned;
-                            s.fragment_enabled = data.fragment_enabled;
-                            s.sing_mux_enabled = data.sing_mux_enabled;
-                            s.transfer_check_enabled = data.transfer_check_enabled;
+                            apply_persisted_backup_fields(s, data);
                             s.status_notice = Some(format!("Импортирован бэкап: {node_count} серверов"));
                         })
                         .await;
@@ -1326,6 +1332,7 @@ impl CitrusCoreEngine {
                     LogFilter::All => true,
                     LogFilter::Info => log.level == LogLevel::Info,
                     LogFilter::Warn => log.level == LogLevel::Warn,
+                    LogFilter::Error => log.level == LogLevel::Error,
                 };
                 let q_ok = q.is_empty()
                     || log.message.to_lowercase().contains(&q)
@@ -1742,7 +1749,7 @@ impl CitrusCoreEngine {
         }
     }
 
-    fn update_and_maybe_restart<F>(&self, f: F, restart: bool)
+    pub fn update_and_maybe_restart<F>(&self, f: F, restart: bool)
     where
         F: FnOnce(&mut VpnUiState) + Send + 'static,
     {
@@ -2026,6 +2033,7 @@ impl EngineInner {
             next.flute_strength = p.flute_strength;
             next.graphics_mode =
                 GraphicsMode::from_name(&p.graphics_mode).unwrap_or(GraphicsMode::Auto);
+            next.last_release_counter = p.last_release_counter;
         } else {
             next.connection_mode = if elevated || svc_avail {
                 ConnectionMode::VpnTun
@@ -2673,7 +2681,11 @@ impl EngineInner {
                 break;
             }
             if !pid_verified {
-                pid_verified = storage::is_loopback_tcp_port_owned_by_pid(active_ctrl, spawned_pid);
+                pid_verified = tokio::task::spawn_blocking(move || {
+                    storage::is_loopback_tcp_port_owned_by_pid(active_ctrl, spawned_pid)
+                })
+                .await
+                .unwrap_or(false);
                 if !pid_verified && svc_available {
                     let ipc_p = Arc::clone(&self.ipc);
                     pid_verified = tokio::task::spawn_blocking(move || {
@@ -3437,6 +3449,20 @@ impl EngineInner {
                 .await
                 .ok()?
                 .ok()?;
+            // If probe_gen bumped while `start_probe` was running, stop it directly before
+            // touching shared state so it can never leak as an orphan.
+            if self.closed.load(Ordering::Relaxed)
+                || self.probe_gen.load(Ordering::SeqCst) != op_gen
+                || self.state.read().await.status != VpnStatus::Disconnected
+            {
+                let ipc_cleanup = Arc::clone(&self.ipc);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = ipc_cleanup.stop_probe();
+                })
+                .await;
+                return None;
+            }
+            self.probe_owner_gen.store(op_gen, Ordering::SeqCst);
             self.using_service_probe.store(true, Ordering::Relaxed);
             if self.closed.load(Ordering::Relaxed)
                 || self.probe_gen.load(Ordering::SeqCst) != op_gen
@@ -3508,14 +3534,35 @@ impl EngineInner {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
-        let Ok(child) = cmd.spawn() else {
+        let Ok(mut child) = cmd.spawn() else {
             let _ = fs::remove_file(&probe_cfg);
             return None;
         };
         let pid = child.id() as u64;
+        // If probe_gen bumped while spawning, terminate this exact child immediately.
+        if self.closed.load(Ordering::Relaxed)
+            || self.probe_gen.load(Ordering::SeqCst) != op_gen
+            || self.state.read().await.status != VpnStatus::Disconnected
+        {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&probe_cfg);
+            })
+            .await;
+            return None;
+        }
+        self.probe_owner_gen.store(op_gen, Ordering::SeqCst);
         self.using_service_probe.store(false, Ordering::Relaxed);
         *self.probe_proc.lock().unwrap() = Some(child);
         *self.probe_creds.lock().unwrap() = (port, secret.clone());
+        if self.closed.load(Ordering::Relaxed)
+            || self.probe_gen.load(Ordering::SeqCst) != op_gen
+            || self.state.read().await.status != VpnStatus::Disconnected
+        {
+            self.stop_probe_core_if_gen(op_gen).await;
+            return None;
+        }
 
         let mut pid_ok = false;
         for _ in 0..30 {
@@ -3527,7 +3574,11 @@ impl EngineInner {
                 return None;
             }
             if !pid_ok {
-                pid_ok = storage::is_loopback_tcp_port_owned_by_pid(port, pid);
+                pid_ok = tokio::task::spawn_blocking(move || {
+                    storage::is_loopback_tcp_port_owned_by_pid(port, pid)
+                })
+                .await
+                .unwrap_or(false);
             }
             if pid_ok
                 && self
@@ -3544,12 +3595,17 @@ impl EngineInner {
     }
 
     async fn stop_probe_core_if_gen(&self, expected_gen: u64) {
-        if self.probe_gen.load(Ordering::SeqCst) == expected_gen {
+        let owns = self
+            .probe_owner_gen
+            .compare_exchange(expected_gen, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        if owns || self.probe_gen.load(Ordering::SeqCst) == expected_gen {
             self.stop_probe_core_async().await;
         }
     }
 
     async fn stop_probe_core_async(&self) {
+        self.probe_owner_gen.store(0, Ordering::SeqCst);
         let was_svc = self.using_service_probe.swap(false, Ordering::Relaxed);
         let child_opt = self.probe_proc.lock().unwrap().take();
         *self.probe_creds.lock().unwrap() = (0, String::new());
@@ -3568,6 +3624,7 @@ impl EngineInner {
     }
 
     fn stop_probe_core_blocking(&self) {
+        self.probe_owner_gen.store(0, Ordering::SeqCst);
         let was_svc = self.using_service_probe.swap(false, Ordering::Relaxed);
         if was_svc {
             let _ = self.ipc.stop_probe();
@@ -4161,7 +4218,8 @@ impl EngineInner {
         }
         let ipc_ks = Arc::clone(&self.ipc);
         let res = tokio::task::spawn_blocking(move || {
-            if !ipc_ks.is_available(false) {
+            // Bypass the 5s availability cache so kill switch disengage never skips cleanup.
+            if !ipc_ks.is_available(true) {
                 return Ok(false);
             }
             ipc_ks.disengage_kill_switch()
@@ -4362,6 +4420,74 @@ fn measure_tcp_delay(host: &str, port: u16) -> Option<i32> {
     Some(start.elapsed().as_millis().max(1) as i32)
 }
 
+pub(crate) fn apply_persisted_backup_fields(
+    s: &mut VpnUiState,
+    data: crate::model::PersistedAppData,
+) {
+    let next_subs: Vec<Subscription> =
+        data.subscriptions.iter().map(|x| x.to_runtime()).collect();
+    let next_nodes: Vec<ServerNode> = data.nodes.iter().map(|x| x.to_runtime()).collect();
+    let sel = if next_nodes.iter().any(|n| n.id == data.selected_node_id) {
+        data.selected_node_id.clone()
+    } else {
+        next_nodes.first().map(|n| n.id.clone()).unwrap_or_default()
+    };
+    s.subscriptions = next_subs;
+    s.nodes = next_nodes;
+    s.selected_node_id = sel.clone();
+    s.inspected_node_id = sel;
+    s.favorite_ids = data.favorite_ids.iter().cloned().collect();
+    s.rules = data.rules.iter().map(|r| r.to_runtime()).collect();
+    if let Some(cm) = ConnectionMode::from_name(&data.connection_mode) {
+        s.connection_mode = cm;
+    }
+    if let Some(rm) = RoutingMode::from_name(&data.routing_mode) {
+        s.routing_mode = rm;
+    }
+    if let Some(d) = DnsPreset::from_name(&data.dns_preset) {
+        s.dns_preset = d;
+    }
+    s.fake_ip_enabled = data.fake_ip_enabled;
+    if let Some(ts) = TunStack::from_name(&data.tun_stack) {
+        s.tun_stack = ts;
+    }
+    s.kill_switch_enabled = data.kill_switch_enabled;
+    s.allow_lan_in_kill_switch = data.allow_lan_in_kill_switch;
+    s.adblock_enabled = data.adblock_enabled;
+    s.reject_insecure_tls = data.reject_insecure_tls;
+    s.allow_insecure_http_subscriptions = data.allow_insecure_http_subscriptions;
+    s.auto_update_subscriptions = data.auto_update_subscriptions;
+    if let Some(fp) = ClientFingerprint::from_name(&data.fingerprint) {
+        s.fingerprint = fp;
+    }
+    s.auto_connect_on_start = data.auto_connect_on_start;
+    s.auto_fastest_enabled = data.auto_fastest_enabled;
+    if let Some(g) = AutoGoal::from_name(&data.auto_goal) {
+        s.auto_goal = g;
+    }
+    s.manual_node_pinned = data.manual_node_pinned;
+    s.fixed_mixed_port = if (1024..=65535).contains(&data.fixed_mixed_port) {
+        data.fixed_mixed_port as u16
+    } else {
+        0
+    };
+    s.allow_lan_enabled = data.allow_lan_enabled;
+    s.lan_port = if (1024..=65535).contains(&data.lan_port) {
+        data.lan_port as u16
+    } else {
+        0
+    };
+    s.lan_password = data.lan_password;
+    s.custom_doh_url = data.custom_doh_url;
+    s.fragment_enabled = data.fragment_enabled;
+    s.sing_mux_enabled = data.sing_mux_enabled;
+    s.transfer_check_enabled = data.transfer_check_enabled;
+    if !data.selected_zapret_preset.is_empty() {
+        s.selected_zapret_preset = data.selected_zapret_preset;
+    }
+    s.last_release_counter = s.last_release_counter.max(data.last_release_counter);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4427,5 +4553,65 @@ mod tests {
 
         assert!(is_subscription_feed_input("https://panel.example.com/sub/abc"));
         assert!(!is_subscription_feed_input("https://user:pass@proxy.example.com:443"));
+    }
+
+    #[test]
+    fn backup_restore_applies_all_security_and_mode_fields() {
+        let backup = crate::model::PersistedAppData {
+            connection_mode: "SystemProxy".into(),
+            routing_mode: "RuBlocked".into(),
+            dns_preset: "Quad9".into(),
+            fake_ip_enabled: false,
+            tun_stack: "Gvisor".into(),
+            kill_switch_enabled: true,
+            allow_lan_in_kill_switch: false,
+            adblock_enabled: false,
+            reject_insecure_tls: false,
+            allow_insecure_http_subscriptions: true,
+            auto_update_subscriptions: false,
+            fingerprint: "Firefox".into(),
+            auto_connect_on_start: true,
+            auto_fastest_enabled: false,
+            fixed_mixed_port: 17891,
+            allow_lan_enabled: true,
+            lan_port: 17892,
+            lan_password: "secret-lan-password".into(),
+            selected_zapret_preset: "general (ALT)".into(),
+            last_release_counter: 42,
+            ..Default::default()
+        };
+        let mut st = VpnUiState::default();
+        apply_persisted_backup_fields(&mut st, backup);
+        assert_eq!(st.connection_mode, ConnectionMode::SystemProxy);
+        assert_eq!(st.routing_mode, RoutingMode::RuBlocked);
+        assert_eq!(st.dns_preset, DnsPreset::Quad9);
+        assert!(!st.fake_ip_enabled);
+        assert_eq!(st.tun_stack, TunStack::Gvisor);
+        assert!(st.kill_switch_enabled);
+        assert!(!st.allow_lan_in_kill_switch);
+        assert!(!st.adblock_enabled);
+        assert!(!st.reject_insecure_tls);
+        assert!(st.allow_insecure_http_subscriptions);
+        assert!(!st.auto_update_subscriptions);
+        assert_eq!(st.fingerprint, ClientFingerprint::Firefox);
+        assert!(st.auto_connect_on_start);
+        assert!(!st.auto_fastest_enabled);
+        assert_eq!(st.fixed_mixed_port, 17891);
+        assert!(st.allow_lan_enabled);
+        assert_eq!(st.lan_port, 17892);
+        assert_eq!(st.lan_password, "secret-lan-password");
+        assert_eq!(st.selected_zapret_preset, "general (ALT)");
+        assert_eq!(st.last_release_counter, 42);
+    }
+
+    #[test]
+    fn log_error_level_and_filter_roundtrip() {
+        assert_eq!(LogLevel::Error.label(), "ERROR");
+        assert_eq!(LogFilter::Error.label(), "ERROR");
+        assert!(LogFilter::ALL.contains(&LogFilter::Error));
+        let json = serde_json::to_string(&LogLevel::Error).unwrap();
+        assert_eq!(json, "\"ERROR\"");
+        let back: LogLevel = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, LogLevel::Error);
     }
 }

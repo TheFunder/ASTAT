@@ -242,6 +242,10 @@ pub fn is_disallowed_ssrf_ip(addr: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_disallowed_ipv4_octets(v4.octets());
             }
+            // Deprecated IPv4-compatible IPv6 ::a.b.c.d (RFC 4291) e.g. ::127.0.0.1
+            if b[0..12] == [0u8; 12] {
+                return true;
+            }
             // NAT64 64:ff9b::/96, 6to4 2002::/16, Teredo 2001:0000::/32, Doc 2001:0db8::/32
             if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B {
                 return true;
@@ -300,7 +304,13 @@ pub fn validate_subscription_uri(
         return Err(ParserError::InvalidUrl("Недопустимый хост подписки".into()));
     }
     let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".lan")
+    {
         return Err(ParserError::InvalidUrl("Локальные адреса подписок запрещены".into()));
     }
     let is_ip_literal = host.contains(':') || IPV4_CANON_RE.is_match(host);
@@ -376,6 +386,8 @@ pub fn is_valid_broker_url(raw: &str) -> bool {
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
         || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".lan")
     {
         return false;
     }
@@ -847,6 +859,12 @@ fn parse_query(query: Option<&str>) -> BTreeMap<String, String> {
 }
 
 fn parse_url_safe(raw: &str) -> Option<Url> {
+    if raw
+        .chars()
+        .any(|c| matches!(c, '\t' | '\r' | '\n' | '\\' | '\0') || (c as u32) < 0x20 || c as u32 == 0x7F)
+    {
+        return None;
+    }
     Url::parse(&raw.replace(' ', "%20")).ok()
 }
 
@@ -2412,7 +2430,15 @@ pub fn parse_remontyash_connect_config(path: &Path) -> Option<RemontyashImportBu
         .filter_map(|o| {
             let id = jstr(o, "id")?.to_owned();
             let name = jstr(o, "name").unwrap_or("Подписка").to_owned();
-            let url = jstr(o, "url").unwrap_or("").to_owned();
+            let raw_url = jstr(o, "url").unwrap_or("").trim().to_owned();
+            let url = if raw_url.is_empty() {
+                String::new()
+            } else if validate_subscription_uri(&raw_url, false, true).is_ok() {
+                raw_url
+            } else {
+                // Reject non-HTTPS / SSRF subscription URLs from legacy configs.
+                return None;
+            };
             let used = ji64(o, "used_bytes").unwrap_or(0) as f32;
             let total = ji64(o, "total_bytes").unwrap_or(0) as f32;
             let interval = o
@@ -2855,30 +2881,35 @@ pub fn render_qr_png_bytes(content: &str, size_px: u32) -> Result<Vec<u8>, Parse
 
 pub fn save_qr_png(content: &str, dest: &Path, size_px: u32) -> Result<(), ParserError> {
     let bytes = render_qr_png_bytes(content, size_px)?;
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-        && !parent.exists()
-    {
-        fs::create_dir_all(parent).map_err(|e| ParserError::Qr(e.to_string()))?;
-    }
-    fs::write(dest, bytes).map_err(|e| ParserError::Qr(e.to_string()))
+    crate::storage::write_protected_file(dest, &bytes, false)
+        .map_err(|e| ParserError::Qr(e.to_string()))
 }
 
 pub fn decode_qr_from_png_bytes(bytes: &[u8]) -> Result<String, ParserError> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_QR_IMAGE_BYTES {
         return Err(ParserError::Qr("Размер изображения превышает лимит 16 МБ".into()));
     }
-    let img = image::load_from_memory_with_format(bytes, ImageFormat::Png)
-        .map_err(|_| ParserError::Qr("Не удалось прочитать изображение QR (PNG)".into()))?;
-    if img.width() == 0
-        || img.height() == 0
-        || img.width() > MAX_QR_IMAGE_DIM
-        || img.height() > MAX_QR_IMAGE_DIM
-    {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_QR_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_QR_IMAGE_DIM);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+
+    let mut dim_reader = image::ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
+    dim_reader.limits(limits.clone());
+    let (w, h) = dim_reader
+        .into_dimensions()
+        .map_err(|_| ParserError::Qr("Недопустимый заголовок или превышено разрешение QR (PNG)".into()))?;
+    if w == 0 || h == 0 || w > MAX_QR_IMAGE_DIM || h > MAX_QR_IMAGE_DIM {
         return Err(ParserError::Qr(format!(
             "Разрешение изображения превышает лимит {MAX_QR_IMAGE_DIM}px"
         )));
     }
+
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
+    reader.limits(limits);
+    let img = reader
+        .decode()
+        .map_err(|_| ParserError::Qr("Не удалось прочитать изображение QR (PNG)".into()))?;
     let gray = img.to_luma8();
     let mut prepared = rqrr::PreparedImage::prepare(gray);
     let grids = prepared.detect_grids();
@@ -3043,5 +3074,48 @@ proxies:
 
         assert!(is_non_canonical_ipv4_literal("0X7f000001"));
         assert!(validate_subscription_uri("https://0X7f000001/sub", false, true).is_err());
+    }
+
+    #[test]
+    fn v701_ssrf_url_smuggling_and_png_bomb_guards() {
+        // .internal, .home.arpa, .lan and deprecated IPv4-compatible IPv6 ::127.0.0.1
+        assert!(validate_subscription_uri("https://meta.internal/sub", false, true).is_err());
+        assert!(validate_subscription_uri("https://router.home.arpa/sub", false, true).is_err());
+        assert!(validate_subscription_uri("https://box.lan/sub", false, true).is_err());
+        assert!(is_disallowed_ssrf_ip(IpAddr::V6("::127.0.0.1".parse().unwrap())));
+        assert!(is_disallowed_ssrf_ip(IpAddr::V6("::10.0.0.1".parse().unwrap())));
+        assert!(validate_subscription_uri("https://[::127.0.0.1]/sub", false, false).is_err());
+
+        // Control chars & backslashes rejected in parse_url_safe.
+        assert!(parse_url_safe("vless://u@host:443#ok").is_some());
+        assert!(parse_url_safe("vless://u@host\t:443#bad").is_none());
+        assert!(parse_url_safe("vless://u@host\r\n:443#bad").is_none());
+        assert!(parse_url_safe("vless://u@evil\\@good:443#bad").is_none());
+
+        // Minimal valid PNG signature + IHDR claiming 10000x10000 (decompression bomb).
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG magic
+        bomb.extend_from_slice(&13u32.to_be_bytes()); // IHDR len
+        bomb.extend_from_slice(b"IHDR");
+        bomb.extend_from_slice(&10_000u32.to_be_bytes()); // width
+        bomb.extend_from_slice(&10_000u32.to_be_bytes()); // height
+        bomb.extend_from_slice(&[8, 6, 0, 0, 0]); // bit depth, color type, comp, filter, interlace
+        bomb.extend_from_slice(&[0, 0, 0, 0]); // CRC (ignored by dimension read or rejected safely)
+        assert!(decode_qr_from_png_bytes(&bomb).is_err());
+
+        // RemontyashConnect import rejects unsafe subscription URLs.
+        let tmp = std::env::temp_dir().join(format!("astat-rc-ssrf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let rc = tmp.join("config.json");
+        fs::write(
+            &rc,
+            r#"{"subscriptions":[{"id":"s1","name":"Bad","url":"http://127.0.0.1:8080/sub"},{"id":"s2","name":"Bad2","url":"https://secret.internal/sub"},{"id":"s3","name":"Good","url":"https://panel.example.com/sub"}]}"#,
+        )
+        .unwrap();
+        let bundle = parse_remontyash_connect_config(&rc).expect("parse config");
+        assert_eq!(bundle.subscriptions.len(), 1);
+        assert_eq!(bundle.subscriptions[0].id, "s3");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

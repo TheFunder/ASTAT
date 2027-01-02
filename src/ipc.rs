@@ -404,7 +404,9 @@ impl ServiceIpcClient {
 
     pub fn ping(&self, timeout: Duration) -> Result<bool, ServiceIpcError> {
         let r = self.call(METHOD_PING, json!({}), Some(timeout))?;
-        Ok(get_bool(&r, "pong") && get_i64(&r, "protocol") == PROTOCOL_VERSION)
+        Ok(get_bool(&r, "pong")
+            && get_i64(&r, "protocol") == PROTOCOL_VERSION
+            && get_str(&r, "service") == "ASTATService")
     }
 
     pub fn status(&self) -> Result<ServiceStatus, ServiceIpcError> {
@@ -466,11 +468,19 @@ impl ServiceIpcClient {
                 }),
             );
         }
-        let r = self.call(
+        let r = match self.call(
             METHOD_VPN_START,
             Value::Object(params),
-            Some(Duration::from_secs(15)),
-        )?;
+            Some(Duration::from_secs(35)),
+        ) {
+            Ok(resp) => resp,
+            Err(err) => {
+                if err.code == ERR_TIMEOUT {
+                    let _ = self.stop_vpn();
+                }
+                return Err(err);
+            }
+        };
         Ok(VpnStartResult {
             pid: get_u64(&r, "pid"),
             controller_port: get_u16(&r, "controllerPort"),
@@ -615,6 +625,182 @@ impl NamedPipeTransport {
 }
 
 #[cfg(windows)]
+fn query_astat_service_pid() -> Option<u32> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ServiceStatusProcess {
+        dw_service_type: u32,
+        dw_current_state: u32,
+        dw_controls_accepted: u32,
+        dw_win32_exit_code: u32,
+        dw_service_specific_exit_code: u32,
+        dw_check_point: u32,
+        dw_wait_hint: u32,
+        dw_process_id: u32,
+        dw_service_flags: u32,
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenSCManagerW(
+            lp_machine_name: *const u16,
+            lp_database_name: *const u16,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        fn OpenServiceW(
+            h_sc_manager: *mut c_void,
+            lp_service_name: *const u16,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        fn QueryServiceStatusEx(
+            h_service: *mut c_void,
+            info_level: u32,
+            lp_buffer: *mut u8,
+            cb_buf_size: u32,
+            pcb_bytes_needed: *mut u32,
+        ) -> i32;
+        fn CloseServiceHandle(h_sc_object: *mut c_void) -> i32;
+    }
+
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SC_STATUS_PROCESS_INFO: u32 = 0;
+    const SERVICE_RUNNING: u32 = 4;
+
+    let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if scm.is_null() {
+        return None;
+    }
+    let name_w: Vec<u16> = "ASTATService"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let svc = unsafe { OpenServiceW(scm, name_w.as_ptr(), SERVICE_QUERY_STATUS) };
+    if svc.is_null() {
+        unsafe {
+            let _ = CloseServiceHandle(scm);
+        }
+        return None;
+    }
+    let mut status = ServiceStatusProcess::default();
+    let mut needed: u32 = 0;
+    let ok = unsafe {
+        QueryServiceStatusEx(
+            svc,
+            SC_STATUS_PROCESS_INFO,
+            (&mut status as *mut ServiceStatusProcess).cast(),
+            std::mem::size_of::<ServiceStatusProcess>() as u32,
+            &mut needed,
+        )
+    };
+    unsafe {
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+    }
+    if ok == 0 {
+        return None;
+    }
+    if status.dw_current_state == SERVICE_RUNNING && status.dw_process_id != 0 {
+        Some(status.dw_process_id)
+    } else {
+        Some(0)
+    }
+}
+
+#[cfg(windows)]
+fn is_local_system_astat_service_pid(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::core::PWSTR;
+
+    let Ok(proc_h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let mut ok_sid = false;
+    let mut token = HANDLE::default();
+    if unsafe { OpenProcessToken(proc_h, TOKEN_QUERY, &mut token) }.is_ok() {
+        let mut needed = 0u32;
+        unsafe {
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        }
+        if needed >= std::mem::size_of::<TOKEN_USER>() as u32 {
+            let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+            let buf_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
+            if unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    Some(buf.as_mut_ptr().cast()),
+                    buf_bytes,
+                    &mut needed,
+                )
+            }
+            .is_ok()
+            {
+                let tu = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+                let mut sid_pwstr = PWSTR::null();
+                if unsafe { ConvertSidToStringSidW(tu.User.Sid, &mut sid_pwstr) }.is_ok() {
+                    if let Ok(s) = unsafe { sid_pwstr.to_string() } {
+                        ok_sid = s == "S-1-5-18"; // LocalSystem
+                    }
+                    unsafe {
+                        let _ = LocalFree(Some(HLOCAL(sid_pwstr.0.cast())));
+                    }
+                }
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+    }
+    let mut name_buf = vec![0u16; 512];
+    let mut name_len = name_buf.len() as u32;
+    let ok_name = unsafe {
+        QueryFullProcessImageNameW(
+            proc_h,
+            PROCESS_NAME_WIN32,
+            PWSTR(name_buf.as_mut_ptr()),
+            &mut name_len,
+        )
+    }
+    .is_ok()
+        && {
+            let full = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            full.to_ascii_lowercase().ends_with(r"\astat_service.exe")
+        };
+    unsafe {
+        let _ = CloseHandle(proc_h);
+    }
+    ok_sid && ok_name
+}
+
+#[cfg(windows)]
+fn verify_pipe_server_identity(raw_handle: *mut std::ffi::c_void) -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    let mut server_pid: u32 = 0;
+    if unsafe { GetNamedPipeServerProcessId(HANDLE(raw_handle), &mut server_pid) }.is_err()
+        || server_pid == 0
+    {
+        return false;
+    }
+    // Primary check: authoritative Windows SCM PID for ASTATService (works unprivileged).
+    if let Some(scm_pid) = query_astat_service_pid() {
+        return scm_pid != 0 && server_pid == scm_pid;
+    }
+    // Fallback when SCM cannot be queried: require LocalSystem + astat_service.exe.
+    is_local_system_astat_service_pid(server_pid)
+}
+
+#[cfg(windows)]
 impl ServicePipeTransport for NamedPipeTransport {
     fn exchange(&self, request_line: &str, timeout: Duration) -> Result<String, ServiceIpcError> {
         use std::ffi::c_void;
@@ -630,13 +816,23 @@ impl ServicePipeTransport for NamedPipeTransport {
             fn CancelIoEx(h_file: *mut c_void, lp_overlapped: *const c_void) -> i32;
         }
 
+        struct ZeroizeVec(Vec<u8>);
+        impl Drop for ZeroizeVec {
+            fn drop(&mut self) {
+                crate::dpapi::secure_zero(&mut self.0);
+            }
+        }
+
         const ERROR_PIPE_BUSY_CODE: i32 = 231;
+        const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+        const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
         const MAX_SKIPPED_CR: usize = 4096;
 
-        let mut req_bytes = Vec::with_capacity(request_line.len() + 1);
-        req_bytes.extend_from_slice(request_line.as_bytes());
-        req_bytes.push(b'\n');
-        if req_bytes.len() > MAX_MESSAGE_BYTES {
+        let mut req_buf = Vec::with_capacity(request_line.len() + 1);
+        req_buf.extend_from_slice(request_line.as_bytes());
+        req_buf.push(b'\n');
+        let req_bytes = ZeroizeVec(req_buf);
+        if req_bytes.0.len() > MAX_MESSAGE_BYTES {
             return Err(ServiceIpcError::new(
                 ERR_INVALID_REQUEST,
                 Some("IPC request exceeds 1 MiB"),
@@ -654,6 +850,7 @@ impl ServicePipeTransport for NamedPipeTransport {
         std::thread::Builder::new()
             .name("astat-svc-ipc".into())
             .spawn(move || {
+                let req_bytes = req_bytes;
                 struct HandleClearGuard<'a>(&'a Mutex<Option<isize>>);
                 impl Drop for HandleClearGuard<'_> {
                     fn drop(&mut self) {
@@ -671,6 +868,7 @@ impl ServicePipeTransport for NamedPipeTransport {
                         .read(true)
                         .write(true)
                         .share_mode(0)
+                        .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
                         .open(&pipe_path)
                     {
                         Ok(f) => break f,
@@ -689,6 +887,15 @@ impl ServicePipeTransport for NamedPipeTransport {
                     }
                 };
 
+                // Fail closed if the pipe server is not the authoritative LocalSystem ASTATService.
+                if !verify_pipe_server_identity(pipe.as_raw_handle()) {
+                    let _ = tx.send(Err(ServiceIpcError::new(
+                        ERR_TRANSPORT,
+                        Some("pipe server identity verification failed"),
+                    )));
+                    return;
+                }
+
                 // Clear slot before `pipe` drops (reverse declaration order) so `CancelIoEx`
                 // cannot race against `CloseHandle`/handle reuse.
                 let _clear_guard = HandleClearGuard(&active_handle_w);
@@ -705,7 +912,7 @@ impl ServicePipeTransport for NamedPipeTransport {
                 if timed_out_w.load(Ordering::SeqCst) {
                     return;
                 }
-                if let Err(e) = pipe.write_all(&req_bytes).and_then(|_| pipe.flush()) {
+                if let Err(e) = pipe.write_all(&req_bytes.0).and_then(|_| pipe.flush()) {
                     if timed_out_w.load(Ordering::SeqCst) {
                         return;
                     }
@@ -962,5 +1169,39 @@ mod tests {
         let client = ServiceIpcClient::new(noop);
         assert!(client.start_zapret("../evil").is_err());
         assert!(client.start_zapret("service").is_err());
+    }
+
+    #[test]
+    fn ipc_ping_checks_service_name_and_vpn_start_stops_on_timeout() {
+        let wrong_service = Arc::new(MockTransport {
+            seen_methods: Mutex::new(Vec::new()),
+            handler: Box::new(|req| {
+                let v: Value = serde_json::from_str(req).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                Ok(json!({"id": id, "ok": true, "result": {"pong": true, "service": "FakeSvc", "protocol": 1}}).to_string())
+            }),
+        });
+        let client_bad = ServiceIpcClient::new(wrong_service);
+        assert!(!client_bad.ping(Duration::from_millis(200)).unwrap());
+
+        let timeout_transport = Arc::new(MockTransport {
+            seen_methods: Mutex::new(Vec::new()),
+            handler: Box::new(|req| {
+                let v: Value = serde_json::from_str(req).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                match v["method"].as_str().unwrap() {
+                    METHOD_VPN_START => Err(ServiceIpcError::new(ERR_TIMEOUT, Some("timeout"))),
+                    METHOD_VPN_STOP => Ok(json!({"id": id, "ok": true, "result": {"stopped": true}}).to_string()),
+                    other => panic!("unexpected: {other}"),
+                }
+            }),
+        });
+        let client_to = ServiceIpcClient::new(timeout_transport.clone());
+        let err = client_to.start_vpn("{}", Some(19090), None).unwrap_err();
+        assert_eq!(err.code, ERR_TIMEOUT);
+        assert_eq!(
+            *timeout_transport.seen_methods.lock().unwrap(),
+            vec![METHOD_VPN_START.to_owned(), METHOD_VPN_STOP.to_owned()]
+        );
     }
 }

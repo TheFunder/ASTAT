@@ -265,6 +265,7 @@ fn render_logs_modal(
                 LogFilter::All => true,
                 LogFilter::Info => log.level == LogLevel::Info,
                 LogFilter::Warn => log.level == LogLevel::Warn,
+                LogFilter::Error => log.level == LogLevel::Error,
             };
             let q_ok = q.is_empty()
                 || log.message.to_lowercase().contains(&q)
@@ -286,7 +287,7 @@ fn render_logs_modal(
     let (cptw, _) = text.measure_text(cpy_lbl, FontRole::InterMedium, fpx, fpx * 1.2, None);
     let clr_w = (cltw + theme.dp(24.0)).round();
     let cpy_w = (cptw + theme.dp(24.0)).round();
-    let sw_w = theme.dp(170.0);
+    let sw_w = theme.dp(224.0);
     let inp_w = (iw - sw_w - clr_w - cpy_w - gap * 3.0).max(120.0);
 
     draw_input_field(dl, text, ui, InputId::LogSearch, ix, body_y, inp_w, bar_h, &vpn.log_search, "Поиск по тексту / модулю…", theme);
@@ -294,6 +295,7 @@ fn render_logs_modal(
         (LogFilter::All, "Все", UiAction::SetLogFilter(LogFilter::All)),
         (LogFilter::Info, "INFO", UiAction::SetLogFilter(LogFilter::Info)),
         (LogFilter::Warn, "WARN", UiAction::SetLogFilter(LogFilter::Warn)),
+        (LogFilter::Error, "ERROR", UiAction::SetLogFilter(LogFilter::Error)),
     ];
     draw_slim_switch(dl, text, ui, "modal_log_filter", ix + inp_w + gap, body_y, sw_w, bar_h, &log_opts, vpn.log_filter, 9.8, true, theme);
     draw_action_button(dl, text, ui, cpy_lbl, ix + inp_w + sw_w + gap * 2.0, body_y, Some(bar_h), theme.accent_connected, vpn.logs_copied, UiAction::CopyFilteredLogs, theme);
@@ -331,7 +333,11 @@ fn render_logs_modal(
         let mpx = theme.sp(10.0);
         for (idx, log) in filtered.iter().enumerate().take(last).skip(first) {
             let ry = inner_ly + idx as f32 * row_h - scroll_y;
-            let lvl_col = if log.level == LogLevel::Warn { theme.accent_warn } else { theme.text_secondary };
+            let lvl_col = match log.level {
+                LogLevel::Error => theme.accent_danger,
+                LogLevel::Warn => theme.accent_warn,
+                LogLevel::Info => theme.text_secondary,
+            };
             text.draw_text(dl, &log.time, ix + pad, ry + theme.dp(4.0), FontRole::JetBrainsMonoMedium, mpx, mpx * 1.2, theme.text_muted, None, None);
             let mut mx = ix + pad + theme.dp(58.0);
             mx += draw_mini_tag(dl, text, log.level.label(), mx, ry + theme.dp(2.0), lvl_col, 0.14, theme, 1.0) + theme.dp(6.0);

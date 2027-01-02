@@ -673,27 +673,27 @@ mod tests {
     fn tray_tooltip_and_menu_labels_match_status() {
         assert_eq!(
             tooltip_for_status(VpnStatus::Disconnected),
-            "ASTAT 7.0.0 — Не подключён"
+            format!("ASTAT {APP_VERSION} — Не подключён")
         );
         assert_eq!(
             tooltip_for_status(VpnStatus::Connecting),
-            "ASTAT 7.0.0 — Подключение…"
+            format!("ASTAT {APP_VERSION} — Подключение…")
         );
         assert_eq!(
             tooltip_for_status(VpnStatus::Connected),
-            "ASTAT 7.0.0 — Подключён"
+            format!("ASTAT {APP_VERSION} — Подключён")
         );
         assert_eq!(
             tooltip_for_status_and_stage(VpnStatus::Disconnected, "Загрузка профилей…"),
-            "ASTAT 7.0.0 — Загрузка профилей…"
+            format!("ASTAT {APP_VERSION} — Загрузка профилей…")
         );
         assert_eq!(
             tooltip_for_status_and_stage(VpnStatus::Disconnected, "Готов к работе"),
-            "ASTAT 7.0.0 — Не подключён"
+            format!("ASTAT {APP_VERSION} — Не подключён")
         );
         assert_eq!(
             tooltip_for_status_and_stage(VpnStatus::Connected, "Подготовка графики…"),
-            "ASTAT 7.0.0 — Подключён"
+            format!("ASTAT {APP_VERSION} — Подключён")
         );
         assert_eq!(connect_menu_label(VpnStatus::Disconnected), "Подключить");
         assert_eq!(

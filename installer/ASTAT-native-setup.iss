@@ -1,5 +1,5 @@
 #define MyAppName "ASTAT"
-#define MyAppVersion "7.0.0"
+#define MyAppVersion "7.0.1"
 #define MyAppPublisher "TheFunder"
 #define MyAppURL "https://github.com/TheFunder/ASTAT"
 #define MyAppExeName "ASTAT.exe"
@@ -13,7 +13,9 @@
 #define PocAppDir "..\..\astat-liquid-poc\build\compose\binaries\main\app\ASTAT"
 
 [Setup]
-; Keep exact same AppId as v5.x/v6.x/v7.0 Compose so upgrades replace previous versions cleanly in-place
+; Intentionally share the exact same AppId/DefaultDirName/ServiceName as v5.x/v6.3.1/v7.0.0
+; Compose & Native editions so in-place upgrades replace previous versions cleanly
+; (only one ASTATService / ASTAT install may exist on a machine at a time).
 AppId={{8D6B4A31-9C2F-4E7A-A142-F921A0E4C102}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
@@ -98,26 +100,14 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{a
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\app_icon.ico"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall shellexec
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall shellexec runasoriginaluser
 
 [UninstallRun]
-; Disengage WFP Kill Switch FIRST before stopping and deleting ASTATService
-Filename: "{app}\core\{#ServiceExeName}"; Parameters: "--disengage-ks"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "DisengageKillSwitchSvc"
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--disengage-ks"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "DisengageKillSwitchApp"
-Filename: "{sys}\sc.exe"; Parameters: "stop {#ServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "StopASTATService"
-Filename: "{sys}\sc.exe"; Parameters: "delete {#ServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteASTATService"
 ; Clean up any leftover legacy scheduled tasks from v6.x
+; (KS disengage, waiting for ASTATService SERVICE_STOPPED before delete, and scoped
+;  process/WinDivert cleanup are executed in CurUninstallStepChanged(usUninstall).)
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""ASTATElevated"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveElevated"
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""ASTATAutostart"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAutostart"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden waituntilterminated; RunOnceId: "KillApp"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM citrus.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillCitrus"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM vkturn-client.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillVkTurn"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM winws2.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillZapret"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM winws.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillZapretLegacy"
-Filename: "{sys}\sc.exe"; Parameters: "stop WinDivert"; Flags: runhidden waituntilterminated; RunOnceId: "StopWinDivert"
-Filename: "{sys}\sc.exe"; Parameters: "delete WinDivert"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteWinDivert"
-Filename: "{sys}\sc.exe"; Parameters: "stop WinDivert14"; Flags: runhidden waituntilterminated; RunOnceId: "StopWinDivert14"
-Filename: "{sys}\sc.exe"; Parameters: "delete WinDivert14"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteWinDivert14"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\app"
@@ -352,6 +342,55 @@ begin
     Result := True;
 end;
 
+function PsEscape(const S: String): String;
+begin
+  Result := S;
+  StringChangeEx(Result, '''', '''''', True);
+end;
+
+procedure KillProcessesUnderDir(const BaseDir: String);
+var
+  DirNorm, PsCmd: String;
+  ResultCode: Integer;
+begin
+  DirNorm := AddBackslash(RemoveBackslashUnlessRoot(BaseDir));
+  PsCmd := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ' +
+    '"$d=''' + PsEscape(DirNorm) + '''; ' +
+    'Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) } | ' +
+    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"';
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure StopDeleteWinDivertIfOwned(const BaseDir: String);
+var
+  DirNorm, PsCmd: String;
+  ResultCode: Integer;
+begin
+  DirNorm := AddBackslash(RemoveBackslashUnlessRoot(BaseDir));
+  PsCmd := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ' +
+    '"$d=''' + PsEscape(DirNorm) + '''; ' +
+    'foreach ($n in ''WinDivert'',''WinDivert14'') { ' +
+    '$s = Get-CimInstance Win32_SystemDriver -Filter (''Name='''''' + $n + '''''''') -ErrorAction SilentlyContinue; ' +
+    'if ($s -and $s.PathName) { ' +
+    '$p = $s.PathName.Trim(''"''); if ($p.StartsWith(''\??\'')) { $p = $p.Substring(4) }; ' +
+    'if ($p.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase)) { ' +
+    'sc.exe stop $n | Out-Null; sc.exe delete $n | Out-Null } } }"';
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure DisengageKillSwitchBeforeStop(const AppDir: String);
+var
+  SvcExe, AppExe: String;
+  ResultCode: Integer;
+begin
+  SvcExe := AppDir + '\core\{#ServiceExeName}';
+  AppExe := AppDir + '\{#MyAppExeName}';
+  if FileExists(SvcExe) then
+    Exec(SvcExe, '--disengage-ks', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+  else if FileExists(AppExe) then
+    Exec(AppExe, '--disengage-ks', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
@@ -365,107 +404,173 @@ begin
     Exit;
   end;
 
-  // Stop existing ASTATService and legacy helper service before replacing files
+  // 1. Disengage WFP Kill Switch FIRST before stopping/killing ASTATService or citrus.exe
+  DisengageKillSwitchBeforeStop(AppDir);
+
+  // 2. Stop existing ASTATService (wait for SERVICE_STOPPED) and legacy helper service
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   WaitForServiceStopped('{#ServiceName}', 5000);
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#OldHelperServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  WaitForServiceStopped('{#OldHelperServiceName}', 3000);
   Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#OldHelperServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE_64, 'SOFTWARE\ASTAT\Helper');
 
-  // Stop v6.3.1 / v7.0.0 processes
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#OldAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM ASTAT-Liquid-PoC.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#ServiceExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM citrus.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM vkturn-client.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM winws2.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM winws.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // 3. Kill ONLY processes residing under {app}\ (never kill standalone Zapret/other VPN tools)
+  KillProcessesUnderDir(AppDir);
 
-  // Stop & remove WinDivert drivers cleanly before file replacement
-  Exec(ExpandConstant('{sys}\sc.exe'), 'stop WinDivert', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\sc.exe'), 'delete WinDivert', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\sc.exe'), 'stop WinDivert14', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\sc.exe'), 'delete WinDivert14', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // 4. Stop & remove WinDivert drivers ONLY if their ImagePath points inside {app}\
+  StopDeleteWinDivertIfOwned(AppDir);
 
   // Remove legacy v6.3.1 scheduled tasks
   Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "ASTATElevated" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "ASTATAutostart" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
-  WaitForServiceStopped('WinDivert', 3000);
-  WaitForServiceStopped('WinDivert14', 3000);
-
   // Safely remove old Program Files\Remontyash Relay directory (user %APPDATA% is untouched)
   LegacyDir := RemoveBackslashUnlessRoot(ExpandConstant('{autopf}\{#LegacyDirName}'));
   if DirExists(LegacyDir) and (CompareText(LegacyDir, AppDir) <> 0) and IsSafeProgramFilesDir(LegacyDir) then
   begin
+    KillProcessesUnderDir(LegacyDir);
+    StopDeleteWinDivertIfOwned(LegacyDir);
     DelTree(LegacyDir, True, True, True);
   end;
 
   Result := '';
 end;
 
-procedure HardenInstallAcl(const AppDir: String);
+function HardenInstallAcl(const AppDir: String): Boolean;
 var
   ResultCode: Integer;
   IcaclsExe: String;
 begin
+  Result := False;
   IcaclsExe := ExpandConstant('{sys}\icacls.exe');
   // SYSTEM (F), Administrators (F), Users (RX) — zero write access for non-admin accounts
-  if Exec(IcaclsExe,
+  if not Exec(IcaclsExe,
       '"' + AppDir + '" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" "*S-1-5-32-545:(OI)(CI)(RX)" /Q',
-      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
-    Exec(IcaclsExe, '"' + AppDir + '\*" /reset /T /C /Q', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  end
-  else
+    MsgBox('Критическая ошибка: не удалось ужесточить права доступа (ACL) на каталог установки ' + AppDir +
+      ' (код ' + IntToStr(ResultCode) + '). Служба {#ServiceName} не будет запущена.', mbCriticalError, MB_OK);
+    Exit;
+  end;
+  if not Exec(IcaclsExe, '"' + AppDir + '\*" /reset /T /C /Q', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
-    MsgBox('Предупреждение: не удалось ужесточить права доступа (ACL) на каталог установки ' + AppDir +
-      ' (код ' + IntToStr(ResultCode) + ').', mbError, MB_OK);
+    MsgBox('Критическая ошибка: не удалось сбросить наследуемые права доступа (ACL) внутри ' + AppDir +
+      ' (код ' + IntToStr(ResultCode) + '). Служба {#ServiceName} не будет запущена.', mbCriticalError, MB_OK);
+    Exit;
+  end;
+  Result := True;
+end;
+
+function ResolveShellUserSidOnly(): String;
+var
+  ShellWnd, hProc, hToken: THandle;
+  ShellPid: DWORD;
+begin
+  Result := '';
+  ShellWnd := GetShellWindow();
+  if ShellWnd <> 0 then
+  begin
+    ShellPid := 0;
+    GetWindowThreadProcessId(ShellWnd, ShellPid);
+    if ShellPid <> 0 then
+    begin
+      hProc := OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, ShellPid);
+      if hProc <> 0 then
+      begin
+        try
+          hToken := 0;
+          if OpenProcessToken(hProc, TOKEN_QUERY, hToken) then
+          begin
+            try
+              Result := ResolveTokenUserSid(hToken);
+            finally
+              CloseHandle(hToken);
+            end;
+          end;
+        finally
+          CloseHandle(hProc);
+        end;
+      end;
+    end;
   end;
 end;
 
-procedure StoreAllowedSidAndHardenRegKey();
+function StoreAllowedSidAndHardenRegKey(): Boolean;
 var
-  UserSid: String;
-  hKey: THandle;
+  UserSid, ExistingSid: String;
+  hKey, hToken: THandle;
   pSD: DWORD;
   rc: Longint;
 begin
-  UserSid := ResolveInteractiveUserSid();
+  Result := False;
+  // Prefer interactive shell (explorer.exe) token SID so UAC over-the-shoulder grants the right user
+  UserSid := ResolveShellUserSidOnly();
   if IsValidAccountSid(UserSid) then
   begin
     RegWriteStringValue(HKEY_LOCAL_MACHINE_64, 'SOFTWARE\ASTAT', 'AllowedSid', UserSid);
   end
   else
   begin
-    // Fail-closed: delete any stale value so ASTATService accepts SYSTEM + Admins only
-    RegDeleteValue(HKEY_LOCAL_MACHINE_64, 'SOFTWARE\ASTAT', 'AllowedSid');
+    // Unattended / no-explorer.exe upgrade: preserve existing valid AllowedSid if present
+    ExistingSid := '';
+    if RegQueryStringValue(HKEY_LOCAL_MACHINE_64, 'SOFTWARE\ASTAT', 'AllowedSid', ExistingSid) and
+       IsValidAccountSid(Trim(ExistingSid)) then
+    begin
+      // Keep existing AllowedSid untouched
+    end
+    else
+    begin
+      // Fallback: current installer process token SID (only if valid user account SID)
+      UserSid := '';
+      hToken := 0;
+      if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, hToken) then
+      begin
+        try
+          UserSid := ResolveTokenUserSid(hToken);
+        finally
+          CloseHandle(hToken);
+        end;
+      end;
+      if IsValidAccountSid(UserSid) then
+        RegWriteStringValue(HKEY_LOCAL_MACHINE_64, 'SOFTWARE\ASTAT', 'AllowedSid', UserSid)
+      else
+        // Fail-closed: delete any stale invalid value so ASTATService accepts SYSTEM + Admins only
+        RegDeleteValue(HKEY_LOCAL_MACHINE_64, 'SOFTWARE\ASTAT', 'AllowedSid');
+    end;
   end;
 
   // Harden HKLM64\SOFTWARE\ASTAT DACL directly via SDDL:
   // SYSTEM (GA), Administrators (GA), BUILTIN\Users (GR) — zero write for non-admins!
   hKey := 0;
   rc := RegOpenKeyExW(HKEY_LOCAL_MACHINE_VAL, 'SOFTWARE\ASTAT', 0, WRITE_DAC or KEY_WOW64_64KEY, hKey);
-  if rc = 0 then
+  if rc <> 0 then
   begin
-    try
-      pSD := 0;
-      if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        'D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GR;;;BU)',
-        SDDL_REVISION_1, pSD, 0) then
-      begin
-        try
-          rc := RegSetKeySecurity(hKey, DACL_SECURITY_INFORMATION or PROTECTED_DACL_SECURITY_INFORMATION, pSD);
-          if rc <> 0 then
-            MsgBox('Предупреждение: не удалось задать защищённый ACL на HKLM\SOFTWARE\ASTAT (код ' + IntToStr(rc) + ').', mbError, MB_OK);
-        finally
-          LocalFree(pSD);
-        end;
-      end;
-    finally
-      RegCloseKey(hKey);
+    MsgBox('Критическая ошибка: не удалось открыть HKLM\SOFTWARE\ASTAT для настройки ACL (код ' + IntToStr(rc) + ').', mbCriticalError, MB_OK);
+    Exit;
+  end;
+  try
+    pSD := 0;
+    if not ConvertStringSecurityDescriptorToSecurityDescriptorW(
+      'D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GR;;;BU)',
+      SDDL_REVISION_1, pSD, 0) then
+    begin
+      MsgBox('Критическая ошибка: не удалось создать защищённый SDDL для HKLM\SOFTWARE\ASTAT.', mbCriticalError, MB_OK);
+      Exit;
     end;
+    try
+      rc := RegSetKeySecurity(hKey, DACL_SECURITY_INFORMATION or PROTECTED_DACL_SECURITY_INFORMATION, pSD);
+      if rc <> 0 then
+      begin
+        MsgBox('Критическая ошибка: не удалось задать защищённый ACL на HKLM\SOFTWARE\ASTAT (код ' + IntToStr(rc) + ').', mbCriticalError, MB_OK);
+        Exit;
+      end;
+      Result := True;
+    finally
+      LocalFree(pSD);
+    end;
+  finally
+    RegCloseKey(hKey);
   end;
 end;
 
@@ -509,19 +614,51 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   AppDir: String;
+  ResultCode: Integer;
 begin
   if CurStep = ssPostInstall then
   begin
     AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
-    HardenInstallAcl(AppDir);
-    StoreAllowedSidAndHardenRegKey();
+    if not HardenInstallAcl(AppDir) then
+    begin
+      // Fail-closed: never leave or start a LocalSystem service under unhardened ACLs
+      Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      WaitForServiceStopped('{#ServiceName}', 5000);
+      Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exit;
+    end;
+    if not StoreAllowedSidAndHardenRegKey() then
+    begin
+      Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      WaitForServiceStopped('{#ServiceName}', 5000);
+      Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exit;
+    end;
     InstallAndStartService(AppDir);
   end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  AppDir, ScExe: String;
+  ResultCode: Integer;
 begin
-  if CurUninstallStep = usPostUninstall then
+  if CurUninstallStep = usUninstall then
+  begin
+    AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+    ScExe := ExpandConstant('{sys}\sc.exe');
+    // 1. Disengage WFP Kill Switch FIRST
+    DisengageKillSwitchBeforeStop(AppDir);
+    // 2. Stop ASTATService and WAIT for SERVICE_STOPPED before deleting
+    Exec(ScExe, 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    WaitForServiceStopped('{#ServiceName}', 5000);
+    Exec(ScExe, 'delete {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    // 3. Kill ONLY processes residing under {app}\
+    KillProcessesUnderDir(AppDir);
+    // 4. Remove WinDivert drivers ONLY if owned by {app}\
+    StopDeleteWinDivertIfOwned(AppDir);
+  end
+  else if CurUninstallStep = usPostUninstall then
   begin
     RegDeleteValue(HKEY_LOCAL_MACHINE_64, 'SOFTWARE\ASTAT', 'AllowedSid');
     RegDeleteKeyIfEmpty(HKEY_LOCAL_MACHINE_64, 'SOFTWARE\ASTAT');
